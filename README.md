@@ -1,8 +1,18 @@
+<p align="center">
+  <a href="https://dubspecial.com">
+    <img src="https://dubspecial.com/assets/logos/og-card-1200x630.png" alt="( ( ( dub+special ) ) ) — Pocket Dub Instruments for Teenage Engineering SP-1" width="720">
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://dubspecial.com"><strong>Interactive 3D Manual &amp; Sample Audio</strong></a> &nbsp;·&nbsp;
+  <a href="https://dubspecial.com/studio"><strong>Live 3D Hardware Emulator</strong></a> &nbsp;·&nbsp;
+  <a href="https://dubspecial.com/engineers"><strong>Engineering Docs</strong></a>
+</p>
+
 # `(   (  ( dub+special )  )   )` — SP-1 Bare-Metal C11 Firmware
 
 Unified, clean-room bare-metal **C11** firmware for the **Teenage Engineering SP-1** (Nordic `nRF52840`, ARM Cortex-M4F @ 64 MHz). Preserves the stock `128 KB` `T1 + T4` USB bootloader (`0x00000000..0x0001FFFF`), leaves the internal `4 GB` eMMC layout intact, and packs four performance modes into a single binary.
-
-**Interactive 3D Manual, Live USB Viewer & Docs:** [https://dubspecial.com](https://dubspecial.com)
 
 > **Important Notice — Source-Only Repository & Hardware Risk:**
 > - This repository contains **only** the source code, linker script, build/ROM scripts, and host unit tests required to compile `dub_special.bin` (`.hex` / `.elf` / `.map`). **No flashing or hardware diagnostic utilities are bundled.**
