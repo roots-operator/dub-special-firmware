@@ -2,6 +2,8 @@
 
 Unified, clean-room bare-metal **C11** firmware for the **Teenage Engineering SP-1** (Nordic `nRF52840`, ARM Cortex-M4F @ 64 MHz). Preserves the stock `128 KB` `T1 + T4` USB bootloader (`0x00000000..0x0001FFFF`), leaves the internal `4 GB` eMMC layout intact, and packs four performance modes into a single binary.
 
+**Interactive 3D Manual, Live USB Viewer & Docs:** [https://dubspecial.com](https://dubspecial.com)
+
 > **Important Notice — Source-Only Repository & Hardware Risk:**
 > - This repository contains **only** the source code, linker script, build/ROM scripts, and host unit tests required to compile `dub_special.bin` (`.hex` / `.elf` / `.map`). **No flashing or hardware diagnostic utilities are bundled.**
 > - Teenage Engineering never released official stock firmware binaries for the SP-1. Flashing custom firmware overwrites the factory firmware and cannot normally be reversed without SWD hardware access. **Build and use entirely at your own risk.**
