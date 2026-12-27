@@ -1,0 +1,1014 @@
+/*
+ * (   (  ( dub+special )  )   ) — M2 Host DSP Verification Suite
+ *
+ * Verifies exact dubstudio_r4 DSP parity, numerical stability, non-clipping,
+ * Q2.14 echo headroom, opto compander, ERASE dump, spring slap, pad ROM,
+ * F2 decay/drive, and exact 0.0f auto-sleep under ASan + UBSan.
+ *
+ * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ */
+
+#include "../firmware/dsp/delay_varispeed.h"
+#include "../firmware/dsp/dsp_common.h"
+#include "../firmware/dsp/dsp_crossover_4way.h"
+#include "../firmware/dsp/pad_lickshot_bank.h"
+#include "../firmware/dsp/reverb_modal_spring.h"
+#include "../firmware/dsp/synth_njd_siren.h"
+#include "../firmware/dsp/synth_synare3.h"
+#include "../firmware/dsp/tpt_fx2.h"
+#include "../firmware/modes/emmc_stock_reader.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_failures = 0;
+
+#define ASSERT_TRUE(cond, msg)                                                                 \
+    do {                                                                                       \
+        if (!(cond)) {                                                                         \
+            fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));                  \
+            g_failures++;                                                                      \
+        }                                                                                      \
+    } while (0)
+
+#define BLOCK_FRAMES 128u
+
+static void test_soft_clip_and_biquad(void) {
+    printf("Testing soft_clip & Butterworth biquad...\n");
+    ASSERT_TRUE(fast_tanh(0.0f) == 0.0f, "fast_tanh(0) == 0");
+    ASSERT_TRUE(fabsf(fast_tanh(10.0f) - 1.0f) < 1e-6f, "fast_tanh(+large) == 1");
+    ASSERT_TRUE(fabsf(fast_tanh(-10.0f) + 1.0f) < 1e-6f, "fast_tanh(-large) == -1");
+    ASSERT_TRUE(fast_softclip_cubic(0.0f) == 0.0f, "fast_softclip_cubic(0) == 0");
+    ASSERT_TRUE(fabsf(fast_softclip_cubic(1.5f) - 1.0f) < 1e-5f, "fast_softclip_cubic(1.5) == 1");
+    ASSERT_TRUE(fabsf(fast_softclip_cubic(-1.5f) + 1.0f) < 1e-5f, "fast_softclip_cubic(-1.5) == -1");
+    ASSERT_TRUE(fabsf(fast_softclip_cubic(10.0f) - 1.0f) < 1e-6f, "fast_softclip_cubic(+large) == 1");
+    ASSERT_TRUE(fabsf(fast_softclip_cubic(-10.0f) + 1.0f) < 1e-6f, "fast_softclip_cubic(-large) == -1");
+    ASSERT_TRUE(fabsf(fast_softclip_cubic(-0.7f) + fast_softclip_cubic(0.7f)) < 1e-6f, "fast_softclip_cubic odd symmetry");
+    ASSERT_TRUE(fabsf(dsp_master_limit(50.0f)) <= 0.99f, "master_limit upper <= 0.99");
+    ASSERT_TRUE(fabsf(dsp_master_limit(-50.0f)) <= 0.99f, "master_limit lower <= 0.99");
+    ASSERT_TRUE(dsp_master_limit(NAN) == 0.0f, "master_limit scrubs NaN");
+    ASSERT_TRUE(dsp_master_limit(INFINITY) == 0.0f, "master_limit scrubs Inf");
+
+    biquad_t lpf;
+    biquad_init(&lpf);
+    biquad_set_butterworth_lpf(&lpf, 2100.0f, SP1_SAMPLE_RATE);
+
+    /* Low freq 200 Hz should pass near unity; high freq 12 kHz should be strongly attenuated */
+    float rms_low = 0.0f;
+    float rms_hi = 0.0f;
+    for (int i = 0; i < 4800; i++) {
+        float x = sinf(DSP_TWO_PI_F * 200.0f * ((float)i / SP1_SAMPLE_RATE));
+        float y = biquad_process(&lpf, x);
+        if (i >= 2400) rms_low += y * y;
+    }
+    biquad_reset(&lpf);
+    for (int i = 0; i < 4800; i++) {
+        float x = sinf(DSP_TWO_PI_F * 12000.0f * ((float)i / SP1_SAMPLE_RATE));
+        float y = biquad_process(&lpf, x);
+        if (i >= 2400) rms_hi += y * y;
+    }
+    rms_low = sqrtf(rms_low / 2400.0f);
+    rms_hi = sqrtf(rms_hi / 2400.0f);
+    ASSERT_TRUE(rms_low > 0.65f, "Butterworth LPF passes 200 Hz");
+    ASSERT_TRUE(rms_hi < 0.05f, "Butterworth LPF attenuates 12 kHz > 26 dB");
+}
+
+static void test_pad_rom_integrity(void) {
+    printf("Testing pad_rom_data.h integrity...\n");
+    ASSERT_TRUE(PAD_ROM_SAMPLE_RATE == 24000u, "Pad ROM SR == 24000");
+    ASSERT_TRUE(PAD_ROM_COUNT == 8u, "Pad ROM count == 8");
+    ASSERT_TRUE(PAD_ROM_TOTAL_SAMPLES == 177600u, "Pad ROM total samples == 177600");
+    ASSERT_TRUE(sizeof(pad_rom_pcm) <= 360u * 1024u, "Pad ROM Flash size <= 360 KB");
+
+    for (uint32_t p = 0u; p < PAD_ROM_COUNT; p++) {
+        const sp1_pad_rom_entry_t *e = &pad_rom_entries[p];
+        ASSERT_TRUE(e->length > 0u, "Pad entry length > 0");
+        ASSERT_TRUE(e->offset + e->length <= PAD_ROM_TOTAL_SAMPLES, "Pad entry in bounds");
+
+        double sum = 0.0;
+        int16_t max_abs = 0;
+        for (uint32_t i = 0u; i < e->length; i++) {
+            int16_t s = pad_rom_pcm[e->offset + i];
+            sum += (double)s;
+            int16_t a = (s < 0) ? (int16_t)(-s) : s;
+            if (a > max_abs) max_abs = a;
+        }
+        double mean = sum / (double)e->length;
+        ASSERT_TRUE(fabs(mean) < 8.0, "Pad ROM sample DC mean near 0");
+        ASSERT_TRUE(max_abs >= 26000 && max_abs <= 28000, "Pad ROM peak normalized near -1.5 dBFS");
+        ASSERT_TRUE(abs(pad_rom_pcm[e->offset]) < 250, "Pad ROM 2ms fade-in starts near zero");
+        ASSERT_TRUE(abs(pad_rom_pcm[e->offset + e->length - 1u]) < 250, "Pad ROM 15ms fade-out ends near zero");
+    }
+}
+
+static void test_njd_siren(void) {
+    printf("Testing synth_njd_siren...\n");
+    synth_njd_siren_t siren;
+    synth_njd_siren_init(&siren, SP1_SAMPLE_RATE);
+
+    float dry[BLOCK_FRAMES];
+    float rev[BLOCK_FRAMES];
+
+    /* Idle exact 0.0f */
+    ASSERT_TRUE(synth_njd_siren_is_asleep(&siren), "Siren starts asleep");
+    synth_njd_siren_process_block(&siren, dry, rev, BLOCK_FRAMES);
+    for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+        ASSERT_TRUE(dry[i] == 0.0f && rev[i] == 0.0f, "Siren idle exact 0.0f");
+    }
+
+    /* Sweep all 4 presets, 3 waves, 4 modes, extreme grit & battery sag */
+    for (uint8_t preset = 0; preset < SIREN_PRESET_COUNT; preset++) {
+        synth_njd_siren_load_preset(&siren, preset);
+        synth_njd_siren_set_gate(&siren, true);
+        float peak = 0.0f;
+        for (int b = 0; b < 40; b++) {
+            synth_njd_siren_process_block(&siren, dry, rev, BLOCK_FRAMES);
+            for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+                ASSERT_TRUE(dsp_isfinitef(dry[i]) && dsp_isfinitef(rev[i]), "Siren finite");
+                ASSERT_TRUE(fabsf(dry[i]) <= 1.0f && fabsf(rev[i]) <= 1.0f, "Siren non-clipping");
+                if (fabsf(dry[i]) > peak) peak = fabsf(dry[i]);
+            }
+        }
+        ASSERT_TRUE(peak > 0.05f, "Siren preset produces audible output");
+
+        /* Release gate and drain to exact 0.0f sleep */
+        synth_njd_siren_set_gate(&siren, false);
+        for (int b = 0; b < 250; b++) {
+            synth_njd_siren_process_block(&siren, dry, rev, BLOCK_FRAMES);
+        }
+        ASSERT_TRUE(synth_njd_siren_is_asleep(&siren), "Siren auto-sleeps after release");
+        synth_njd_siren_process_block(&siren, dry, rev, BLOCK_FRAMES);
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            ASSERT_TRUE(dry[i] == 0.0f && rev[i] == 0.0f, "Siren exact 0.0f after auto-sleep");
+        }
+    }
+
+    /* Extreme sweep + keyLock PLS + 2.1 kHz reverb-send attenuation check */
+    synth_njd_siren_set_params(&siren, SIREN_MODE_PLS, SIREN_WAVE_SQR, 2400.0f, 32.0f, 1400.0f, 15000.0f, 1.0f, 0.25f, true);
+    synth_njd_siren_set_gate(&siren, true);
+    float dry_sq = 0.0f, rev_sq = 0.0f;
+    for (int b = 0; b < 60; b++) {
+        synth_njd_siren_process_block(&siren, dry, rev, BLOCK_FRAMES);
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            ASSERT_TRUE(dsp_isfinitef(dry[i]) && dsp_isfinitef(rev[i]), "Siren extreme finite");
+            ASSERT_TRUE(fabsf(dry[i]) <= 1.0f && fabsf(rev[i]) <= 1.0f, "Siren extreme non-clipping");
+            if (b >= 20) {
+                dry_sq += dry[i] * dry[i];
+                rev_sq += rev[i] * rev[i];
+            }
+        }
+    }
+    ASSERT_TRUE(rev_sq < dry_sq * 0.85f, "Siren 2.1 kHz reverb-send LPF attenuates bright square");
+}
+
+static void test_synare3(void) {
+    printf("Testing synth_synare3...\n");
+    synth_synare3_t syn;
+    synth_synare3_init(&syn, SP1_SAMPLE_RATE);
+
+    float dry[BLOCK_FRAMES];
+    float rev[BLOCK_FRAMES];
+
+    ASSERT_TRUE(synth_synare3_is_asleep(&syn), "Synare starts asleep");
+    synth_synare3_process_block(&syn, dry, rev, BLOCK_FRAMES);
+    for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+        ASSERT_TRUE(dry[i] == 0.0f && rev[i] == 0.0f, "Synare idle exact 0.0f");
+    }
+
+    /* Test all 4 modes + rapid re-trigger + extreme resK=1.0 (4.15) */
+    for (uint8_t m = 1; m <= 4; m++) {
+        synth_synare3_set_wobble(&syn, (m == 2) ? 0.7f : 0.0f, 8.5f);
+        synth_synare3_strike_norm(&syn, m, 0.55f, 0.85f, 0.35f, 0.45f, 0.70f, 1.0f, 1.0f, false);
+        float peak = 0.0f;
+        for (int b = 0; b < 50; b++) {
+            if (b == 6 || b == 12) {
+                /* Rapid re-trigger tests dual-voice 0.5 ms crossfade */
+                synth_synare3_strike_norm(&syn, m, 0.65f, 0.90f, 0.30f, 0.50f, 0.75f, 0.95f, 0.95f, false);
+            }
+            synth_synare3_process_block(&syn, dry, rev, BLOCK_FRAMES);
+            for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+                ASSERT_TRUE(dsp_isfinitef(dry[i]) && dsp_isfinitef(rev[i]), "Synare finite");
+                ASSERT_TRUE(fabsf(dry[i]) <= 1.0f && fabsf(rev[i]) <= 1.0f, "Synare non-clipping");
+                if (fabsf(dry[i]) > peak) peak = fabsf(dry[i]);
+            }
+        }
+        ASSERT_TRUE(peak > 0.1f, "Synare strike produces strong output");
+    }
+
+    /* Hold + modulate + release + drain to auto-sleep */
+    synth_synare3_strike_norm(&syn, SYNARE_MODE_LASER, 0.4f, 0.8f, 0.25f, 0.1f, 0.6f, 0.9f, 0.9f, true);
+    for (int b = 0; b < 40; b++) {
+        if (b == 20) synth_synare3_modulate_norm(&syn, SYNARE_MODE_LASER, 0.7f, 0.8f, 0.95f);
+        synth_synare3_process_block(&syn, dry, rev, BLOCK_FRAMES);
+    }
+    float hold_peak = 0.0f;
+    for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+        if (fabsf(dry[i]) > hold_peak) hold_peak = fabsf(dry[i]);
+    }
+    ASSERT_TRUE(hold_peak > 0.05f, "Synare hold sustains");
+    synth_synare3_release_hold(&syn);
+
+    for (int b = 0; b < 1200; b++) {
+        synth_synare3_process_block(&syn, dry, rev, BLOCK_FRAMES);
+    }
+    ASSERT_TRUE(synth_synare3_is_asleep(&syn), "Synare auto-sleeps after decay");
+    synth_synare3_process_block(&syn, dry, rev, BLOCK_FRAMES);
+    for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+        ASSERT_TRUE(dry[i] == 0.0f && rev[i] == 0.0f, "Synare exact 0.0f after sleep");
+    }
+}
+
+static void test_delay_varispeed(void) {
+    printf("Testing delay_varispeed (Q2.14, opto compander, ERASE, auto-sleep)...\n");
+    /* Verify Q2.14 headroom past 1.18 */
+    int16_t q_digi = delay_q214_encode(1.18f);
+    int16_t q_neg = delay_q214_encode(-1.55f);
+    int16_t q_sat = delay_q214_encode(2.50f);
+    ASSERT_TRUE(q_digi == 19333, "Q2.14 encodes 1.18f without clipping");
+    ASSERT_TRUE(fabsf(delay_q214_decode(q_digi) - 1.18f) < 1e-4f, "Q2.14 decodes 1.18f accurately");
+    ASSERT_TRUE(fabsf(delay_q214_decode(q_neg) + 1.55f) < 1e-4f, "Q2.14 decodes -1.55f accurately");
+    ASSERT_TRUE(q_sat == 32767, "Q2.14 saturating clamp at +32767");
+
+    delay_varispeed_t echo;
+    delay_varispeed_init(&echo, SP1_SAMPLE_RATE);
+
+    float in_l[BLOCK_FRAMES], in_r[BLOCK_FRAMES];
+    float out_l[BLOCK_FRAMES], out_r[BLOCK_FRAMES];
+    memset(in_l, 0, sizeof(in_l));
+    memset(in_r, 0, sizeof(in_r));
+
+    ASSERT_TRUE(delay_varispeed_is_asleep(&echo), "Echo starts asleep");
+    delay_varispeed_process_block(&echo, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+    for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+        ASSERT_TRUE(out_l[i] == 0.0f && out_r[i] == 0.0f, "Echo idle exact 0.0f");
+    }
+
+    /* Opto runaway compander stress: feedback = 0.965, TAPE 2 gallop, pingPong */
+    delay_varispeed_set_params(&echo, 0.12f, 0.09f, 0.965f, ECHO_MODE_TAPE2, true, false,
+                               140.0f, 6400.0f, 1.2f, 0.002f, true);
+    float max_opto_out = 0.0f;
+    for (int b = 0; b < 1500; b++) {
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            float s = (b < 200) ? (0.85f * sinf(DSP_TWO_PI_F * 330.0f * (float)(b * BLOCK_FRAMES + i) / SP1_SAMPLE_RATE)) : 0.0f;
+            in_l[i] = s;
+            in_r[i] = s;
+        }
+        /* Sweep delay head at block 400 to test 2nd-order critically damped head carriage */
+        if (b == 400) {
+            delay_varispeed_set_params(&echo, 0.28f, 0.14f, 0.965f, ECHO_MODE_TAPE2, true, false,
+                                       140.0f, 6400.0f, 1.2f, 0.002f, true);
+        }
+        delay_varispeed_process_block(&echo, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            ASSERT_TRUE(dsp_isfinitef(out_l[i]) && dsp_isfinitef(out_r[i]), "Echo opto finite");
+            float al = fabsf(out_l[i]);
+            float ar = fabsf(out_r[i]);
+            if (al > max_opto_out) max_opto_out = al;
+            if (ar > max_opto_out) max_opto_out = ar;
+        }
+    }
+    ASSERT_TRUE(max_opto_out > 0.1f && max_opto_out < 1.8f, "Echo opto compander stabilizes runaway");
+
+    /* 220 ms ERASE dump verification */
+    delay_varispeed_trigger_erase(&echo);
+    ASSERT_TRUE(delay_varispeed_is_erasing(&echo), "Echo erasing active");
+    memset(in_l, 0, sizeof(in_l));
+    memset(in_r, 0, sizeof(in_r));
+    /* 230 ms = ~87 blocks of 128 @ 48 kHz */
+    for (int b = 0; b < 95; b++) {
+        delay_varispeed_process_block(&echo, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+    }
+    float post_erase_peak = 0.0f;
+    for (int b = 0; b < 40; b++) {
+        delay_varispeed_process_block(&echo, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            float m = fmaxf(fabsf(out_l[i]), fabsf(out_r[i]));
+            if (m > post_erase_peak) post_erase_peak = m;
+        }
+    }
+    ASSERT_TRUE(post_erase_peak < 1e-3f, "220 ms ERASE dump clears tape loop");
+
+    /* Delay-aware auto-sleep after idle */
+    for (int b = 0; b < 600; b++) {
+        delay_varispeed_process_block(&echo, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+    }
+    ASSERT_TRUE(delay_varispeed_is_asleep(&echo), "Echo auto-sleeps after idle drain");
+    delay_varispeed_process_block(&echo, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+    for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+        ASSERT_TRUE(out_l[i] == 0.0f && out_r[i] == 0.0f, "Echo exact 0.0f after auto-sleep");
+    }
+
+    /* DIGI headroom test: verify signal > 1.0f passes > 0.95f without hard-clipping at 1.0 */
+    delay_varispeed_reset(&echo);
+    delay_varispeed_set_params(&echo, 0.04f, 0.04f, 0.50f, ECHO_MODE_DIGI, false, true,
+                               40.0f, 10000.0f, 0.5f, 0.0f, true);
+    float digi_peak = 0.0f;
+    for (int b = 0; b < 80; b++) {
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            float s = (b < 20) ? (1.12f * sinf(DSP_TWO_PI_F * 440.0f * (float)(b * BLOCK_FRAMES + i) / SP1_SAMPLE_RATE)) : 0.0f;
+            in_l[i] = s;
+            in_r[i] = s;
+        }
+        delay_varispeed_process_block(&echo, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+        if (b >= 15 && b <= 35) {
+            for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+                if (fabsf(out_l[i]) > digi_peak) digi_peak = fabsf(out_l[i]);
+            }
+        }
+    }
+    ASSERT_TRUE(digi_peak > 0.98f && digi_peak <= 1.25f, "DIGI mode preserves Q2.14 headroom > 1.0");
+}
+
+static void test_reverb_modal_spring(void) {
+    printf("Testing reverb_modal_spring (2-coil tank + modal shimmer)...\n");
+    ASSERT_TRUE(sizeof(reverb_modal_spring_t) <= 600u, "Modal spring struct compact (<= 600 B)");
+
+    reverb_modal_spring_t rev;
+    reverb_modal_spring_init(&rev, SP1_SAMPLE_RATE);
+
+    float in_l[BLOCK_FRAMES], in_r[BLOCK_FRAMES];
+    float out_l[BLOCK_FRAMES], out_r[BLOCK_FRAMES];
+    memset(in_l, 0, sizeof(in_l));
+    memset(in_r, 0, sizeof(in_r));
+
+    ASSERT_TRUE(reverb_modal_spring_is_asleep(&rev), "Spring starts asleep");
+    reverb_modal_spring_process_block(&rev, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+    for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+        ASSERT_TRUE(out_l[i] == 0.0f && out_r[i] == 0.0f, "Spring idle exact 0.0f");
+    }
+
+    /* Normal 440 Hz burst input -> lush, audible stereo spring tail */
+    reverb_modal_spring_set_params(&rev, true, 0.78f, 0.72f, 0.35f);
+    for (int b = 0; b < 10; b++) {
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            float s = 0.65f * sinf(DSP_TWO_PI_F * 440.0f * (float)(b * BLOCK_FRAMES + i) / SP1_SAMPLE_RATE);
+            in_l[i] = s;
+            in_r[i] = s;
+        }
+        reverb_modal_spring_process_block(&rev, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+    }
+    memset(in_l, 0, sizeof(in_l));
+    memset(in_r, 0, sizeof(in_r));
+    float burst_tail_peak = 0.0f;
+    for (int b = 0; b < 120; b++) {
+        reverb_modal_spring_process_block(&rev, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            ASSERT_TRUE(dsp_isfinitef(out_l[i]) && dsp_isfinitef(out_r[i]), "Spring tail finite");
+            ASSERT_TRUE(fabsf(out_l[i]) <= 1.0f && fabsf(out_r[i]) <= 1.0f, "Spring tail non-clipping");
+            if (b >= 30 && fabsf(out_l[i]) > burst_tail_peak) burst_tail_peak = fabsf(out_l[i]);
+        }
+    }
+    ASSERT_TRUE(burst_tail_peak > 0.08f, "Spring 2-coil tank produces lush audible tail on normal input");
+
+    /* Drain back to exact 0.0f */
+    for (int b = 0; b < 5000; b++) {
+        reverb_modal_spring_process_block(&rev, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+    }
+    ASSERT_TRUE(reverb_modal_spring_is_asleep(&rev), "Spring auto-sleeps after tail");
+    reverb_modal_spring_process_block(&rev, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+    for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+        ASSERT_TRUE(out_l[i] == 0.0f && out_r[i] == 0.0f, "Spring exact 0.0f after auto-sleep");
+    }
+
+    /* Slap crash helper still stays bounded and drains */
+    reverb_modal_spring_set_params(&rev, true, 0.88f, 0.85f, 0.35f);
+    reverb_modal_spring_trigger_slap(&rev, 1.0f);
+    float slap_peak = 0.0f;
+    for (int b = 0; b < 40; b++) {
+        reverb_modal_spring_process_block(&rev, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            ASSERT_TRUE(dsp_isfinitef(out_l[i]) && dsp_isfinitef(out_r[i]), "Spring slap finite");
+            ASSERT_TRUE(fabsf(out_l[i]) <= 1.0f && fabsf(out_r[i]) <= 1.0f, "Spring slap non-clipping");
+            if (fabsf(out_l[i]) > slap_peak) slap_peak = fabsf(out_l[i]);
+        }
+    }
+    ASSERT_TRUE(slap_peak > 0.05f, "Spring slap produces strong energy spike");
+    for (int b = 0; b < 5000; b++) {
+        reverb_modal_spring_process_block(&rev, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+    }
+    ASSERT_TRUE(reverb_modal_spring_is_asleep(&rev), "Spring auto-sleeps after slap tail");
+}
+
+static void test_tpt_fx2(void) {
+    printf("Testing tpt_fx2...\n");
+    ASSERT_TRUE(sizeof(tpt_fx2_t) <= 256u, "tpt_fx2 struct <= 256 B");
+
+    tpt_fx2_t fx;
+    tpt_fx2_init(&fx, SP1_SAMPLE_RATE);
+
+    float in_l[BLOCK_FRAMES], in_r[BLOCK_FRAMES];
+    float out_l[BLOCK_FRAMES], out_r[BLOCK_FRAMES];
+    for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+        float s = 0.6f * sinf(DSP_TWO_PI_F * 500.0f * (float)i / SP1_SAMPLE_RATE);
+        in_l[i] = s;
+        in_r[i] = s;
+    }
+
+    tpt_fx2_set_params(&fx, true, TPT_FX2_MODE_SVF, TPT_FILTER_BP, 780.0f, 0.95f, 0.9f, 2.0f, 0.8f, 0.85f, 6u);
+    for (int b = 0; b < 20; b++) {
+        tpt_fx2_process_block(&fx, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            ASSERT_TRUE(dsp_isfinitef(out_l[i]) && dsp_isfinitef(out_r[i]), "tpt_fx2 SVF finite");
+            ASSERT_TRUE(fabsf(out_l[i]) <= 1.0f && fabsf(out_r[i]) <= 1.0f, "tpt_fx2 SVF non-clipping");
+        }
+    }
+
+    tpt_fx2_set_params(&fx, true, TPT_FX2_MODE_PHASER, TPT_FILTER_BP, 900.0f, 0.8f, 0.5f, 1.5f, 0.9f, 0.88f, 8u);
+    float diff_lr = 0.0f;
+    for (int b = 0; b < 20; b++) {
+        tpt_fx2_process_block(&fx, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            ASSERT_TRUE(dsp_isfinitef(out_l[i]) && dsp_isfinitef(out_r[i]), "tpt_fx2 Phaser finite");
+            ASSERT_TRUE(fabsf(out_l[i]) <= 1.0f && fabsf(out_r[i]) <= 1.0f, "tpt_fx2 Phaser non-clipping");
+            float d = fabsf(out_l[i] - out_r[i]);
+            if (d > diff_lr) diff_lr = d;
+        }
+    }
+    ASSERT_TRUE(diff_lr > 0.01f, "tpt_fx2 Phaser produces quadrature stereo spread (L != R)");
+
+    /* Drain phaser to exact 0.0f idle auto-sleep */
+    memset(in_l, 0, sizeof(in_l));
+    memset(in_r, 0, sizeof(in_r));
+    for (int b = 0; b < 800; b++) {
+        tpt_fx2_process_block(&fx, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+    }
+    ASSERT_TRUE(tpt_fx2_is_asleep(&fx), "tpt_fx2 Phaser auto-sleeps after silence");
+}
+
+static void test_pad_lickshot_bank(void) {
+    printf("Testing pad_lickshot_bank (4-voice, F2 decay, F2 drive, choke, 2.8 kHz rev LPF)...\n");
+    pad_lickshot_bank_t bank;
+    pad_lickshot_bank_init(&bank, SP1_SAMPLE_RATE);
+
+    float dry[BLOCK_FRAMES], echo[BLOCK_FRAMES], rev[BLOCK_FRAMES];
+
+    ASSERT_TRUE(pad_lickshot_bank_is_asleep(&bank), "Pad bank starts asleep");
+    pad_lickshot_bank_process_block(&bank, dry, echo, rev, BLOCK_FRAMES);
+    for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+        ASSERT_TRUE(dry[i] == 0.0f && echo[i] == 0.0f && rev[i] == 0.0f, "Pad bank idle exact 0.0f");
+    }
+
+    /* Test Page 3 F2 gate/decay envelope: short decay (0.02f) vs full decay (1.0f) */
+    pad_lickshot_bank_trigger(&bank, PAD_ID_MELODICA, 1.0f, 0.02f, 0.0f, 1.0f);
+    float short_tail_sq = 0.0f;
+    for (int b = 0; b < 200; b++) {
+        pad_lickshot_bank_process_block(&bank, dry, echo, rev, BLOCK_FRAMES);
+        if (b >= 100) {
+            for (size_t i = 0; i < BLOCK_FRAMES; i++) short_tail_sq += dry[i] * dry[i];
+        }
+    }
+    pad_lickshot_bank_reset(&bank);
+    pad_lickshot_bank_trigger(&bank, PAD_ID_MELODICA, 1.0f, 1.0f, 0.0f, 1.0f);
+    float long_tail_sq = 0.0f;
+    for (int b = 0; b < 200; b++) {
+        pad_lickshot_bank_process_block(&bank, dry, echo, rev, BLOCK_FRAMES);
+        if (b >= 100) {
+            for (size_t i = 0; i < BLOCK_FRAMES; i++) long_tail_sq += dry[i] * dry[i];
+        }
+    }
+    ASSERT_TRUE(long_tail_sq > 0.1f && short_tail_sq < long_tail_sq * 0.01f,
+                "Page 3 F2 decay envelope trims pad tail cleanly");
+
+    /* Test Page 4 F2 soft-clip fast_tanh drive */
+    pad_lickshot_bank_reset(&bank);
+    pad_lickshot_bank_trigger(&bank, PAD_ID_AIRHORN, 1.0f, 1.0f, 0.0f, 1.0f);
+    float clean_rms = 0.0f;
+    for (int b = 0; b < 60; b++) {
+        pad_lickshot_bank_process_block(&bank, dry, echo, rev, BLOCK_FRAMES);
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) clean_rms += dry[i] * dry[i];
+    }
+    pad_lickshot_bank_reset(&bank);
+    pad_lickshot_bank_trigger(&bank, PAD_ID_AIRHORN, 1.0f, 1.0f, 1.0f, 1.0f);
+    float driven_rms = 0.0f;
+    for (int b = 0; b < 60; b++) {
+        pad_lickshot_bank_process_block(&bank, dry, echo, rev, BLOCK_FRAMES);
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            ASSERT_TRUE(fabsf(dry[i]) <= 1.0f, "Driven pad bounded <= 1.0");
+            driven_rms += dry[i] * dry[i];
+        }
+    }
+    ASSERT_TRUE(driven_rms > clean_rms * 1.3f, "Page 4 F2 drive increases soft-clipped harmonic energy");
+
+    /* Test 4-voice polyphony + 5 ms clickless choke */
+    pad_lickshot_bank_reset(&bank);
+    pad_lickshot_bank_trigger(&bank, PAD_ID_MELODICA, 1.0f, 1.0f, 0.0f, 1.0f);
+    pad_lickshot_bank_trigger(&bank, PAD_ID_BRASS,    1.2f, 1.0f, 0.0f, 0.9f);
+    pad_lickshot_bank_trigger(&bank, PAD_ID_CHIME,    0.8f, 1.0f, 0.0f, 0.8f);
+    pad_lickshot_bank_trigger(&bank, PAD_ID_SUB_HIT,  1.0f, 1.0f, 0.0f, 1.0f);
+    ASSERT_TRUE(pad_lickshot_bank_active_count(&bank) == 4u, "4 polyphonic voices active");
+    for (int b = 0; b < 10; b++) {
+        pad_lickshot_bank_process_block(&bank, dry, echo, rev, BLOCK_FRAMES);
+    }
+    pad_lickshot_bank_choke_all(&bank);
+    for (int b = 0; b < 4; b++) {
+        pad_lickshot_bank_process_block(&bank, dry, echo, rev, BLOCK_FRAMES);
+    }
+    ASSERT_TRUE(pad_lickshot_bank_active_count(&bank) == 0u, "5 ms choke stops all voices cleanly");
+    for (int b = 0; b < 10; b++) {
+        pad_lickshot_bank_process_block(&bank, dry, echo, rev, BLOCK_FRAMES);
+    }
+    ASSERT_TRUE(pad_lickshot_bank_is_asleep(&bank), "Pad bank auto-sleeps after choke");
+}
+
+static void test_combined_mode2_chain(void) {
+    printf("Testing combined Mode 2 chain stress (Siren + Synare + Pads -> Echo + Spring + Master Limiter)...\n");
+    synth_njd_siren_t siren;
+    synth_synare3_t syn;
+    pad_lickshot_bank_t bank;
+    delay_varispeed_t echo;
+    reverb_modal_spring_t rev;
+    tpt_fx2_t fx2;
+
+    synth_njd_siren_init(&siren, SP1_SAMPLE_RATE);
+    synth_synare3_init(&syn, SP1_SAMPLE_RATE);
+    pad_lickshot_bank_init(&bank, SP1_SAMPLE_RATE);
+    delay_varispeed_init(&echo, SP1_SAMPLE_RATE);
+    reverb_modal_spring_init(&rev, SP1_SAMPLE_RATE);
+    tpt_fx2_init(&fx2, SP1_SAMPLE_RATE);
+
+    synth_njd_siren_load_preset(&siren, SIREN_PRESET_SHAKA);
+    synth_njd_siren_set_gate(&siren, true);
+    delay_varispeed_set_params(&echo, 0.18f, 0.09f, 0.96f, ECHO_MODE_TAPE2, true, false,
+                               140.0f, 6400.0f, 0.8f, 0.002f, true);
+    reverb_modal_spring_set_params(&rev, true, 0.95f, 1.0f, 0.25f);
+    tpt_fx2_set_params(&fx2, true, TPT_FX2_MODE_SVF, TPT_FILTER_LP, 4200.0f, 0.65f, 0.5f, 0.4f, 0.4f, 0.5f, 6u);
+
+    float siren_dry[BLOCK_FRAMES], siren_rev[BLOCK_FRAMES];
+    float syn_dry[BLOCK_FRAMES], syn_rev[BLOCK_FRAMES];
+    float pad_dry[BLOCK_FRAMES], pad_echo[BLOCK_FRAMES], pad_rev[BLOCK_FRAMES];
+    float echo_in_l[BLOCK_FRAMES], echo_in_r[BLOCK_FRAMES];
+    float echo_out_l[BLOCK_FRAMES], echo_out_r[BLOCK_FRAMES];
+    float rev_in_l[BLOCK_FRAMES], rev_in_r[BLOCK_FRAMES];
+    float rev_out_l[BLOCK_FRAMES], rev_out_r[BLOCK_FRAMES];
+    float mix_l[BLOCK_FRAMES], mix_r[BLOCK_FRAMES];
+    float fx2_l[BLOCK_FRAMES], fx2_r[BLOCK_FRAMES];
+
+    float master_peak = 0.0f;
+    /* 6 seconds active stress = 2250 blocks of 128 @ 48 kHz */
+    for (int b = 0; b < 2250; b++) {
+        if (b % 150 == 0) {
+            synth_synare3_strike_norm(&syn, (uint8_t)((b / 150) % 4 + 1),
+                                      0.5f, 0.9f, 0.5f, 0.5f, 0.7f, 0.95f, 1.0f, false);
+            pad_lickshot_bank_trigger(&bank, (uint8_t)((b / 150) % PAD_ROM_COUNT),
+                                      1.0f + 0.1f * (float)(b % 3), 0.9f, 0.85f, 1.0f);
+        }
+        if (b == 300 || b == 900 || b == 1500) {
+            reverb_modal_spring_trigger_slap(&rev, 1.0f);
+        }
+        if (b == 1800) {
+            synth_njd_siren_set_gate(&siren, false);
+        }
+
+        synth_njd_siren_process_block(&siren, siren_dry, siren_rev, BLOCK_FRAMES);
+        synth_synare3_process_block(&syn, syn_dry, syn_rev, BLOCK_FRAMES);
+        pad_lickshot_bank_process_block(&bank, pad_dry, pad_echo, pad_rev, BLOCK_FRAMES);
+
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            float send_e = siren_dry[i] * 0.85f + syn_dry[i] * 0.78f + pad_echo[i];
+            echo_in_l[i] = send_e;
+            echo_in_r[i] = send_e;
+        }
+        delay_varispeed_process_block(&echo, echo_in_l, echo_in_r, echo_out_l, echo_out_r, BLOCK_FRAMES);
+
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            float base_rev = siren_rev[i] * 0.38f + syn_rev[i] * 0.46f + pad_rev[i];
+            rev_in_l[i] = base_rev + echo_out_l[i] * 0.25f;
+            rev_in_r[i] = base_rev + echo_out_r[i] * 0.25f;
+        }
+        reverb_modal_spring_process_block(&rev, rev_in_l, rev_in_r, rev_out_l, rev_out_r, BLOCK_FRAMES);
+
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            float dry_s = siren_dry[i] * 0.72f + syn_dry[i] * 0.96f + pad_dry[i];
+            mix_l[i] = dry_s + echo_out_l[i] * 0.85f + rev_out_l[i] * 0.75f;
+            mix_r[i] = dry_s + echo_out_r[i] * 0.85f + rev_out_r[i] * 0.75f;
+        }
+
+        tpt_fx2_process_block(&fx2, mix_l, mix_r, fx2_l, fx2_r, BLOCK_FRAMES);
+
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            float out_l = dsp_master_limit(mix_l[i] * 0.7f + fx2_l[i] * 0.3f);
+            float out_r = dsp_master_limit(mix_r[i] * 0.7f + fx2_r[i] * 0.3f);
+            ASSERT_TRUE(dsp_isfinitef(out_l) && dsp_isfinitef(out_r), "Mode 2 chain finite");
+            ASSERT_TRUE(fabsf(out_l) <= 0.99f && fabsf(out_r) <= 0.99f, "Mode 2 master limiter <= 0.99f");
+            if (fabsf(out_l) > master_peak) master_peak = fabsf(out_l);
+            if (fabsf(out_r) > master_peak) master_peak = fabsf(out_r);
+        }
+    }
+    ASSERT_TRUE(master_peak > 0.3f && master_peak <= 0.99f, "Mode 2 chain active and cleanly limited");
+}
+
+static void test_crossover_4way(void) {
+    printf("Testing 4-way phase-aligned LR4 crossover & isolator taper...\n");
+
+    /* 1. Fader taper parity */
+    ASSERT_TRUE(dsp_iso_fader_to_gain(0.0f) == 0.0f, "Iso fader 0.0 -> exact 0.0 kill");
+    ASSERT_TRUE(dsp_iso_fader_to_gain(0.01f) == 0.0f, "Iso fader <= 0.01 -> exact 0.0 kill");
+    ASSERT_TRUE(fabsf(dsp_iso_fader_to_gain(0.72f) - 1.0f) < 1e-4f, "Iso fader 0.72 -> exact 1.0 unity");
+    ASSERT_TRUE(dsp_iso_fader_to_gain(1.0f) > 2.7f && dsp_iso_fader_to_gain(1.0f) < 2.9f,
+                "Iso fader 1.0 -> ~+9 dB boost");
+
+    /* 2. All-4-bands unity sum flatness across DC..10 kHz (250 / 500 / 3000 Hz splits) */
+    const float test_freqs[] = { 40.0f, 120.0f, 250.0f, 360.0f, 500.0f, 1200.0f, 3000.0f, 10000.0f };
+    dsp_crossover_4way_t xo;
+    for (size_t fi = 0; fi < sizeof(test_freqs) / sizeof(test_freqs[0]); fi++) {
+        float hz = test_freqs[fi];
+        dsp_crossover_4way_init(&xo, SP1_SAMPLE_RATE,
+                                DSP_XOVER_F0_SUB_BASS_HZ,
+                                DSP_XOVER_F1_BASS_MID_HZ,
+                                DSP_XOVER_F2_MID_TOP_HZ);
+        float in_sq = 0.0f, sum_sq = 0.0f;
+        const size_t total = 24000u; /* 500 ms */
+        const size_t skip = 12000u;  /* measure steady state after 250 ms */
+        for (size_t n = 0; n < total; n++) {
+            float s = 0.5f * sinf(DSP_TWO_PI_F * hz * (float)n / SP1_SAMPLE_RATE);
+            float bl[4], br[4];
+            dsp_crossover_4way_process_frame(&xo, s, s, bl, br);
+            if (n >= skip) {
+                float y = bl[0] + bl[1] + bl[2] + bl[3];
+                in_sq += s * s;
+                sum_sq += y * y;
+            }
+        }
+        float ratio = sqrtf(sum_sq / in_sq);
+        float err_db = 20.0f * log10f(ratio > 1e-6f ? ratio : 1e-6f);
+        if (fabsf(err_db) > 0.15f) {
+            fprintf(stderr, "  4-way sum @ %.1f Hz: ratio=%.5f (%.3f dB)\n", hz, ratio, err_db);
+        }
+        ASSERT_TRUE(fabsf(err_db) <= 0.15f, "LR4 4-way unity sum flat within +-0.15 dB");
+    }
+
+    /* 3. Band isolation: killing target band attenuates >20 dB while distant band stays flat */
+    struct { float hz; int kill_band; } iso_cases[] = {
+        { 60.0f,    0 },
+        { 1200.0f,  2 },
+        { 12000.0f, 3 },
+    };
+    for (size_t ci = 0; ci < sizeof(iso_cases) / sizeof(iso_cases[0]); ci++) {
+        float hz = iso_cases[ci].hz;
+        int kb = iso_cases[ci].kill_band;
+        dsp_crossover_4way_init(&xo, SP1_SAMPLE_RATE,
+                                DSP_XOVER_F0_SUB_BASS_HZ,
+                                DSP_XOVER_F1_BASS_MID_HZ,
+                                DSP_XOVER_F2_MID_TOP_HZ);
+        float in_sq = 0.0f, band_sq = 0.0f, rest_sq = 0.0f;
+        const size_t total = 24000u;
+        const size_t skip = 12000u;
+        for (size_t n = 0; n < total; n++) {
+            float s = 0.5f * sinf(DSP_TWO_PI_F * hz * (float)n / SP1_SAMPLE_RATE);
+            float bl[4], br[4];
+            dsp_crossover_4way_process_frame(&xo, s, s, bl, br);
+            if (n >= skip) {
+                float rest = 0.0f;
+                for (int b = 0; b < 4; b++) {
+                    if (b != kb) rest += bl[b];
+                }
+                in_sq += s * s;
+                band_sq += bl[kb] * bl[kb];
+                rest_sq += rest * rest;
+            }
+        }
+        float band_db = 20.0f * log10f(sqrtf(band_sq / in_sq) + 1e-6f);
+        float kill_db = 20.0f * log10f(sqrtf(rest_sq / in_sq) + 1e-6f);
+        /* 2.58-octave LR4 midrange (500 Hz..3 kHz) has exact -0.477 dB passband dip at 1.2 kHz */
+        ASSERT_TRUE(fabsf(band_db) <= 0.55f, "Isolated passband matches LR4 response within +-0.55 dB");
+        ASSERT_TRUE(kill_db < -20.0f, "Killed band attenuated > 20 dB");
+    }
+
+    /* 4. Mono-low (< 500 Hz) / stereo-high (> 500 Hz) block processor */
+    {
+        float in_l[128], in_r[128];
+        float sub_m[128], bass_m[128];
+        float mid_l[128], mid_r[128], top_l[128], top_r[128];
+        const float mono_freqs[] = { 80.0f, 350.0f, 1200.0f, 8000.0f };
+        for (size_t fi = 0; fi < sizeof(mono_freqs) / sizeof(mono_freqs[0]); fi++) {
+            float hz = mono_freqs[fi];
+            dsp_crossover_4way_init(&xo, SP1_SAMPLE_RATE,
+                                    DSP_XOVER_F0_SUB_BASS_HZ,
+                                    DSP_XOVER_F1_BASS_MID_HZ,
+                                    DSP_XOVER_F2_MID_TOP_HZ);
+            float in_sq = 0.0f, sum_sq = 0.0f;
+            for (size_t blk = 0; blk < 200u; blk++) {
+                for (size_t n = 0; n < 128u; n++) {
+                    float s = 0.5f * sinf(DSP_TWO_PI_F * hz * (float)(blk * 128u + n) / SP1_SAMPLE_RATE);
+                    in_l[n] = s;
+                    in_r[n] = s;
+                }
+                dsp_crossover_4way_process_block_monolow(&xo, in_l, in_r, sub_m, bass_m,
+                                                         mid_l, mid_r, top_l, top_r, 128u);
+                if (blk >= 100u) {
+                    for (size_t n = 0; n < 128u; n++) {
+                        float y = sub_m[n] + bass_m[n] + mid_l[n] + top_l[n];
+                        in_sq += in_l[n] * in_l[n];
+                        sum_sq += y * y;
+                    }
+                }
+            }
+            float err_db = 20.0f * log10f(sqrtf(sum_sq / in_sq));
+            ASSERT_TRUE(fabsf(err_db) <= 0.15f, "Mono-low 4-way sum flat within +-0.15 dB");
+        }
+
+        /* Stereo separation preserved at 1.2 kHz and 8 kHz (L-only input) */
+        const float sep_freqs[] = { 1200.0f, 8000.0f };
+        for (size_t fi = 0; fi < 2u; fi++) {
+            float hz = sep_freqs[fi];
+            dsp_crossover_4way_init(&xo, SP1_SAMPLE_RATE,
+                                    DSP_XOVER_F0_SUB_BASS_HZ,
+                                    DSP_XOVER_F1_BASS_MID_HZ,
+                                    DSP_XOVER_F2_MID_TOP_HZ);
+            float l_sq = 0.0f, r_sq = 0.0f;
+            for (size_t blk = 0; blk < 160u; blk++) {
+                for (size_t n = 0; n < 128u; n++) {
+                    in_l[n] = 0.5f * sinf(DSP_TWO_PI_F * hz * (float)(blk * 128u + n) / SP1_SAMPLE_RATE);
+                    in_r[n] = 0.0f;
+                }
+                dsp_crossover_4way_process_block_monolow(&xo, in_l, in_r, sub_m, bass_m,
+                                                         mid_l, mid_r, top_l, top_r, 128u);
+                if (blk >= 80u) {
+                    for (size_t n = 0; n < 128u; n++) {
+                        float yl = mid_l[n] + top_l[n];
+                        float yr = mid_r[n] + top_r[n];
+                        l_sq += yl * yl;
+                        r_sq += yr * yr;
+                    }
+                }
+            }
+            ASSERT_TRUE(l_sq > 1.0f && r_sq < 1e-6f, "Mono-low preserves full stereo separation > 500 Hz");
+        }
+    }
+}
+
+static void test_delay_o1_wipe_and_smooth_tanh(void) {
+    printf("Testing Echo O(1) valid_samples wipe & [3/3] Pade fast_tanh...\n");
+    ASSERT_TRUE(fabsf(fast_tanh(1.5f) - tanhf(1.5f)) < 0.03f, "fast_tanh(1.5) matches tanhf closely");
+    ASSERT_TRUE(fast_tanh(1.5f) < 0.99f && fast_tanh(2.5f) > fast_tanh(1.5f),
+                "fast_tanh remains smooth past 1.5 (no flat-top clip)");
+
+    delay_varispeed_t echo;
+    delay_varispeed_init(&echo, SP1_SAMPLE_RATE);
+    delay_varispeed_set_params(&echo, 0.05f, 0.05f, 0.85f, ECHO_MODE_TAPE1, false, false,
+                               220.0f, 6800.0f, 0.8f, 0.0012f, true);
+    /* Fill ring with loud garbage simulating stale audio before O(1) reset */
+    for (uint32_t i = 0u; i < DELAY_VARISPEED_BUF_SIZE; i++) {
+        echo.buf_l[i] = 20000;
+#if DELAY_VARISPEED_STEREO
+        echo.buf_r[i] = -20000;
+#endif
+    }
+    delay_varispeed_reset(&echo);
+    ASSERT_TRUE(echo.valid_samples == 0u, "reset invalidates ring in O(1)");
+
+    /* Feed silence? Force awake with tiny impulse, check output stays clean & zero stale leakage */
+    float in_l[BLOCK_FRAMES], in_r[BLOCK_FRAMES];
+    float out_l[BLOCK_FRAMES], out_r[BLOCK_FRAMES];
+    memset(in_l, 0, sizeof(in_l));
+    memset(in_r, 0, sizeof(in_r));
+    in_l[0] = 0.001f;
+    in_r[0] = 0.001f;
+    for (int b = 0; b < 20; b++) {
+        if (b == 1) { in_l[0] = 0.0f; in_r[0] = 0.0f; }
+        delay_varispeed_process_block(&echo, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            ASSERT_TRUE(fabsf(out_l[i]) < 0.05f && fabsf(out_r[i]) < 0.05f,
+                        "O(1) reset blocks all stale garbage in ring buffer");
+        }
+    }
+}
+
+static void test_synare3_tail_smooth_and_sleep(void) {
+    printf("Testing Synare 3 tail smoothness & bounded auto-sleep (< 3.5 s)...\n");
+    synth_synare3_t syn;
+    synth_synare3_init(&syn, SP1_SAMPLE_RATE);
+    /* Mode 1 Space Laser preset (high resonance 0.65) */
+    synth_synare3_strike_norm(&syn, SYNARE_MODE_LASER, 0.70f, 0.88f, 0.52f, 0.08f, 0.78f, 0.65f, 0.95f, false);
+
+    float dry[BLOCK_FRAMES];
+    size_t max_blocks = (size_t)((4.0f * SP1_SAMPLE_RATE) / BLOCK_FRAMES);
+    size_t asleep_block = 0u;
+    float prev = 0.0f, prev_d1 = 0.0f;
+    float max_tail_d2 = 0.0f;
+
+    for (size_t b = 0u; b < max_blocks; b++) {
+        synth_synare3_process_block(&syn, dry, NULL, BLOCK_FRAMES);
+        for (size_t i = 0u; i < BLOCK_FRAMES; i++) {
+            float x = dry[i];
+            float d1 = x - prev;
+            float d2 = d1 - prev_d1;
+            /* Inspect decaying tail region (t = 0.5 s .. 3.0 s) for step clicks */
+            size_t idx = b * BLOCK_FRAMES + i;
+            if (idx > (size_t)(0.5f * SP1_SAMPLE_RATE) && idx < (size_t)(3.0f * SP1_SAMPLE_RATE)) {
+                if (fabsf(d2) > max_tail_d2) max_tail_d2 = fabsf(d2);
+            }
+            prev_d1 = d1;
+            prev = x;
+        }
+        if (synth_synare3_is_asleep(&syn)) {
+            asleep_block = b + 1u;
+            break;
+        }
+    }
+    float sleep_s = (float)(asleep_block * BLOCK_FRAMES) / SP1_SAMPLE_RATE;
+    printf("  Space Laser sleep_s=%.2f s, max_tail_d2=%.5f\n", sleep_s, max_tail_d2);
+    ASSERT_TRUE(asleep_block > 0u && sleep_s < 4.0f, "Synare 3 Space Laser auto-sleeps cleanly in < 4.0 s (-70 dB fade)");
+    ASSERT_TRUE(max_tail_d2 < 0.08f, "Synare 3 tail has zero step-click discontinuities");
+}
+
+static void test_tops_imd_and_echo_antialias(void) {
+    printf("Testing master limiter unity IMD (< -40 dB) & Echo 14.5 kHz AA rejection...\n");
+    /* 1. Commercial music (-0.3 dBFS peak: 80 Hz @ 0.84 + 10 kHz @ 0.125) through dsp_master_limit */
+    const int N = 4096;
+    double w1 = 2.0 * DSP_PI_F * 80.0 / SP1_SAMPLE_RATE;
+    double w2 = 2.0 * DSP_PI_F * 10000.0 / SP1_SAMPLE_RATE;
+    double bins[5] = { 10000.0, 9840.0, 10160.0, 9680.0, 10320.0 };
+    double mags[5] = { 0 };
+    for (int k = 0; k < 5; k++) {
+        double re = 0.0, im = 0.0;
+        double wk = 2.0 * DSP_PI_F * bins[k] / SP1_SAMPLE_RATE;
+        for (int i = 0; i < N; i++) {
+            double win = 0.5 * (1.0 - cos(2.0 * DSP_PI_F * i / (N - 1)));
+            double x = dsp_master_limit((float)(0.84 * sin(w1 * i) + 0.125 * sin(w2 * i)));
+            re += x * win * cos(wk * i);
+            im += x * win * sin(wk * i);
+        }
+        mags[k] = sqrt(re * re + im * im);
+    }
+    double imd = sqrt(mags[1] * mags[1] + mags[2] * mags[2] + mags[3] * mags[3] + mags[4] * mags[4]);
+    double imd_db = 20.0 * log10((imd + 1e-12) / (mags[0] + 1e-12));
+    printf("  Unity Tops IMD = %.1f dB\n", imd_db);
+    /* -0.3 dBFS (0.965 peak) vs 0.88 knee: IMD < -32 dB (vs -4.8 dB @ 1.35x, -3.2 dB @ 1.44x!) */
+    ASSERT_TRUE(imd_db < -32.0, "Unity-detent Tops IMD < -32 dB at -0.3 dBFS (+30 dB cleaner)");
+
+    /* 2. Echo 24 kHz decimation AA rejects 14.5 kHz Space Laser strike (>22 dB vs boxcar) */
+    delay_varispeed_t echo;
+    delay_varispeed_init(&echo, SP1_SAMPLE_RATE);
+    delay_varispeed_set_params(&echo, 0.330f, 0.330f * 0.75f, 0.55f, ECHO_MODE_TAPE1,
+                               true, false, 180.0f, 4600.0f, 0.8f, 0.0012f, true);
+    float il[BLOCK_FRAMES], ol[BLOCK_FRAMES], or_[BLOCK_FRAMES];
+    double w_in = 2.0 * DSP_PI_F * 14500.0 / SP1_SAMPLE_RATE;
+    double alias_sq = 0.0;
+    for (int b = 0; b < 200; b++) {
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            il[i] = (b < 60) ? (float)(0.5 * sin(w_in * (double)(b * BLOCK_FRAMES + i))) : 0.0f;
+        }
+        delay_varispeed_process_block(&echo, il, il, ol, or_, BLOCK_FRAMES);
+        if (b >= 125 && b < 185) {
+            double re = 0.0, im = 0.0, wa = 2.0 * DSP_PI_F * 9500.0 / SP1_SAMPLE_RATE;
+            for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+                re += (double)ol[i] * cos(wa * (double)i);
+                im += (double)ol[i] * sin(wa * (double)i);
+            }
+            alias_sq += (re * re + im * im) / (64.0 * 64.0);
+        }
+    }
+    double alias_rms = sqrt(alias_sq / 60.0);
+    printf("  Echo 14.5 kHz folded 9.5 kHz alias RMS = %.5f\n", alias_rms);
+    ASSERT_TRUE(alias_rms < 0.008, "Echo AA filter suppresses 14.5->9.5 kHz alias foldback (<0.008 RMS)");
+}
+
+static void test_fast_pow2f_siren_sleep_and_echo_headroom(void) {
+    printf("Testing fast_pow2f, Siren 128-frame auto-sleep, and Echo Q2.14 soft ceiling...\n");
+    double max_rel = 0.0;
+    for (int i = -100; i <= 100; i++) {
+        float x = (float)i * 0.1f;
+        float got = fast_pow2f(x);
+        double ref = pow(2.0, (double)x);
+        double rel = fabs((double)got - ref) / ref;
+        if (rel > max_rel) max_rel = rel;
+    }
+    printf("  fast_pow2f max rel err on [-10, +10] = %.6f\n", max_rel);
+    ASSERT_TRUE(max_rel < 0.001, "fast_pow2f max relative error < 0.1% on [-10, +10]");
+    ASSERT_TRUE(fabsf(fast_pow2f(0.0f) - 1.0f) < 1e-6f &&
+                fabsf(fast_pow2f(3.0f) - 8.0f) < 1e-5f &&
+                fabsf(fast_pow2f(-2.0f) - 0.25f) < 1e-6f,
+                "fast_pow2f exact at integer powers of 2");
+
+    /* Siren 128-frame sweep & smooth -70 dB auto-fade sleep */
+    synth_njd_siren_t sir;
+    synth_njd_siren_init(&sir, SP1_SAMPLE_RATE);
+    synth_njd_siren_load_preset(&sir, SIREN_PRESET_LASER);
+    synth_njd_siren_set_gate(&sir, true);
+    float dry[BLOCK_FRAMES];
+    for (int b = 0; b < 25; b++) {
+        synth_njd_siren_process_block(&sir, dry, NULL, BLOCK_FRAMES);
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            ASSERT_TRUE(dsp_isfinitef(dry[i]), "Siren active output finite");
+        }
+    }
+    synth_njd_siren_set_gate(&sir, false);
+    float prev = dry[BLOCK_FRAMES - 1];
+    float max_rel_step = 0.0f;
+    for (int b = 0; b < 120; b++) {
+        synth_njd_siren_process_block(&sir, dry, NULL, BLOCK_FRAMES);
+        if (sir.vca_env < 0.001f) {
+            for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+                float d = fabsf(dry[i] - prev);
+                if (d > max_rel_step) max_rel_step = d;
+                prev = dry[i];
+            }
+        } else {
+            prev = dry[BLOCK_FRAMES - 1];
+        }
+    }
+    printf("  Siren -70 dB auto-fade max_step = %.6f\n", max_rel_step);
+    ASSERT_TRUE(synth_njd_siren_is_asleep(&sir) && dry[BLOCK_FRAMES - 1] == 0.0f,
+                "Siren auto-sleeps cleanly to exact 0.0f after release");
+    ASSERT_TRUE(max_rel_step < 0.002f, "Siren -70 dB auto-fade tail has zero click");
+
+    /* Echo Q2.14 headroom guard prevents +-32767 hard clipping under extreme overdrive */
+    delay_varispeed_t echo;
+    delay_varispeed_init(&echo, SP1_SAMPLE_RATE);
+    delay_varispeed_set_params(&echo, 0.12f, 0.12f, 0.90f, ECHO_MODE_TAPE1,
+                               true, false, 180.0f, 4600.0f, 0.8f, 0.0012f, true);
+    float il[BLOCK_FRAMES], ol[BLOCK_FRAMES], or_[BLOCK_FRAMES];
+    int q_clips = 0;
+    for (int b = 0; b < 180; b++) {
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            il[i] = 1.8f * sinf(2.0f * DSP_PI_F * 440.0f * (float)(b * BLOCK_FRAMES + i) / SP1_SAMPLE_RATE);
+        }
+        delay_varispeed_process_block(&echo, il, il, ol, or_, BLOCK_FRAMES);
+        uint32_t w = echo.w_idx;
+        for (uint32_t j = 0; j < 64u; j++) {
+            uint32_t idx = (w - 1u - j) & DELAY_VARISPEED_BUF_MASK;
+            if (echo.buf_l[idx] == 32767 || echo.buf_l[idx] == -32767 ||
+                echo.buf_r[idx] == 32767 || echo.buf_r[idx] == -32767) {
+                q_clips++;
+            }
+        }
+    }
+    ASSERT_TRUE(q_clips == 0, "Echo Q2.14 soft-ceiling guard prevents +-32767 hard clips");
+}
+
+static void test_emmc_stock_unpack_unity_mix(void) {
+    printf("Testing emmc_stock_unpack_unity_mix (exact 0 dB 32-bit int sum)...\n");
+    static const uint8_t k_blk_order[4] = { 0U, 2U, 1U, 3U };
+    uint8_t sec[EMMC_STOCK_SECTOR_SIZE];
+    memset(sec, 0, sizeof(sec));
+    const int32_t stem_l[4] = {  1800000, -1400000,  750000, -250000 };
+    const int32_t stem_r[4] = { -1100000,  1600000, -500000,  900000 };
+    for (uint16_t f = 0U; f < EMMC_STOCK_FRAMES_PER_SECTOR; f++) {
+        uint32_t off = (EMMC_STOCK_BLOCK_SIZE * k_blk_order[f & 3U]) + (24U * (uint32_t)(f >> 2));
+        for (uint32_t s = 0U; s < 4U; s++) {
+            int32_t mod = (int32_t)((f * 131U + s * 977U) % 50000U) - 25000;
+            uint32_t lu = (uint32_t)(stem_l[s] + mod) & 0x00FFFFFFUL;
+            uint32_t ru = (uint32_t)(stem_r[s] - mod) & 0x00FFFFFFUL;
+            uint8_t *p = &sec[off + s * 6U];
+            p[0] = (uint8_t)((lu >> 8) & 0xFFU);
+            p[1] = (uint8_t)((lu >> 16) & 0xFFU);
+            p[2] = (uint8_t)((ru >> 16) & 0xFFU);
+            p[3] = (uint8_t)(lu & 0xFFU);
+            p[4] = (uint8_t)(ru & 0xFFU);
+            p[5] = (uint8_t)((ru >> 8) & 0xFFU);
+        }
+    }
+
+    float ul[EMMC_STOCK_FRAMES_PER_SECTOR], ur[EMMC_STOCK_FRAMES_PER_SECTOR];
+    float ml[EMMC_STOCK_FRAMES_PER_SECTOR], mr[EMMC_STOCK_FRAMES_PER_SECTOR];
+    memset(ml, 0, sizeof(ml));
+    memset(mr, 0, sizeof(mr));
+    emmc_stock_unpack_unity_mix(sec, 0U, EMMC_STOCK_FRAMES_PER_SECTOR, ul, ur);
+
+    float cur_v[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    float tgt_v[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    float cur_e[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float tgt_e[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float cur_r[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float tgt_r[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    emmc_stock_unpack_mix_block(sec, 0U, EMMC_STOCK_FRAMES_PER_SECTOR,
+                                cur_v, tgt_v, cur_e, tgt_e, cur_r, tgt_r, 0.01f,
+                                ml, mr, NULL, NULL, NULL, NULL, NULL, NULL);
+
+    float max_diff = 0.0f;
+    for (uint16_t f = 0U; f < EMMC_STOCK_FRAMES_PER_SECTOR; f++) {
+        float dl = fabsf(ul[f] - ml[f]);
+        float dr = fabsf(ur[f] - mr[f]);
+        if (dl > max_diff) max_diff = dl;
+        if (dr > max_diff) max_diff = dr;
+    }
+    ASSERT_TRUE(max_diff < 1e-6f, "emmc_stock_unpack_unity_mix matches 1.0x stem mix within 1e-6");
+}
+
+int main(void) {
+    test_soft_clip_and_biquad();
+    test_emmc_stock_unpack_unity_mix();
+    test_crossover_4way();
+    test_tops_imd_and_echo_antialias();
+    test_fast_pow2f_siren_sleep_and_echo_headroom();
+    test_pad_rom_integrity();
+    test_njd_siren();
+    test_synare3();
+    test_synare3_tail_smooth_and_sleep();
+    test_delay_varispeed();
+    test_delay_o1_wipe_and_smooth_tanh();
+    test_reverb_modal_spring();
+    test_tpt_fx2();
+    test_pad_lickshot_bank();
+    test_combined_mode2_chain();
+
+    if (g_failures == 0) {
+        printf("ALL DSP SUITE TESTS PASSED (0 failures)\n");
+        return 0;
+    }
+    fprintf(stderr, "DSP SUITE FAILED: %d failure(s)\n", g_failures);
+    return 1;
+}

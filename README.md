@@ -1,0 +1,103 @@
+# `(   (  ( dub+special )  )   )` — SP-1 Bare-Metal C11 Firmware
+
+Unified, clean-room bare-metal **C11** firmware for the **Teenage Engineering SP-1** (Nordic `nRF52840`, ARM Cortex-M4F @ 64 MHz). Preserves the stock `128 KB` `T1 + T4` USB bootloader (`0x00000000..0x0001FFFF`), leaves the internal `4 GB` eMMC layout intact, and packs four performance modes into a single binary.
+
+> **Important Notice — Source-Only Repository & Hardware Risk:**
+> - This repository contains **only** the source code, linker script, build/ROM scripts, and host unit tests required to compile `dub_special.bin` (`.hex` / `.elf` / `.map`). **No flashing or hardware diagnostic utilities are bundled.**
+> - Teenage Engineering never released official stock firmware binaries for the SP-1. Flashing custom firmware overwrites the factory firmware and cannot normally be reversed without SWD hardware access. **Build and use entirely at your own risk.**
+> - **Do not confuse** the Teenage Engineering SP-1 (slim aluminum enclosure, 4 vertical slide faders, `nRF52840`) with the circular 2021 Kano Stem Player.
+
+---
+
+## Operating Modes (Boot-Only Chords)
+
+Power-on chords are sampled **only at boot** so button combos such as `•• + T1..T4` remain free inside each mode:
+
+| Boot Chord | Mode | Summary |
+| --- | --- | --- |
+| `T1 + T4` *(at USB plug-in)* | **Stock Bootloader** | Preserved native recovery mode (`LED_TRACK1` solid) |
+| `••` *(3 s wake / default)* | **Mode 1 — 4-Way Preamp** | Auto-switching local eMMC `0 dB` master ↔ `48 kHz` UAC1 USB Audio In → mono-low (`< 500 Hz`) / stereo-high `LR4` isolator (`38–250 / 250–500 / 500–3k / 3–20k Hz`), pre-fader Echo sends, NJD Siren, Synare 3, 4-stage Phaser |
+| `•• + T1` *(or `T1`)* | **Mode 2 — 4-Track Stem Deck** | Stock `ALBUM_PRESENT` 4-stem eMMC playback (`CMD18` async `SPIM3` + `64 KB` 8-slot ring), direct stem faders, unified Mode 1 FX/synth surface, `24-PPQN` MIDI clock |
+| `•• + T2` *(or `T2`)* | **Mode 3 — FX & Synths** | NJD SE-1 Siren, Synare 3, and 24 kHz Lickshot bank + Varispeed Echo & 6-stage stereo Phaser + background UAC1 USB Audio In |
+| `•• + T3` *(or `T3`)* | **Mode 4 — MIDI Unit 1** | Class-compliant USB-MIDI 1.0 (`PID 0x5350`, Ch 1) + simultaneous 3.5 mm TRS Type-A MIDI Out (`CS42L42` HP guard engaged) |
+| `•• + T4` *(NOT `T1+T4`)* | **Mode 4 — MIDI Unit 2** | Second simultaneous MIDI unit (`PID 0x5351`, Ch 2) for dual-controller setups |
+
+---
+
+## Architecture & Resource Budgets
+
+- **Zero S-Bus RAM functions:** Hot DSP/HAL loops execute from Flash `I-Code` + `2 KB` I-Cache (`ICACHECNF = 1`), all `< 2,048 B`.
+- **Audio block size:** `128` stereo frames @ `48 kHz` (`2.67 ms`, `170,667` cycles/block budget).
+- **Memory layout (`firmware/ld/nrf52840_sp1.ld`):**
+  - App Flash: `0x00020000..0x000F6FFF` (`860 KB` max)
+  - NVS partition: `0x000F7000..0x000FEFFF` (`32 KB`, scratch-compacted)
+  - Reserved page: `0x000FF000..0x000FFFFF` (`4 KB`)
+  - SRAM: `256 KB` (`16 KB` stack budget reserved and enforced by `tools/verify_resources.py`)
+- **Zero proprietary SDK blobs:** Clean-room C11 register definitions (`firmware/bsp/nrf52840_regs.h`). The `CYBT-353027-02` Bluetooth module runs its untouched factory firmware over `UART0`.
+
+---
+
+## Prerequisites
+
+- **ARM Toolchain:** `arm-none-eabi-gcc` (with `arm-none-eabi-objcopy`, `arm-none-eabi-size`, `arm-none-eabi-nm`)
+- **Host C Compiler:** `cc` (`clang` or `gcc`) with AddressSanitizer + UBSan (disable via `SANITIZE=0` if unavailable)
+- **Build Tools:** GNU `make`, Python 3 (stdlib only)
+
+---
+
+## Build & Verify
+
+```bash
+# Run host C unit tests (DSP, Modes 1-4, UAC1, WICED HCI, NVS, WebHID protocol)
+make test
+
+# Build production firmware + enforce Flash/SRAM/I-Cache/stack/vector-table budgets
+make firmware
+
+# Optional: build minimal BSP/HAL smoke firmware into build/arm-smoke/
+make firmware SMOKE=1
+
+# Optional: include the modal spring reverb engine (compiled OFF by default)
+make firmware CONFIG_DUBSPECIAL_ENABLE_SPRING_REVERB=1
+
+# Regenerate deterministic Mode 3 Flash sample ROM (firmware/dsp/pad_rom_data.h)
+make gen-pads
+
+# Clean build artifacts
+make clean
+```
+
+### Build Outputs
+
+- `build/arm/dub_special.bin` — Raw binary linked at `0x00020000`
+- `build/arm/dub_special.hex` — Intel HEX (for SWD / J-Link workflows)
+- `build/arm/dub_special.elf` — Linked ELF with debug symbols
+- `build/arm/dub_special.map` — Linker memory map (audited by `tools/verify_resources.py`)
+
+---
+
+## Repository Layout
+
+| Path | Contents |
+| --- | --- |
+| `firmware/app/` | Main runtime loop (`main.c`) and `SMOKE=1` entry (`smoke_main.c`) |
+| `firmware/bsp/` | Startup vector table, clocks/GPIO/power/WDT BSP, clean-room `nRF52840` registers |
+| `firmware/dsp/` | 4-way LR4 crossover, Varispeed Space Echo, NJD Siren, Synare 3, TPT Phaser/SVF, Lickshot bank + ROM |
+| `firmware/hal/` | I2S/`CS42L42`/`TAS2505`, SAADC, PWM LEDs, `BQ24232` charger, eMMC `SPIM3`, NVS, UAC1, USB-MIDI 1.0, TRS MIDI, WebHID telemetry, `CYBT` WICED-HCI |
+| `firmware/ld/` | `nRF52840` SP-1 linker script (`0x00020000` origin) |
+| `firmware/modes/` | Modes 1–4 state machines and shared eMMC streaming deck |
+| `firmware/ui/` | Button ladder gesture engine, soft-takeover fader pickup, PWM LED views |
+| `tools/` | `verify_resources.py` (budget & symbol gate) and `gen_pad_rom.py` (ROM generator) |
+| `tests/` | Host hardware simulator + DSP, Modes, and UAC1/CYBT C verification suites |
+
+---
+
+## USB Vendor / Product ID Notice (`pid.codes`)
+
+`VID 0x1209` / `PID 0x5350` (`"dub+special SP-1 #1"`), `PID 0x5351` (`"dub+special SP-1 #2"`), and `PID 0x5352` (`"dub+special SP-1 FX"`) in `firmware/hal/hal_usbd_midi1.h` and `firmware/hal/hal_usbd_uac1.h` are **local development IDs only** and are **not yet registered on `pid.codes`**. Do not ship public prebuilt binaries or commercial hardware using these IDs until officially assigned PIDs are merged.
+
+---
+
+## License
+
+Licensed under the **Mozilla Public License Version 2.0 (`MPL-2.0`)** — see [`LICENSE`](LICENSE). Third-party references and community attributions are preserved in [`ATTRIBUTIONS.md`](ATTRIBUTIONS.md).
