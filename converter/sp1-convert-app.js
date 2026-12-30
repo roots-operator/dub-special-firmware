@@ -55,7 +55,7 @@
     const panel = $('storagePanel');
     const exitBtn = $('btnExitXfer');
     const wipeWrap = $('wipeR1Wrap');
-    if (!activeTransport || !deviceState) {
+    if (!activeTransport) {
       if (badge) { badge.textContent = 'Disconnected'; badge.className = 'conn-pill'; }
       if (panel) panel.hidden = true;
       if (exitBtn) exitBtn.disabled = true;
@@ -67,6 +67,11 @@
       badge.className = 'conn-pill live';
     }
     if (exitBtn) exitBtn.disabled = false;
+    if (!deviceState) {
+      if (panel) panel.hidden = true;
+      if (wipeWrap) wipeWrap.hidden = true;
+      return;
+    }
     if (panel) panel.hidden = false;
 
     const cap = deviceState.cap;
@@ -716,7 +721,13 @@
         const t = new window.SP1R1tx.WebUsbR1txTransport();
         await t.connect();
         activeTransport = t;
-        await loadInventoryFromDevice(t);
+        deviceState = null;
+        renderQueue();
+        try {
+          await loadInventoryFromDevice(t);
+        } catch (invErr) {
+          setStatus(`Connected, but failed to read SP-1 catalog: ${invErr.message}. You can still click Exit Transfer Mode.`, 'warn');
+        }
       } catch (err) {
         activeTransport = null;
         deviceState = null;
@@ -730,7 +741,13 @@
         const t = new window.SP1R1tx.WsR1txTransport();
         await t.connect();
         activeTransport = t;
-        await loadInventoryFromDevice(t);
+        deviceState = null;
+        renderQueue();
+        try {
+          await loadInventoryFromDevice(t);
+        } catch (invErr) {
+          setStatus(`Connected, but failed to read SP-1 catalog: ${invErr.message}. You can still click Exit Transfer Mode.`, 'warn');
+        }
       } catch (err) {
         activeTransport = null;
         deviceState = null;

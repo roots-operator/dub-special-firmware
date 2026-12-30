@@ -84,15 +84,31 @@
       const frame = packFrame(cmd, payload, flags);
       await this.device.transferOut(3, frame);
       if (frame.length % 64 === 0) await this.device.transferOut(3, new Uint8Array(0));
-      const hdrRes = await this.device.transferIn(3, R1TX_HDR_BYTES);
-      const hdr = unpackHeader(new Uint8Array(hdrRes.data.buffer, hdrRes.data.byteOffset, hdrRes.data.byteLength));
+      /* Always request multiples of EP3 wMaxPacketSize (64 B) to avoid USB Babble errors */
+      const firstRes = await this.device.transferIn(3, 64);
+      if (firstRes.status !== 'ok') throw new Error(`USB IN error: ${firstRes.status}`);
+      const firstChunk = new Uint8Array(firstRes.data.buffer, firstRes.data.byteOffset, firstRes.data.byteLength);
+      if (firstChunk.length < R1TX_HDR_BYTES) {
+        throw new Error(`Short R1TX header (${firstChunk.length} B)`);
+      }
+      const hdr = unpackHeader(firstChunk.subarray(0, R1TX_HDR_BYTES));
       const body = new Uint8Array(hdr.len);
       let got = 0;
+      if (firstChunk.length > R1TX_HDR_BYTES && hdr.len > 0) {
+        const take = Math.min(firstChunk.length - R1TX_HDR_BYTES, hdr.len);
+        body.set(firstChunk.subarray(R1TX_HDR_BYTES, R1TX_HDR_BYTES + take), 0);
+        got += take;
+      }
       while (got < hdr.len) {
-        const res = await this.device.transferIn(3, Math.min(4096, hdr.len - got));
+        const rem = hdr.len - got;
+        const reqLen = Math.min(4096, Math.ceil(rem / 64) * 64);
+        const res = await this.device.transferIn(3, reqLen);
+        if (res.status !== 'ok') throw new Error(`USB IN error: ${res.status}`);
         const chunk = new Uint8Array(res.data.buffer, res.data.byteOffset, res.data.byteLength);
-        body.set(chunk, got);
-        got += chunk.length;
+        if (chunk.length === 0) throw new Error('Unexpected empty USB IN packet');
+        const take = Math.min(chunk.length, rem);
+        body.set(chunk.subarray(0, take), got);
+        got += take;
       }
       return { status: hdr.status, payload: body };
     }

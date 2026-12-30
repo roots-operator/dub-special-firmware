@@ -710,6 +710,34 @@ static bool s_xfer_fn_seen_released = false;
 static bool s_xfer_fn_holding = false;
 static uint32_t s_xfer_fn_press_ms = 0U;
 
+static void xfer_apply_power_chase(uint8_t leds[SP1_LED_COUNT], uint32_t held_ms) {
+    /* Matches M1–M4 apply_fn_poweroff_warning / led_views_compute_power_chase without linking led_views.c (SMOKE=1 safe). */
+    if (held_ms < 350U) return;
+    uint32_t raw_step = ((held_ms - 350U) / 110U) & 3U;
+    uint32_t head = 3U - raw_step;
+    uint32_t tail = (head + 1U) & 3U;
+    leds[SP1_LED_PLAY_1 + 0U] = 0U;
+    leds[SP1_LED_PLAY_1 + 1U] = 0U;
+    leds[SP1_LED_PLAY_1 + 2U] = 0U;
+    leds[SP1_LED_PLAY_1 + 3U] = 0U;
+    leds[SP1_LED_PLAY_1 + head] = 255U;
+    leds[SP1_LED_PLAY_1 + tail] = 55U;
+}
+
+static bool xfer_check_vbus_disconnect(void) {
+    if ((NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) == 0UL) {
+        uint32_t pm = __get_PRIMASK();
+        __disable_irq();
+        s_xfer_configured = false;
+        s_xfer_ep3_in_busy = false;
+        s_xfer_ep3_in_pending = false;
+        s_xfer_ep3_out_pending = false;
+        __set_PRIMASK(pm);
+        return true;
+    }
+    return false;
+}
+
 static bool xfer_read_exact(uint8_t *dst, size_t len, volatile bool *exit_flag, volatile bool *pwr_off_flag) {
     size_t got = 0U;
     while (got < len && !(*exit_flag) && !(*pwr_off_flag)) {
@@ -719,15 +747,14 @@ static bool xfer_read_exact(uint8_t *dst, size_t len, volatile bool *exit_flag, 
             *pwr_off_flag = true;
             break;
         }
-        if (s_xfer_fn_holding) {
+        if (s_xfer_fn_holding && held_ms >= 350U) {
             uint8_t leds[SP1_LED_COUNT];
             memset(leds, 0, sizeof(leds));
-            for (uint32_t i = 0U; i < 4U; i++) {
-                uint32_t th = i * 750U;
-                if (held_ms >= th + 750U) leds[SP1_LED_PLAY_1 + i] = 255U;
-                else if (held_ms > th) leds[SP1_LED_PLAY_1 + i] = (uint8_t)(((held_ms - th) * 255U) / 750U);
-            }
+            xfer_apply_power_chase(leds, held_ms);
             hal_leds_set_all(leds);
+        }
+        if (xfer_check_vbus_disconnect()) {
+            break;
         }
         uint16_t avail = xfer_rx_count();
         if (avail == 0U) {
@@ -755,20 +782,51 @@ static bool xfer_read_exact(uint8_t *dst, size_t len, volatile bool *exit_flag, 
     return got == len;
 }
 
-static void xfer_write_all(const uint8_t *src, size_t len, bool send_zlp) {
+static void xfer_write_all(const uint8_t *src, size_t len, bool send_zlp, volatile bool *pwr_off_flag) {
     size_t off = 0U;
     while (off < len || send_zlp) {
         bsp_wdt_feed();
-        if (!s_xfer_configured) return;
+        uint32_t held_ms = 0U;
+        if (xfer_poll_fn_power_off(&s_xfer_fn_seen_released, &s_xfer_fn_holding, &s_xfer_fn_press_ms, &held_ms)) {
+            if (pwr_off_flag) *pwr_off_flag = true;
+            return;
+        }
+        if (s_xfer_fn_holding && held_ms >= 350U) {
+            uint8_t leds[SP1_LED_COUNT];
+            memset(leds, 0, sizeof(leds));
+            xfer_apply_power_chase(leds, held_ms);
+            hal_leds_set_all(leds);
+        }
+        if (xfer_check_vbus_disconnect() || !s_xfer_configured) return;
         size_t chunk = len - off;
         if (chunk > 64U) chunk = 64U;
         if (chunk == 0U && !send_zlp) break;
         if (chunk == 0U) send_zlp = false;
 
-        /* Wait until EP3 IN is completely free */
+        /* Wait until EP3 IN is free (bounded 2000 ms, VBUS unplug guard, and •• 3 s power-off) */
+        uint32_t wait_t0 = bsp_millis();
         while (s_xfer_ep3_in_busy || s_xfer_ep3_in_pending) {
             bsp_wdt_feed();
-            if (!s_xfer_configured) return;
+            if (xfer_poll_fn_power_off(&s_xfer_fn_seen_released, &s_xfer_fn_holding, &s_xfer_fn_press_ms, &held_ms)) {
+                if (pwr_off_flag) *pwr_off_flag = true;
+                return;
+            }
+            if (s_xfer_fn_holding && held_ms >= 350U) {
+                uint8_t leds[SP1_LED_COUNT];
+                memset(leds, 0, sizeof(leds));
+                xfer_apply_power_chase(leds, held_ms);
+                hal_leds_set_all(leds);
+            }
+            if (xfer_check_vbus_disconnect() || !s_xfer_configured) return;
+            if ((uint32_t)(bsp_millis() - wait_t0) >= 2000U) {
+                uint32_t pm = __get_PRIMASK();
+                __disable_irq();
+                s_xfer_ep3_in_busy = false;
+                s_xfer_ep3_in_pending = false;
+                __set_PRIMASK(pm);
+                return;
+            }
+            bsp_delay_ms(1U);
         }
         if (chunk > 0U) {
             memcpy(s_xfer_ep3_tx_dma, src + off, chunk);
@@ -822,18 +880,15 @@ void hal_usbd_transfer_run(uint8_t *staging_16k, size_t staging_cap) {
             pwr_off_requested = true;
             break;
         }
-        /* Subtle pulsing Track LED indicator while in Transfer Mode (+ Side LED hold ramp for 3s off) */
+        (void)xfer_check_vbus_disconnect();
+        /* Subtle pulsing Track LED indicator while in Transfer Mode (+ M1–M4 power-off chase after 350 ms) */
         pulse = (pulse + 1U) & 0xFFU;
         memset(leds, 0, sizeof(leds));
         uint8_t br = (uint8_t)((pulse < 128U) ? (pulse * 2U) : ((255U - pulse) * 2U));
         leds[SP1_LED_TRACK_1] = s_xfer_configured ? br : (uint8_t)(br >> 2);
         leds[SP1_LED_TRACK_4] = s_xfer_configured ? (uint8_t)(255U - br) : 0U;
-        if (s_xfer_fn_holding) {
-            for (uint32_t i = 0U; i < 4U; i++) {
-                uint32_t th = i * 750U;
-                if (held_ms >= th + 750U) leds[SP1_LED_PLAY_1 + i] = 255U;
-                else if (held_ms > th) leds[SP1_LED_PLAY_1 + i] = (uint8_t)(((held_ms - th) * 255U) / 750U);
-            }
+        if (s_xfer_fn_holding && held_ms >= 350U) {
+            xfer_apply_power_chase(leds, held_ms);
         }
         hal_leds_set_all(leds);
 
@@ -890,7 +945,7 @@ void hal_usbd_transfer_run(uint8_t *staging_16k, size_t staging_cap) {
             eh.crc32_ieee = 0U;
             memcpy(rsp_hdr_buf, &eh, R1TX_HDR_BYTES);
             rsp_len = R1TX_HDR_BYTES;
-            xfer_write_all(rsp_hdr_buf, rsp_len, (rsp_len % 64U) == 0U);
+            xfer_write_all(rsp_hdr_buf, rsp_len, (rsp_len % 64U) == 0U, &pwr_off_requested);
         } else if (req_hdr.cmd == R1TX_CMD_READ_SECTOR8K) {
             /* Stream 12 B header + 8,192 B staging payload directly without duplicating buffer */
             r1tx_frame_hdr_t rh;
@@ -927,27 +982,42 @@ void hal_usbd_transfer_run(uint8_t *staging_16k, size_t staging_cap) {
             }
             memcpy(rsp_hdr_buf, &rh, R1TX_HDR_BYTES);
             if (rh.payload_len > 0U) {
-                xfer_write_all(rsp_hdr_buf, R1TX_HDR_BYTES, false);
-                xfer_write_all(staging_16k, rh.payload_len,
-                               ((R1TX_HDR_BYTES + rh.payload_len) % 64U) == 0U);
+                xfer_write_all(rsp_hdr_buf, R1TX_HDR_BYTES, false, &pwr_off_requested);
+                if (!pwr_off_requested && s_xfer_configured) {
+                    xfer_write_all(staging_16k, rh.payload_len,
+                                   ((R1TX_HDR_BYTES + rh.payload_len) % 64U) == 0U, &pwr_off_requested);
+                }
             } else {
-                xfer_write_all(rsp_hdr_buf, R1TX_HDR_BYTES, false);
+                xfer_write_all(rsp_hdr_buf, R1TX_HDR_BYTES, false, &pwr_off_requested);
             }
         } else {
             rsp_len = r1tx_handle_command(&st, &req_hdr, req_payload, rsp_hdr_buf, sizeof(rsp_hdr_buf));
             if (rsp_len > 0U) {
-                xfer_write_all(rsp_hdr_buf, rsp_len, (rsp_len % 64U) == 0U);
+                xfer_write_all(rsp_hdr_buf, rsp_len, (rsp_len % 64U) == 0U, &pwr_off_requested);
             }
             /* Drain EP3 IN ACK completely before dropping USBPULLUP on EXIT_TRANSFER */
-            if (st.exit_requested && s_xfer_configured) {
+            if (st.exit_requested && !pwr_off_requested && s_xfer_configured) {
                 uint32_t t_drain = bsp_millis();
                 while ((s_xfer_ep3_in_busy || s_xfer_ep3_in_pending) &&
+                       !xfer_check_vbus_disconnect() &&
                        s_xfer_configured &&
                        (uint32_t)(bsp_millis() - t_drain) < 500U) {
                     bsp_wdt_feed();
+                    uint32_t d_held = 0U;
+                    if (xfer_poll_fn_power_off(&s_xfer_fn_seen_released, &s_xfer_fn_holding, &s_xfer_fn_press_ms, &d_held)) {
+                        pwr_off_requested = true;
+                        break;
+                    }
+                    if (s_xfer_fn_holding && d_held >= 350U) {
+                        memset(leds, 0, sizeof(leds));
+                        xfer_apply_power_chase(leds, d_held);
+                        hal_leds_set_all(leds);
+                    }
                     bsp_delay_ms(1U);
                 }
-                bsp_delay_ms(20U);
+                if (!pwr_off_requested) {
+                    bsp_delay_ms(20U);
+                }
             }
         }
     }
