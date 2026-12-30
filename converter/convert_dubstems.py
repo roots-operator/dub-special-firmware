@@ -227,6 +227,9 @@ def encode_qoa_bytes(samples_i16: list[int] | tuple[int, ...], channels: int, sa
         frame_size = 8 + channels * (16 + slices_per_ch * 8)
         out.extend(struct.pack(">BBBBHH", channels, (sample_rate >> 16) & 0xFF, (sample_rate >> 8) & 0xFF, sample_rate & 0xFF, frame_len, frame_size))
         for c in range(channels):
+            for k in range(4):
+                hists[c][k] = max(-32768, min(32767, hists[c][k]))
+                weights[c][k] = max(-32768, min(32767, weights[c][k]))
             out.extend(struct.pack(">4h4h", *hists[c], *weights[c]))
 
         for si in range(0, frame_len, _QOA_SLICE_LEN):
@@ -249,7 +252,9 @@ def encode_qoa_bytes(samples_i16: list[int] | tuple[int, ...], channels: int, sa
                     for k, samp in enumerate(ch_s):
                         pred = _qoa_lms_predict(th, tw)
                         res = samp - pred
+                        # Exact reference qoa_div() symmetric round-away-from-zero
                         scaled = (res * recip + (1 << 15)) >> 16
+                        scaled += (1 if res > 0 else (-1 if res < 0 else 0)) - (1 if scaled > 0 else (-1 if scaled < 0 else 0))
                         if scaled < -8:
                             scaled = -8
                         elif scaled > 8:
@@ -262,6 +267,10 @@ def encode_qoa_bytes(samples_i16: list[int] | tuple[int, ...], channels: int, sa
                         elif rec < -32768:
                             rec = -32768
                         _qoa_lms_update(th, tw, rec, dq)
+                        # Reference qoa.h LMS weight-overflow penalty
+                        wp = ((tw[0] * tw[0] + tw[1] * tw[1] + tw[2] * tw[2] + tw[3] * tw[3]) >> 18) - 0x8FF
+                        if wp > 0:
+                            rank += wp * wp
                         err = samp - rec
                         rank += err * err
                         if rank >= best_rank:

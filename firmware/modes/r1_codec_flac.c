@@ -449,58 +449,147 @@ static __attribute__((noinline)) r1_flac_status_t flac_decode_warmup(r1_flac_dec
 
 static __attribute__((noinline)) r1_flac_status_t flac_decode_residuals_slice(r1_flac_dec_t *d,
                                                                               uint16_t max_step) {
-    r1_flac_br_t *br = &d->br;
+    /* Register-cached bitreader across the entire residual slice: avoids per-sample
+     * function calls and memory load/store traffic on Cortex-M4F. */
+    const uint8_t *const buf = d->br.buf;
+    const size_t len = d->br.len;
+    size_t byte_pos = d->br.byte_pos;
+    uint32_t bit_acc = d->br.bit_acc;
+    uint8_t bit_cnt = d->br.bit_cnt;
+
     int32_t *out = d->out_ch[d->cur_ch];
     const uint32_t nparts = 1UL << d->res_part_order;
     const uint16_t part_size = (uint16_t)(d->blocksize >> d->res_part_order);
     const uint8_t param_bits = (d->res_method == 0U) ? 4U : 5U;
     const uint8_t esc_val = (d->res_method == 0U) ? 15U : 31U;
 
+    uint16_t sidx = d->res_sample_idx;
+    const uint16_t bs = d->blocksize;
+    uint16_t pidx = d->res_part_idx;
+    uint16_t prem = d->res_part_rem;
+    uint8_t rparam = d->res_param;
+    bool runenc = d->res_unencoded;
+
     uint16_t done = 0U;
-    while (d->res_sample_idx < d->blocksize && done < max_step) {
-        if (d->res_part_rem == 0U) {
-            if (d->res_part_idx >= nparts) return R1_FLAC_ERROR;
-            uint32_t pval = 0U;
-            if (!br_read_u(br, param_bits, &pval)) return R1_FLAC_ERROR;
+    r1_flac_status_t status = R1_FLAC_OK;
+
+    while (sidx < bs && done < max_step) {
+        if (prem == 0U) {
+            if (pidx >= nparts) { status = R1_FLAC_ERROR; goto save_exit; }
+            while (bit_cnt <= 24U && byte_pos < len) {
+                bit_acc = (bit_acc << 8) | buf[byte_pos++];
+                bit_cnt = (uint8_t)(bit_cnt + 8U);
+            }
+            if (bit_cnt < param_bits) { status = R1_FLAC_ERROR; goto save_exit; }
+            uint8_t psh = (uint8_t)(bit_cnt - param_bits);
+            uint32_t pval = (bit_acc >> psh) & ((1UL << param_bits) - 1UL);
+            bit_cnt = psh;
+            bit_acc = (psh == 0U) ? 0U : (bit_acc & ((1UL << psh) - 1UL));
             if (pval == esc_val) {
-                uint32_t raw_b = 0U;
-                if (!br_read_u(br, 5U, &raw_b)) return R1_FLAC_ERROR;
-                d->res_unencoded = true;
-                d->res_param = (uint8_t)raw_b;
+                while (bit_cnt <= 24U && byte_pos < len) {
+                    bit_acc = (bit_acc << 8) | buf[byte_pos++];
+                    bit_cnt = (uint8_t)(bit_cnt + 8U);
+                }
+                if (bit_cnt < 5U) { status = R1_FLAC_ERROR; goto save_exit; }
+                uint8_t bsh = (uint8_t)(bit_cnt - 5U);
+                rparam = (uint8_t)((bit_acc >> bsh) & 0x1FU);
+                bit_cnt = bsh;
+                bit_acc = (bsh == 0U) ? 0U : (bit_acc & ((1UL << bsh) - 1UL));
+                runenc = true;
             } else {
-                d->res_unencoded = false;
-                d->res_param = (uint8_t)pval;
+                runenc = false;
+                rparam = (uint8_t)pval;
             }
-            d->res_part_rem = (d->res_part_idx == 0U)
-                                  ? (uint16_t)(part_size - d->sf_order)
-                                  : part_size;
-            d->res_part_idx++;
+            prem = (pidx == 0U) ? (uint16_t)(part_size - d->sf_order) : part_size;
+            pidx++;
         }
 
-        int32_t r = 0;
-        if (d->res_unencoded) {
-            if (d->res_param == 0U) {
-                r = 0;
-            } else if (!br_read_s(br, d->res_param, &r)) {
-                return R1_FLAC_ERROR;
+        if (runenc) {
+            /* Save back for rare unencoded escape path */
+            d->br.byte_pos = byte_pos;
+            d->br.bit_acc = bit_acc;
+            d->br.bit_cnt = bit_cnt;
+            int32_t r = 0;
+            if (rparam > 0U && !br_read_s(&d->br, rparam, &r)) {
+                status = R1_FLAC_ERROR;
+                goto save_state_only;
             }
-        } else {
-            uint32_t q = 0U, lo = 0U;
-            if (!br_read_unary(br, &q)) return R1_FLAC_ERROR;
-            if (!br_read_u(br, d->res_param, &lo)) return R1_FLAC_ERROR;
-            uint32_t folded = (q << d->res_param) | lo;
-            r = (int32_t)(folded >> 1) ^ -(int32_t)(folded & 1U);
+            byte_pos = d->br.byte_pos;
+            bit_acc = d->br.bit_acc;
+            bit_cnt = d->br.bit_cnt;
+            out[sidx++] = r;
+            prem--;
+            done++;
+            continue;
         }
-        out[d->res_sample_idx++] = r;
-        d->res_part_rem--;
-        done++;
+
+        /* Fast inner loop for Rice-coded samples within current partition */
+        uint16_t batch = prem;
+        if (batch > (uint16_t)(bs - sidx)) batch = (uint16_t)(bs - sidx);
+        if (batch > (uint16_t)(max_step - done)) batch = (uint16_t)(max_step - done);
+        const uint32_t rmask = (rparam == 0U) ? 0U : ((1UL << rparam) - 1UL);
+
+        for (uint16_t i = 0U; i < batch; i++) {
+            uint32_t q = 0U;
+            for (;;) {
+                while (bit_cnt <= 24U && byte_pos < len) {
+                    bit_acc = (bit_acc << 8) | buf[byte_pos++];
+                    bit_cnt = (uint8_t)(bit_cnt + 8U);
+                }
+                if (bit_cnt == 0U) { status = R1_FLAC_ERROR; goto save_exit; }
+                uint32_t val = bit_acc << (32U - bit_cnt);
+                if (val != 0U) {
+                    uint32_t lz = (uint32_t)__builtin_clz(val);
+                    if (lz < bit_cnt) {
+                        q += lz;
+                        uint8_t ncnt = (uint8_t)(bit_cnt - (lz + 1U));
+                        bit_cnt = ncnt;
+                        bit_acc = (ncnt == 0U) ? 0U : (bit_acc & ((1UL << ncnt) - 1UL));
+                        break;
+                    }
+                }
+                q += bit_cnt;
+                bit_acc = 0U;
+                bit_cnt = 0U;
+            }
+
+            uint32_t lo = 0U;
+            if (rparam > 0U) {
+                while (bit_cnt <= 24U && byte_pos < len) {
+                    bit_acc = (bit_acc << 8) | buf[byte_pos++];
+                    bit_cnt = (uint8_t)(bit_cnt + 8U);
+                }
+                if (bit_cnt < rparam) { status = R1_FLAC_ERROR; goto save_exit; }
+                uint8_t lsh = (uint8_t)(bit_cnt - rparam);
+                lo = (bit_acc >> lsh) & rmask;
+                bit_cnt = lsh;
+                bit_acc = (lsh == 0U) ? 0U : (bit_acc & ((1UL << lsh) - 1UL));
+            }
+            uint32_t folded = (q << rparam) | lo;
+            out[sidx++] = (int32_t)(folded >> 1) ^ -(int32_t)(folded & 1U);
+        }
+        prem = (uint16_t)(prem - batch);
+        done = (uint16_t)(done + batch);
     }
 
-    if (d->res_sample_idx < d->blocksize) {
-        return R1_FLAC_YIELD;
+    if (sidx < bs) {
+        status = R1_FLAC_YIELD;
+    } else {
+        d->phase = R1_FLAC_ST_SUBFRAME_RESTORE;
+        status = R1_FLAC_OK;
     }
-    d->phase = R1_FLAC_ST_SUBFRAME_RESTORE;
-    return R1_FLAC_OK;
+
+save_exit:
+    d->br.byte_pos = byte_pos;
+    d->br.bit_acc = bit_acc;
+    d->br.bit_cnt = bit_cnt;
+save_state_only:
+    d->res_sample_idx = sidx;
+    d->res_part_idx = pidx;
+    d->res_part_rem = prem;
+    d->res_param = rparam;
+    d->res_unencoded = runenc;
+    return status;
 }
 
 static __attribute__((noinline)) void flac_restore_fixed(int32_t *out, uint16_t bs, uint8_t ord) {

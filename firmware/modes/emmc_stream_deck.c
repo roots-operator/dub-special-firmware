@@ -234,6 +234,18 @@ static bool deck_r1_read_bytes_s(emmc_stream_deck_t *d, uint8_t s, uint32_t offs
     size_t done = 0U;
     uint8_t tmp512[512];
     while (rem > 0U) {
+        /* Fast multi-block direct read when 512-byte aligned (uses CMD18 burst, zero copy) */
+        if (in_blk == 0U && rem >= 512U) {
+            uint32_t nblks = rem / 512U;
+            if (!hal_emmc_read_blocks(base_lba + start_blk, nblks, dst + done)) {
+                return false;
+            }
+            uint32_t chunk = nblks * 512U;
+            done += chunk;
+            rem -= chunk;
+            start_blk += nblks;
+            continue;
+        }
         if (!hal_emmc_read_blocks(base_lba + start_blk, 1U, tmp512)) {
             return false;
         }
@@ -519,7 +531,9 @@ static __attribute__((noinline)) bool deck_r1_read_ima_s(emmc_stream_deck_t *d, 
     const float inv = 1.0f / 32768.0f;
     size_t blk_align = (st->blk_align > 0U) ? st->blk_align : 512U;
     uint16_t ch = (st->channels == 1U) ? 1U : 2U;
-    for (size_t i = 0U; i < n; i++) {
+    const int16_t *pcm = d->arena.r1_pcm.pcm[s];
+    size_t pos = 0U;
+    while (pos < n) {
         if (st->pcm_pos >= st->pcm_len) {
             if (!deck_refill_r1_bytes_s(d, s, d->arena.r1_pcm.in_buf[s], 2048U, blk_align)) return true;
             if ((size_t)st->read_len - (size_t)st->read_off < blk_align) return true;
@@ -531,9 +545,15 @@ static __attribute__((noinline)) bool deck_r1_read_ima_s(emmc_stream_deck_t *d, 
             st->pcm_pos = 0U;
             st->pcm_len = (uint16_t)got;
         }
-        uint16_t p = st->pcm_pos++;
-        out_l[i] = (float)d->arena.r1_pcm.pcm[s][p * 2U + 0U] * inv;
-        out_r[i] = (float)d->arena.r1_pcm.pcm[s][p * 2U + 1U] * inv;
+        size_t avail = (size_t)(st->pcm_len - st->pcm_pos);
+        size_t take = (n - pos < avail) ? (n - pos) : avail;
+        uint16_t p = st->pcm_pos;
+        for (size_t i = 0U; i < take; i++) {
+            out_l[pos + i] = (float)pcm[(p + i) * 2U + 0U] * inv;
+            out_r[pos + i] = (float)pcm[(p + i) * 2U + 1U] * inv;
+        }
+        st->pcm_pos = (uint16_t)(p + take);
+        pos += take;
     }
     return false;
 }
@@ -546,7 +566,8 @@ static __attribute__((noinline)) bool deck_r1_read_qoa_s(emmc_stream_deck_t *d, 
     uint8_t lms_base = (d->active_stream_count == 4U) ? (uint8_t)(s * 2U) : 0U;
     uint8_t max_ch = (d->active_stream_count == 4U) ? 2U : R1_QOA_MAX_CHANNELS;
     if (ch > max_ch) ch = max_ch;
-    for (size_t i = 0U; i < n; i++) {
+    size_t pos = 0U;
+    while (pos < n) {
         if (st->qoa_slice_pos >= st->qoa_slice_len) {
             if (st->qoa_frame_rem == 0U) {
                 size_t hdr_need = 8U + (size_t)ch * 16U;
@@ -565,31 +586,47 @@ static __attribute__((noinline)) bool deck_r1_read_qoa_s(emmc_stream_deck_t *d, 
             }
             size_t sl_need = (size_t)ch * 8U;
             if (!deck_refill_r1_bytes_s(d, s, d->arena.qoa.in_buf[s], 2048U, sl_need)) return true;
-            uint16_t take = (st->qoa_frame_rem < R1_QOA_SLICE_LEN) ? st->qoa_frame_rem : R1_QOA_SLICE_LEN;
+            uint16_t take_sl = (st->qoa_frame_rem < R1_QOA_SLICE_LEN) ? st->qoa_frame_rem : R1_QOA_SLICE_LEN;
             for (uint8_t c = 0U; c < ch; c++) {
                 r1_qoa_decode_slice(&d->codec_st.qoa_lms[lms_base + c],
                                     d->arena.qoa.in_buf[s] + st->read_off,
-                                    take, d->arena.qoa.slice_buf[lms_base + c]);
+                                    take_sl, d->arena.qoa.slice_buf[lms_base + c]);
                 st->read_off = (uint16_t)(st->read_off + 8U);
             }
             st->qoa_slice_pos = 0U;
-            st->qoa_slice_len = (uint8_t)take;
-            st->qoa_frame_rem = (uint16_t)(st->qoa_frame_rem - take);
+            st->qoa_slice_len = (uint8_t)take_sl;
+            st->qoa_frame_rem = (uint16_t)(st->qoa_frame_rem - take_sl);
         }
-        uint8_t sp = st->qoa_slice_pos++;
+        size_t avail = (size_t)(st->qoa_slice_len - st->qoa_slice_pos);
+        size_t take = (n - pos < avail) ? (n - pos) : avail;
+        uint8_t sp = st->qoa_slice_pos;
         if (ch == 1U) {
-            float v = (float)d->arena.qoa.slice_buf[lms_base][sp] * inv;
-            out_l[i] = v;
-            out_r[i] = v;
-        } else {
-            int32_t sl = 0, sr = 0;
-            for (uint8_t c = 0U; c + 1U < ch; c += 2U) {
-                sl += d->arena.qoa.slice_buf[lms_base + c][sp];
-                sr += d->arena.qoa.slice_buf[lms_base + c + 1U][sp];
+            const int16_t *sb0 = d->arena.qoa.slice_buf[lms_base];
+            for (size_t i = 0U; i < take; i++) {
+                float v = (float)sb0[sp + i] * inv;
+                out_l[pos + i] = v;
+                out_r[pos + i] = v;
             }
-            out_l[i] = (float)sl * inv;
-            out_r[i] = (float)sr * inv;
+        } else if (ch == 2U) {
+            const int16_t *sb0 = d->arena.qoa.slice_buf[lms_base];
+            const int16_t *sb1 = d->arena.qoa.slice_buf[lms_base + 1U];
+            for (size_t i = 0U; i < take; i++) {
+                out_l[pos + i] = (float)sb0[sp + i] * inv;
+                out_r[pos + i] = (float)sb1[sp + i] * inv;
+            }
+        } else {
+            for (size_t i = 0U; i < take; i++) {
+                int32_t sl = 0, sr = 0;
+                for (uint8_t c = 0U; c + 1U < ch; c += 2U) {
+                    sl += d->arena.qoa.slice_buf[lms_base + c][sp + i];
+                    sr += d->arena.qoa.slice_buf[lms_base + c + 1U][sp + i];
+                }
+                out_l[pos + i] = (float)sl * inv;
+                out_r[pos + i] = (float)sr * inv;
+            }
         }
+        st->qoa_slice_pos = (uint8_t)(sp + take);
+        pos += take;
     }
     return false;
 }
@@ -599,7 +636,8 @@ static __attribute__((noinline)) bool deck_r1_read_flac_s(emmc_stream_deck_t *d,
     emmc_r1_str_st_t *st = &d->r1_str[s];
     r1_flac_dec_t *fd = &d->codec_st.flac_dec[s];
     const float inv = (st->bps == 24U) ? (1.0f / 8388608.0f) : (1.0f / 32768.0f);
-    for (size_t i = 0U; i < n; i++) {
+    size_t pos = 0U;
+    while (pos < n) {
         if (st->pcm_pos >= st->pcm_len) {
             if (!deck_refill_r1_bytes_s(d, s, d->arena.flac.bs_buf[s], 4096U, 1024U)) return true;
             r1_flac_dec_set_input(fd, d->arena.flac.bs_buf[s] + st->read_off,
@@ -610,9 +648,25 @@ static __attribute__((noinline)) bool deck_r1_read_flac_s(emmc_stream_deck_t *d,
             st->pcm_pos = 0U;
             st->pcm_len = fd->frame_frames;
         }
-        uint16_t p = st->pcm_pos++;
-        out_l[i] = (float)fd->out_ch[0][p] * inv;
-        out_r[i] = (float)((fd->channels == 1U) ? fd->out_ch[0][p] : fd->out_ch[1][p]) * inv;
+        size_t avail = (size_t)(st->pcm_len - st->pcm_pos);
+        size_t take = (n - pos < avail) ? (n - pos) : avail;
+        uint16_t p = st->pcm_pos;
+        const int32_t *c0 = fd->out_ch[0];
+        if (fd->channels == 1U) {
+            for (size_t i = 0U; i < take; i++) {
+                float v = (float)c0[p + i] * inv;
+                out_l[pos + i] = v;
+                out_r[pos + i] = v;
+            }
+        } else {
+            const int32_t *c1 = fd->out_ch[1];
+            for (size_t i = 0U; i < take; i++) {
+                out_l[pos + i] = (float)c0[p + i] * inv;
+                out_r[pos + i] = (float)c1[p + i] * inv;
+            }
+        }
+        st->pcm_pos = (uint16_t)(p + take);
+        pos += take;
     }
     return false;
 }

@@ -46,27 +46,26 @@ static inline int32_t rd_s16be(const uint8_t *p) {
 }
 
 static inline int32_t asr13_i64(int64_t v) {
-    if (v >= 0) {
-        return (int32_t)((uint64_t)v >> 13);
-    }
-    uint64_t mag = (uint64_t)(-v);
-    uint64_t q = (mag + ((1ULL << 13) - 1ULL)) >> 13;
-    return -(int32_t)q;
+    /* Exact branchless floor(v / 8192) in two's complement for |v| < 2^44.
+     * On Cortex-M4F GCC emits lsrs + orr (2 cycles, 0 branches); matches qoa.h p >> 13. */
+    return (int32_t)((uint64_t)v >> 13);
 }
 
 static inline int32_t asr4(int32_t v) {
-    if (v >= 0) {
-        return (int32_t)((uint32_t)v >> 4);
-    }
-    uint32_t mag = (uint32_t)(-(int64_t)v);
-    uint32_t q = (mag + 15U) >> 4;
-    return -(int32_t)q;
+    /* Branchless arithmetic right shift by 4 (floor(v / 16)) without signed-shift UB. */
+    return (int32_t)((uint32_t)v >> 4) | ((v < 0) ? (int32_t)0xF0000000U : 0);
 }
 
 static inline int32_t clamp_i16(int32_t v) {
+#if !defined(DUBSPECIAL_HOST_TEST) && defined(__arm__)
+    int32_t out;
+    __asm__ ("ssat %0, #16, %1" : "=r"(out) : "r"(v));
+    return out;
+#else
     if (v > 32767) return 32767;
     if (v < -32768) return -32768;
     return v;
+#endif
 }
 
 bool r1_qoa_parse_header(const uint8_t hdr8[R1_QOA_HDR_BYTES], r1_qoa_file_hdr_t *out) {
@@ -131,18 +130,19 @@ __attribute__((noinline)) void r1_qoa_decode_slice(r1_qoa_lms_t *lms,
     int32_t w2 = lms->weights[2];
     int32_t w3 = lms->weights[3];
 
-    /* Unpack 20 x 3-bit residuals from 60-bit [hi:lo] without 64-bit shift loops */
-    uint32_t cur_hi = hi << 4;
-    uint32_t cur_lo = lo;
+    /* Unpack 20 x 3-bit residuals from 60-bit [hi:lo] (bits 59..0) with zero gap */
+    uint32_t cur_hi = (hi << 4) | (lo >> 28);
+    uint32_t cur_lo = lo << 4;
     for (size_t i = 0U; i < num_samples; i++) {
         uint8_t q = (uint8_t)((cur_hi >> 29) & 0x07U);
         cur_hi = (cur_hi << 3) | (cur_lo >> 29);
         cur_lo <<= 3;
 
-        int32_t pred = asr13_i64((int64_t)w0 * (int64_t)h0 +
-                                 (int64_t)w1 * (int64_t)h1 +
-                                 (int64_t)w2 * (int64_t)h2 +
-                                 (int64_t)w3 * (int64_t)h3);
+        int64_t sum = (int64_t)w0 * (int64_t)h0 +
+                      (int64_t)w1 * (int64_t)h1 +
+                      (int64_t)w2 * (int64_t)h2 +
+                      (int64_t)w3 * (int64_t)h3;
+        int32_t pred = asr13_i64(sum);
         int32_t dq = (int32_t)dq_row[q];
         int32_t rec = clamp_i16(pred + dq);
         int32_t delta = asr4(dq);

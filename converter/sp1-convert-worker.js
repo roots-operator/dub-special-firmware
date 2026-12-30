@@ -38,6 +38,8 @@ self.onmessage = async (ev) => {
       let ext = codec;
       let blockParam = 0;
 
+      const shouldDither = dec.resampled || dec.sourceEffectiveTag !== 1 || dec.sourceBitsPerSample > 16 || Math.abs(headroomDb) >= 1e-6;
+      const ditherOpt = { dither: shouldDither };
       for (let s = 0; s < 4; s++) {
         const inter = new Float32Array(totalFrames * chPerStem);
         if (chPerStem === 2) {
@@ -53,24 +55,22 @@ self.onmessage = async (ev) => {
         const scaled = C.applyHeadroomDb(inter, headroomDb);
         let bytes;
         if (codec === 'qoa') {
-          bytes = C.encodeQoa(C.floatToInt16(scaled), chPerStem, sr);
+          bytes = C.encodeQoa(C.floatToInt16(scaled, ditherOpt), chPerStem, sr);
           ext = 'qoa';
         } else if (codec === 'wav') {
-          bytes = C.encodeWav(scaled, chPerStem, sr, 16);
+          bytes = C.encodeWav(scaled, chPerStem, sr, 16, ditherOpt);
           ext = 'wav';
         } else if (codec === 'ima') {
-          bytes = C.encodeImaWav(C.floatToInt16(scaled), chPerStem, sr, 512);
+          bytes = C.encodeImaWav(C.floatToInt16(scaled, ditherOpt), chPerStem, sr, 512);
           ext = 'ima.wav';
           blockParam = 512;
         } else if (codec === 'flac') {
           const bs = 512;
+          const q16 = C.floatToInt16(scaled, ditherOpt);
           const chArrs = [];
           for (let c = 0; c < chPerStem; c++) {
             const arr = new Int32Array(totalFrames);
-            for (let i = 0; i < totalFrames; i++) {
-              const v = Math.max(-1, Math.min(1, scaled[i * chPerStem + c]));
-              arr[i] = Math.round(v * (v < 0 ? 32768 : 32767));
-            }
+            for (let i = 0; i < totalFrames; i++) arr[i] = q16[i * chPerStem + c];
             chArrs.push(arr);
           }
           bytes = C.encodeFlac(chArrs, sr, 16, bs);
@@ -115,25 +115,24 @@ self.onmessage = async (ev) => {
       let ext;
       let blockParam = 0;
 
+      const ditherOpt = { dither: m.dither !== undefined ? !!m.dither : true };
       if (codec === 'qoa') {
-        bytes = C.encodeQoa(C.floatToInt16(scaled), ch, sr);
+        bytes = C.encodeQoa(C.floatToInt16(scaled, ditherOpt), ch, sr);
         ext = 'qoa';
       } else if (codec === 'wav') {
-        bytes = C.encodeWav(scaled, ch, sr, 16);
+        bytes = C.encodeWav(scaled, ch, sr, 16, ditherOpt);
         ext = 'wav';
       } else if (codec === 'ima') {
-        bytes = C.encodeImaWav(C.floatToInt16(scaled), ch, sr, 512);
+        bytes = C.encodeImaWav(C.floatToInt16(scaled, ditherOpt), ch, sr, 512);
         ext = 'ima.wav';
         blockParam = 512;
       } else if (codec === 'flac') {
         const bs = m.isStem ? 512 : 4096;
+        const q16 = C.floatToInt16(scaled, ditherOpt);
         const chArrs = [];
         for (let c = 0; c < ch; c++) {
           const arr = new Int32Array(totalFrames);
-          for (let i = 0; i < totalFrames; i++) {
-            const v = Math.max(-1, Math.min(1, scaled[i * ch + c]));
-            arr[i] = Math.round(v * (v < 0 ? 32768 : 32767));
-          }
+          for (let i = 0; i < totalFrames; i++) arr[i] = q16[i * ch + c];
           chArrs.push(arr);
         }
         bytes = C.encodeFlac(chArrs, sr, 16, bs);

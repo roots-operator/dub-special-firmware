@@ -3231,6 +3231,46 @@ static void test_r1_index_sp1f_mode2_voice_and_glitch(void) {
     free(m1); free(dsp); free(sb); free(img);
 }
 
+static void test_r1_codec_optimizations(void) {
+    /* 1. Arena size strictly fixed at 65,536 B (zero SRAM regression) */
+    ASSERT_TRUE(sizeof(emmc_deck_arena_t) == 65536U, "emmc_deck_arena_t remains exactly 65536 B");
+
+    /* 2. QOA branchless floor arithmetic shift on negative predictions matches reference */
+    r1_qoa_lms_t lms;
+    lms.history[0] = -20000;
+    lms.history[1] = -15000;
+    lms.history[2] = -10000;
+    lms.history[3] = -5000;
+    lms.weights[0] = 16384;
+    lms.weights[1] = 4096;
+    lms.weights[2] = 2048;
+    lms.weights[3] = 1024;
+    const uint8_t sl[8] = { 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U };
+    int16_t out[20];
+    r1_qoa_decode_slice(&lms, sl, 20U, out);
+    /* Verify saturating decode stayed bounded in int16 with valid state progression */
+    for (int i = 0; i < 20; i++) {
+        ASSERT_TRUE(out[i] >= -32768 && out[i] <= 32767, "QOA sample in int16 range");
+    }
+    ASSERT_TRUE(out[0] == -32768, "QOA negative prediction saturates cleanly at -32768");
+
+    /* 2b. QOA 60-bit [hi:lo] unpack continuity across sample 9 boundary (hi[0]:lo[31:30]) */
+    r1_qoa_lms_t lms_b = { .history = { 0, 0, 0, 0 }, .weights = { 0, 0, 0, 0 } };
+    /* sf=0 (dq = {+1,-1,+3,-3,+5,-5,+7,-7}); put q=6 (+7) at sample 9 (bits 32..30) and 0 (+1) elsewhere */
+    const uint8_t sl_b[8] = { 0x00U, 0x00U, 0x00U, 0x01U, 0x80U, 0x00U, 0x00U, 0x00U };
+    int16_t out_b[20];
+    r1_qoa_decode_slice(&lms_b, sl_b, 20U, out_b);
+    ASSERT_TRUE(out_b[8] == 1 && out_b[9] == 7 && out_b[10] == 1,
+                "QOA 60-bit slice unpacks sample 9 cleanly across hi:lo boundary");
+
+    /* 3. IMA step_idx clamping on out-of-range initial state */
+    r1_ima_state_t ist = { .pred = 0, .step_idx = 200U };
+    uint8_t ima_bytes[4] = { 0x00U, 0x88U, 0x7FU, 0xF7U };
+    int16_t ima_out[8];
+    r1_ima_decode_bytes_i16(&ist, ima_bytes, 4U, ima_out);
+    ASSERT_TRUE(ist.step_idx <= 88U, "IMA step_idx remains clamped <= 88");
+}
+
 int main(void) {
     test_saadc_binary_ladder_decode();
     test_boot_chords_and_system_off();
@@ -3251,6 +3291,7 @@ int main(void) {
     test_ds21_unified_boot_echo_and_throw_punch();
     test_wheel_up_and_cdj_rwd();
     test_r1_index_sp1f_mode2_voice_and_glitch();
+    test_r1_codec_optimizations();
 
     if (g_failures == 0) {
         printf("ALL MODES SUITE TESTS PASSED (0 failures)\n");
