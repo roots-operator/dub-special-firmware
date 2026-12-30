@@ -6,7 +6,7 @@
  * - Optional clean-room CYBT-353027-02 UART0 WICED-HCI 0xF0 BLE-MIDI hook
  *   (#ifdef CONFIG_DUBSPECIAL_CYBT_BLE_MIDI, compiled OFF by default; zero blobs)
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef MIDI_ROUTER_H

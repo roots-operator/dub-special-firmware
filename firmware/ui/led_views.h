@@ -8,7 +8,7 @@
  * - Mode 2 (2+2 binary side LEDs: Siren/Synare/Lickshot + Echo/Phaser + param bar)
  * - Mode 3 (Bank 1..4 solid Unit A / double-blink Unit B + bound CC/Note LED feedback)
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #ifndef SP1_UI_LED_VIEWS_H
@@ -50,6 +50,8 @@ typedef struct {
     hal_charger_status_t charger;
     uint32_t fn_hold_ms;
     uint8_t  bt_state; /* 0=off, 1=scanning, 2=connecting, 3=streaming */
+    uint8_t  wheel_up_phase;    /* 0=idle, 1=spinback, 2=dub_air */
+    uint8_t  wheel_up_chase_pos;
 } led_mode1_view_t;
 
 typedef struct {
@@ -102,6 +104,8 @@ typedef struct {
     hal_charger_status_t charger;
     uint32_t fn_hold_ms;
     uint8_t  bt_state;          /* 0=off, 1=scanning, 2=connecting, 3=streaming */
+    uint8_t  wheel_up_phase;    /* 0=idle, 1=spinback, 2=dub_air */
+    uint8_t  wheel_up_chase_pos;
 } led_mode4_view_t;
 
 void led_views_compute_boot(sp1_boot_choice_t choice,

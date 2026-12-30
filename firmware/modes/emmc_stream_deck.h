@@ -1,17 +1,28 @@
 /*
- * (   (  ( dub+special )  )   ) — Shared eMMC SPSC Streaming Deck
+ * (   (  ( dub+special )  )   ) — Shared Multi-Format eMMC SPSC Streaming Deck
  *
- * Reusable 8-slot (64 KB) lock-free SPSC eMMC ring buffer, album loader,
- * track selector, prebuffer, and unity 0 dB reader shared by Mode 1 (Preamp)
- * and Mode 2 (Stem Mixing Desk) inside union app_mode_arena_t (0 B net SRAM).
+ * Zero-net-buffer-growth tagged union (`emmc_deck_arena_t` <= 65,536 B) supporting:
+ *   - Stock PCM24 (Sector 0 "ALBUM_PRESENT", 8K sectors, 340 frames/sector)
+ *   - R1 Compact 128-Song "SP1R1IDX" (WAV, IMA-ADPCM, QOA, Subset FLAC)
+ *   - Read-only Community "SP1F" v1..v3 (8-ch IMA-ADPCM, zero reformat)
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Compact RAM index (`emmc_unified_album_t`, 52 B/song x 128 = 6,656 B) saves
+ * ~1.5 KiB SRAM vs legacy emmc_album_t while caching active track metadata (~76 B)
+ * for live USB WebHID Feature Page 4 (0x57) telemetry.
+ *
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #ifndef SP1_MODES_EMMC_STREAM_DECK_H
 #define SP1_MODES_EMMC_STREAM_DECK_H
 
+#include "emmc_r1_index.h"
+#include "emmc_sp1f_reader.h"
 #include "emmc_stock_reader.h"
+#include "r1_codec_flac.h"
+#include "r1_codec_ima.h"
+#include "r1_codec_qoa.h"
+#include "r1_codec_wav.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -21,44 +32,142 @@ extern "C" {
 #endif
 
 #define EMMC_DECK_RING_SLOTS 8U
+#define EMMC_DECK_SP1F_RING_SLOTS 7U
+#define EMMC_DECK_SP1F_BLOCKS_PER_SLOT 16U
+
+typedef union {
+    uint8_t sector_ring[EMMC_DECK_RING_SLOTS][EMMC_STOCK_SECTOR_SIZE] __attribute__((aligned(4)));
+    struct {
+        uint8_t raw[EMMC_DECK_SP1F_RING_SLOTS][EMMC_STOCK_SECTOR_SIZE] __attribute__((aligned(4)));
+        int16_t pcm[R1_SP1F_CHANNELS][R1_SP1F_BLOCK_FRAMES];
+    } sp1f;
+    struct {
+        uint8_t in_buf[4][2048] __attribute__((aligned(4)));
+        int16_t pcm[4][2048]; /* up to 1024 interleaved LR frames per stem */
+    } r1_pcm;
+    struct {
+        uint8_t in_buf[4][2048] __attribute__((aligned(4)));
+        int16_t slice_buf[R1_QOA_MAX_CHANNELS][R1_QOA_SLICE_LEN];
+    } qoa;
+    struct {
+        uint8_t bs_buf[4][4096] __attribute__((aligned(4)));
+        union {
+            int32_t pcm1[2][R1_FLAC_PROFILE_B_BS];     /* 36,864 B <= 49,152 B */
+            int32_t pcm4[4][2][R1_FLAC_PROFILE_A_BS]; /* 16,384 B for 4-stem Profile A */
+        };
+    } flac;
+} emmc_deck_arena_t;
+
+_Static_assert(sizeof(emmc_deck_arena_t) == (EMMC_DECK_RING_SLOTS * EMMC_STOCK_SECTOR_SIZE),
+               "emmc_deck_arena_t must remain exactly 65,536 bytes (0 B growth)");
+
+typedef union {
+    r1_ima_state_t sp1f_st[R1_SP1F_CHANNELS];
+    r1_qoa_lms_t   qoa_lms[R1_QOA_MAX_CHANNELS];
+    r1_flac_dec_t  flac_dec[4];
+} emmc_codec_state_t;
 
 typedef struct {
-    emmc_album_t       album;
-    uint8_t            sector_ring[EMMC_DECK_RING_SLOTS][EMMC_STOCK_SECTOR_SIZE] __attribute__((aligned(4)));
-    emmc_sector_meta_t sector_meta[EMMC_DECK_RING_SLOTS];
-    volatile uint32_t  ring_head;
-    volatile uint32_t  ring_tail;
+    uint32_t byte_pos;
+    uint32_t audio_start;
+    uint32_t total_bytes;
+    uint16_t read_off;
+    uint16_t read_len;
+    uint16_t qoa_frame_rem;
+    uint16_t pcm_len;
+    uint16_t pcm_pos;
+    uint16_t blk_align;
+    uint8_t  qoa_slice_pos;
+    uint8_t  qoa_slice_len;
+    uint8_t  channels;
+    uint8_t  bps;
+} emmc_r1_str_st_t;
 
-    uint32_t           song_idx;
-    uint32_t           next_sector_rel;
-    uint32_t           io_lba_8k;
-    uint16_t           cur_frame;
-    uint8_t            io_slot;
-    bool               io_in_flight;
-    bool               playing;
-    bool               repriming;
-    volatile uint32_t  ring_starve_count;
-    uint8_t            cur_stem_env[4];
+typedef struct {
+    emmc_unified_album_t album;
+    emmc_deck_arena_t    arena;
+    emmc_sector_meta_t   sector_meta[EMMC_DECK_RING_SLOTS];
+    emmc_codec_state_t   codec_st;
+    emmc_r1_str_st_t     r1_str[4];
+
+    volatile uint32_t    ring_head;
+    volatile uint32_t    ring_tail;
+
+    uint32_t             song_idx;
+    uint32_t             next_sector_rel;
+    uint32_t             played_frames;
+    uint32_t             song_frames;
+    uint32_t             io_lba_8k;
+    uint32_t             r1_clk_acc;
+    uint16_t             cur_frame;
+    uint8_t              io_slot;
+    uint8_t              sp1f_blk_in_slot;
+    uint8_t              active_codec;
+    uint8_t              active_stream_count;
+    bool                 io_in_flight;
+    bool                 playing;
+    bool                 repriming;
+    bool                 stem_only_mode;
+    bool                 has_playable_song;
+    volatile uint32_t    ring_starve_count;
+    uint8_t              cur_stem_env[4];
 } emmc_stream_deck_t;
 
 void emmc_stream_deck_init(emmc_stream_deck_t *d);
+void emmc_stream_deck_set_stem_only(emmc_stream_deck_t *d, bool stem_only);
 void emmc_stream_deck_reset_ring(emmc_stream_deck_t *d);
+void emmc_stream_deck_prepare_start_paused(emmc_stream_deck_t *d);
 bool emmc_stream_deck_reload_album(emmc_stream_deck_t *d);
 void emmc_stream_deck_select_song(emmc_stream_deck_t *d, uint32_t song_idx, bool auto_play);
+/* Steps forward (+1) or backward (-1), skipping non-stem tracks when stem_only_mode is true. */
+bool emmc_stream_deck_step_song(emmc_stream_deck_t *d, int dir, bool auto_play);
 /* Returns true if playing state actually changed. */
 bool emmc_stream_deck_set_playing(emmc_stream_deck_t *d, bool play);
 void emmc_stream_deck_service_io(emmc_stream_deck_t *d);
 
-static inline bool emmc_stream_deck_is_active(const emmc_stream_deck_t *d) {
-    return (d != NULL) && d->album.valid && d->playing;
+static inline uint32_t emmc_stream_deck_elapsed_frames(const emmc_stream_deck_t *d) {
+    return d ? d->played_frames : 0U;
 }
 
-/* Drains `n` stereo frames summed at exact 0 dB unity (integer accumulation).
+static inline uint32_t emmc_stream_deck_elapsed_seconds(const emmc_stream_deck_t *d) {
+    if (!d || d->song_idx >= d->album.num_songs) return 0U;
+    uint32_t sr = d->album.songs[d->song_idx].sample_rate;
+    if (sr == 0U) sr = 48000U;
+    return d->played_frames / sr;
+}
+
+static inline uint32_t emmc_stream_deck_duration_seconds(const emmc_stream_deck_t *d) {
+    if (!d || d->song_idx >= d->album.num_songs) return 0U;
+    return d->album.active_meta.duration_ms / 1000U;
+}
+
+static inline bool emmc_stream_deck_is_active(const emmc_stream_deck_t *d) {
+    return (d != NULL) && d->album.valid && d->has_playable_song && d->playing;
+}
+
+/* Drains `n` stereo frames summed at exact 0 dB unity (all codecs & layouts).
  * Returns true if the eMMC ring starved during this block. */
 bool emmc_stream_deck_read_unity(emmc_stream_deck_t *d,
                                  float *out_l,
                                  float *out_r,
                                  size_t n);
+
+/* Drains `n` frames of 4-stem mix for Mode 2 (Stock PCM24 or SP1F 8-ch IMA-ADPCM;
+ * R1 multi-format 4-stem support shares the exact same gain/echo/clock contract). */
+bool emmc_stream_deck_read_stems_mix(emmc_stream_deck_t *d,
+                                     size_t n,
+                                     float cur_vol[4],
+                                     const float tgt_vol[4],
+                                     float cur_echo_send[4],
+                                     const float tgt_echo_send[4],
+                                     float cur_rev_send[4],
+                                     const float tgt_rev_send[4],
+                                     float gain_alpha,
+                                     bool emit_clock,
+                                     float *dry_l, float *dry_r,
+                                     float *echo_l, float *echo_r,
+                                     bool *any_echo_out,
+                                     bool *out_clock_tick);
 
 #ifdef __cplusplus
 }

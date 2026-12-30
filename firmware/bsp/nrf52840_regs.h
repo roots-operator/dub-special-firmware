@@ -3,7 +3,7 @@
  * Derived purely from ARMv7E-M Architecture Reference Manual and
  * Nordic nRF52840 Product Specification memory maps.
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef NRF52840_REGS_H
@@ -672,6 +672,7 @@ typedef struct {
 #define NRF_SPIM3_BASE  (0x4002F000UL)
 #define NRF_SPIM3       ((NRF_SPIM_Type *)NRF_SPIM3_BASE)
 
+#define SPIM_FREQUENCY_M8   0x80000000UL
 #define SPIM_FREQUENCY_M16  0x0A000000UL
 #define SPIM_FREQUENCY_M32  0x14000000UL
 

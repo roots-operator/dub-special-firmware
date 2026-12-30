@@ -5,7 +5,7 @@
  *  - Mode 2 (Phaser): quadrature 90-degree stereo LFO, 16-sample sub-block updates
  *    using zero-libm fast_sin_turns() + fast_tan_small(), zero per-sample vdiv.f32.
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #include "tpt_fx2.h"

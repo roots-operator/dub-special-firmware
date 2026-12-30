@@ -1,7 +1,7 @@
 /*
  * (   (  ( dub+special )  )   ) — PWM2 & PWM3 LED View Renderer
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #include "led_views.h"
@@ -136,6 +136,29 @@ static void apply_bt_overlay(uint8_t leds[SP1_LED_COUNT], uint8_t bt_state, uint
     }
 }
 
+static void apply_wheel_up_overlay(uint8_t leds[SP1_LED_COUNT],
+                                   uint8_t wheel_up_phase,
+                                   uint8_t wheel_up_chase_pos,
+                                   uint32_t now_ms) {
+    if (wheel_up_phase == 1U) {
+        /* Right-to-left chase across Track LEDs T4 -> T3 -> T2 -> T1 slowing with platter */
+        uint8_t head = (uint8_t)(3U - ((wheel_up_chase_pos >> 6) & 3U));
+        uint8_t tail = (uint8_t)((head + 1U) & 3U);
+        leds[SP1_LED_TRACK_1] = 0U;
+        leds[SP1_LED_TRACK_2] = 0U;
+        leds[SP1_LED_TRACK_3] = 0U;
+        leds[SP1_LED_TRACK_4] = 0U;
+        leds[SP1_LED_TRACK_1 + head] = 255U;
+        leds[SP1_LED_TRACK_1 + tail] = 70U;
+    } else if (wheel_up_phase == 2U) {
+        /* Soft pulse on T1 during the 1.0 s Dub Air window */
+        leds[SP1_LED_TRACK_1] = tri_pulse(now_ms, 500U, 20U, 140U);
+        leds[SP1_LED_TRACK_2] = 0U;
+        leds[SP1_LED_TRACK_3] = 0U;
+        leds[SP1_LED_TRACK_4] = 0U;
+    }
+}
+
 void led_views_render_mode1(const led_mode1_view_t *v, uint32_t now_ms) {
     if (!v) return;
     uint8_t leds[SP1_LED_COUNT] = {0};
@@ -217,6 +240,7 @@ void led_views_render_mode1(const led_mode1_view_t *v, uint32_t now_ms) {
     if (!(v->param_overlay_kind == 4U && v->bt_state == 3U)) {
         apply_bt_overlay(leds, v->bt_state, now_ms);
     }
+    apply_wheel_up_overlay(leds, v->wheel_up_phase, v->wheel_up_chase_pos, now_ms);
     if (v->battery_overlay) {
         led_views_compute_battery_bar(&v->charger, now_ms, &leds[0]);
     } else {
@@ -370,6 +394,7 @@ void led_views_render_mode4(const led_mode4_view_t *v, uint32_t now_ms) {
     if (!(v->param_overlay_kind == 4U && v->bt_state == 3U)) {
         apply_bt_overlay(leds, v->bt_state, now_ms);
     }
+    apply_wheel_up_overlay(leds, v->wheel_up_phase, v->wheel_up_chase_pos, now_ms);
     if (v->battery_overlay) {
         led_views_compute_battery_bar(&v->charger, now_ms, &leds[0]);
     } else {

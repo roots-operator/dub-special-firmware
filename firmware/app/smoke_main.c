@@ -11,7 +11,7 @@
  * - BQ24232 Charger telemetry
  * - Hold BTN_FN (••) for 5s -> clean SYSTEM_OFF
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #include <math.h>

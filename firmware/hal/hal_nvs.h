@@ -3,7 +3,7 @@
  * Uses internal nRF52840 32 KB storage_partition (0x000F7000 .. 0x000FEFFF)
  * via NVMC wear-leveled append/GC records, leaving 4 GB eMMC untouched.
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef HAL_NVS_H

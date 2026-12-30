@@ -1,14 +1,14 @@
 /*
  * (   (  ( dub+special )  )   ) — Stock SP-1 eMMC Album & Stem Reader
  *
- * Parses Teenage Engineering SP-1 stock eMMC layout:
+ * Parses SP-1 stock eMMC layout:
  * - Sector 0 "ALBUM_PRESENT" header, album_len, num_songs (<= 60), 136-B song table
  * - End-of-album "ALBUM_PRESENT" verification at sector (album_len - 1)
  * - 8192-B audio sectors: 4 x 2048-B blocks, 340 frames/sector, BLOCK_ORDER {0,2,1,3}
  * - 6-byte scrambled 24-bit stereo stem packing [L_mid, L_msb, R_msb, L_lsb, R_lsb, R_mid]
  * - Block-0 tail (2040..2047): 24-PPQN clock, tempo, 4x uint8 LED envelopes
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #ifndef SP1_MODES_EMMC_STOCK_READER_H
@@ -65,11 +65,25 @@ typedef struct {
     uint8_t  led_env[4];
 } emmc_sector_meta_t;
 
-/* Reads Sector 0 and end-of-album marker using hal_emmc. Uses scratch_8192 (or internal if NULL?
- * Caller supplies 8192-B scratch to avoid extra static RAM!). */
+/* Reads Sector 0 and end-of-album marker into legacy emmc_album_t. */
 bool emmc_stock_load_album(emmc_album_t *album,
                            uint8_t scratch_8192[EMMC_STOCK_SECTOR_SIZE],
                            emmc_album_err_t *out_err);
+
+/* Compact metadata-free loader into emmc_unified_album_t (saves ~1.5 KiB SRAM). */
+struct emmc_unified_album_s;
+bool emmc_stock_load_album_compact(uint8_t *out_num_songs,
+                                   uint32_t *out_album_len_sectors,
+                                   uint32_t out_offsets[EMMC_STOCK_MAX_SONGS],
+                                   uint32_t out_lengths[EMMC_STOCK_MAX_SONGS],
+                                   uint8_t scratch_8192[EMMC_STOCK_SECTOR_SIZE],
+                                   emmc_album_err_t *out_err);
+
+/* Fetches artist/title strings for a stock song slot from Sector 0 on demand. */
+bool emmc_stock_read_song_meta(uint8_t stock_idx,
+                               uint8_t scratch_8192[EMMC_STOCK_SECTOR_SIZE],
+                               char artist_out[28],
+                               char title_out[28]);
 
 void emmc_stock_parse_sector_meta(const uint8_t sector_8192[EMMC_STOCK_SECTOR_SIZE],
                                   emmc_sector_meta_t *meta);

@@ -8,7 +8,7 @@
  *
  * Kept strictly free of mode headers so SMOKE=1 builds link cleanly.
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef SP1_LIVE_STATE_H
@@ -27,7 +27,25 @@ extern "C" {
 
 #define SP1_LIVE_MAGIC_VER        0x51U /* Device -> Host: sp1_live_state_t */
 #define SP1_CTRL_MAGIC_VER        0x52U /* Host -> Device: sp1_ctrl_cmd_t */
-#define SP1_FXP_MAGIC_VER         0x53U /* Device -> Host: sp1_fx_params_t */
+#define SP1_FXP_MAGIC_VER         0x53U /* Device -> Host: sp1_fx_params_t (Feature page 0) */
+#define SP1_DIAG_BUILD_MAGIC_VER  0x54U /* Device -> Host: sp1_diag_build_pkt_t (Feature page 1) */
+#define SP1_DIAG_FAULT_MAGIC_VER  0x55U /* Device -> Host: sp1_diag_fault_pkt_t (Feature page 2) */
+#define SP1_DIAG_LOG_MAGIC_VER    0x56U /* Device -> Host: sp1_diag_log_pkt_t (Feature page 3) */
+#define SP1_TRACK_INFO_MAGIC_VER  0x57U /* Device -> Host: sp1_track_info_pkt_t (Feature page 4) */
+
+#define SP1_FEATURE_PAGE_FX       0U
+#define SP1_FEATURE_PAGE_BUILD    1U
+#define SP1_FEATURE_PAGE_FAULT    2U
+#define SP1_FEATURE_PAGE_LOG      3U
+#define SP1_FEATURE_PAGE_TRACK    4U
+#define SP1_DIAG_LOG_CHUNK_MAX    26U
+#define SP1_TRANSFER_ENTER_MAGIC  0x5231U /* "R1" confirmation magic for SP1_CTRL_ENTER_TRANSFER */
+
+/* sp1_fx_params_t.track_flags bit positions */
+#define SP1_TRACK_FLAG_HAS_STEMS  (1U << 0)
+#define SP1_TRACK_FLAG_NO_STEMS   (1U << 1)
+#define SP1_TRACK_FLAG_READONLY   (1U << 2)
+#define SP1_TRACK_FLAG_IS_SP1F    (1U << 3)
 
 /* Logical user-facing mode IDs (matches docs/sp1-live-emulator.html) */
 #define SP1_LIVE_MODE_PREAMP      1U
@@ -85,7 +103,10 @@ typedef enum {
     SP1_CTRL_SET_SONG_PLAY    = 0x0EU, /* arg0: 0=pause,1=play,2=toggle,3=select_song (val_u16=song_idx) */
     SP1_CTRL_SET_SUBPAGE      = 0x0FU, /* val_u16: M3 page 0..2 | M4 bank 0..3 | M1/M2 fx_page 0/1 */
     SP1_CTRL_ECHO_ERASE       = 0x10U, /* trigger 220 ms tape echo erase + clear latches */
-    SP1_CTRL_RESET_DEFAULTS   = 0x11U  /* reset active mode parameters to clean defaults */
+    SP1_CTRL_RESET_DEFAULTS   = 0x11U, /* reset active mode parameters to clean defaults */
+    SP1_CTRL_SELECT_FEATURE_PAGE = 0x12U, /* arg0: page 0..4; val_u16: offset (p3) or sub-page 0..2 (p4) */
+    SP1_CTRL_CLEAR_DIAG       = 0x13U, /* arg0: 0=peaks/errs, 1=also clear fault record & .noinit log */
+    SP1_CTRL_ENTER_TRANSFER   = 0x14U  /* val_u16: must equal SP1_TRANSFER_ENTER_MAGIC (0x5231) */
 } sp1_ctrl_cmd_id_t;
 
 /* Device -> Host 32-byte live telemetry packet (0x51) */
@@ -128,10 +149,14 @@ typedef struct __attribute__((packed)) {
     uint8_t  subpage;         /* [18] M3 page 0..2 | M4 bank 0..3 | M1/M2 fx_page */
     uint8_t  flags;           /* [19] SP1_FXP_FLAG_* */
     uint8_t  send_latch_mask; /* [20] bits[3:0]=T1..T4 echo send latch */
-    uint8_t  song_idx;        /* [21] 0..59 or 0xFF */
-    uint8_t  song_count;      /* [22] album song count */
+    uint8_t  song_idx;        /* [21] 0..127 or 0xFF */
+    uint8_t  song_count;      /* [22] album song count (0..128) */
     int8_t   uac1_vol_db;     /* [23] -30..+4 dB */
-    uint8_t  reserved[8];     /* [24..31] 0 */
+    uint16_t track_elapsed_s; /* [24..25] elapsed playback seconds */
+    uint16_t track_duration_s;/* [26..27] total track duration seconds */
+    uint8_t  track_codec_str; /* [28] bits[3:0]=codec, bits[7:4]=streams (1|4) */
+    uint8_t  track_flags;     /* [29] SP1_TRACK_FLAG_* */
+    uint8_t  reserved[2];     /* [30..31] 0 */
 } sp1_fx_params_t;
 
 _Static_assert(sizeof(sp1_fx_params_t) == SP1_LIVE_PACKET_BYTES, "sp1_fx_params_t must be 32 bytes");
@@ -149,11 +174,88 @@ typedef struct __attribute__((packed)) {
 
 _Static_assert(sizeof(sp1_ctrl_cmd_t) == SP1_LIVE_PACKET_BYTES, "sp1_ctrl_cmd_t must be 32 bytes");
 
+/* Device -> Host 32-byte build & health summary (0x54, Feature page 1) */
+typedef struct __attribute__((packed)) {
+    uint8_t  magic_ver;      /* [0] SP1_DIAG_BUILD_MAGIC_VER (0x54) */
+    uint8_t  fw_major;       /* [1] */
+    uint8_t  fw_minor;       /* [2] */
+    uint8_t  fw_patch;       /* [3] */
+    uint8_t  build_flags;    /* [4] SP1_BUILD_FLAG_* */
+    char     git_sha[8];     /* [5..12] 8-char ASCII short git SHA */
+    uint32_t build_epoch;    /* [13..16] UTC UNIX build timestamp */
+    uint32_t uptime_s;       /* [17..20] uptime in seconds */
+    uint16_t boot_count;     /* [21..22] saturating warm boot count */
+    uint16_t fault_count;    /* [23..24] saturating fault count */
+    uint16_t i2s_underruns;  /* [25..26] saturating I2S underruns */
+    uint8_t  i2c_err_count;  /* [27] saturating I2C error count (0..255) */
+    uint8_t  emmc_err_count; /* [28] saturating eMMC read error count (0..255) */
+    uint16_t log_used;       /* [29..30] valid bytes in .noinit log ring */
+    uint8_t  reserved;       /* [31] 0 */
+} sp1_diag_build_pkt_t;
+
+_Static_assert(sizeof(sp1_diag_build_pkt_t) == SP1_LIVE_PACKET_BYTES, "sp1_diag_build_pkt_t must be 32 bytes");
+
+/* Device -> Host 32-byte crash/fault dump (0x55, Feature page 2) */
+typedef struct __attribute__((packed)) {
+    uint8_t  magic_ver;      /* [0] SP1_DIAG_FAULT_MAGIC_VER (0x55) */
+    uint8_t  boot_mode;      /* [1] sp1_boot_choice_t */
+    uint16_t fault_count;    /* [2..3] saturating fault count */
+    uint32_t resetreas;      /* [4..7] raw NRF_POWER->RESETREAS */
+    uint32_t fault_ipsr;     /* [8..11] last exception/IRQ IPSR */
+    uint32_t fault_pc;       /* [12..15] last stacked PC */
+    uint32_t fault_lr;       /* [16..19] last stacked LR */
+    uint32_t fault_cfsr;     /* [20..23] last SCB->CFSR */
+    uint32_t fault_hfsr;     /* [24..27] last SCB->HFSR */
+    uint16_t boot_l1_raw;    /* [28..29] averaged boot ladder 1 raw */
+    uint16_t boot_l2_raw;    /* [30..31] averaged boot ladder 2 raw */
+} sp1_diag_fault_pkt_t;
+
+_Static_assert(sizeof(sp1_diag_fault_pkt_t) == SP1_LIVE_PACKET_BYTES, "sp1_diag_fault_pkt_t must be 32 bytes");
+
+/* Device -> Host 32-byte persistent .noinit log chunk (0x56, Feature page 3) */
+typedef struct __attribute__((packed)) {
+    uint8_t  magic_ver;      /* [0] SP1_DIAG_LOG_MAGIC_VER (0x56) */
+    uint8_t  chunk_len;      /* [1] valid bytes in data[] (0..26) */
+    uint16_t offset;         /* [2..3] chronological start offset */
+    uint16_t total_used;     /* [4..5] total valid bytes in ring */
+    uint8_t  data[SP1_DIAG_LOG_CHUNK_MAX]; /* [6..31] log bytes */
+} sp1_diag_log_pkt_t;
+
+_Static_assert(sizeof(sp1_diag_log_pkt_t) == SP1_LIVE_PACKET_BYTES, "sp1_diag_log_pkt_t must be 32 bytes");
+
+/* Device -> Host 32-byte active track info (0x57, Feature page 4).
+ * sub=0: format/timing meta | sub=1: title[28] | sub=2: artist[28] */
+typedef struct __attribute__((packed)) {
+    uint8_t magic_ver;        /* [0] SP1_TRACK_INFO_MAGIC_VER (0x57) */
+    uint8_t sub_page;         /* [1] 0=meta, 1=title, 2=artist */
+    uint8_t song_idx;         /* [2] 0..127 or 0xFF */
+    uint8_t song_count;       /* [3] 0..128 */
+    union {
+        struct __attribute__((packed)) {
+            uint8_t  codec;
+            uint8_t  stream_count;
+            uint8_t  channels_per_str;
+            uint8_t  bits_per_sample;
+            uint32_t sample_rate;
+            uint32_t duration_ms;
+            uint16_t bpm_x100;
+            uint8_t  flags;
+            uint8_t  pad[13];
+        } meta;
+        char text[28];
+    } payload;                /* [4..31] */
+} sp1_track_info_pkt_t;
+
+_Static_assert(sizeof(sp1_track_info_pkt_t) == SP1_LIVE_PACKET_BYTES, "sp1_track_info_pkt_t must be 32 bytes");
+
 const uint8_t *sp1_hid_report_desc(size_t *out_len);
 
 void sp1_live_state_publish(const sp1_live_state_t *live, const sp1_fx_params_t *fx);
 void sp1_live_state_get_live(uint8_t out32[SP1_LIVE_PACKET_BYTES]);
 void sp1_live_state_get_fx(uint8_t out32[SP1_LIVE_PACKET_BYTES]);
+void sp1_live_state_set_feature_page(uint8_t page, const uint8_t diag32[SP1_LIVE_PACKET_BYTES]);
+uint8_t sp1_live_state_get_feature_page(void);
+void sp1_live_state_get_feature(uint8_t out32[SP1_LIVE_PACKET_BYTES]);
 
 bool sp1_ctrl_queue_push(const uint8_t cmd32[SP1_LIVE_PACKET_BYTES]);
 bool sp1_ctrl_queue_pop(sp1_ctrl_cmd_t *out);

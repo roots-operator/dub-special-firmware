@@ -7,11 +7,11 @@
  * 3. Mode 1 stock eMMC ("ALBUM_PRESENT", BLOCK_ORDER {0,2,1,3}), playback-only synth gating
  *    (NO fader-zero lockout), 24-PPQN MIDI Clock, and TRS jack conflict guard
  * 4. Mode 2 sound generation (NJD Siren, Synare 3, Sample Pad, Lickshot) + Echo + Spring (<= 0.99f)
- * 5. Mode 3 USB-MIDI 1.0 + TRS Type-A mapped to dubstudio_r4, tracked abs stepped CCs,
+ * 5. Mode 3 USB-MIDI 1.0 + TRS Type-A mapped to dubrecord.com / kibo-midi-v2, tracked abs stepped CCs,
  *    single & dual simultaneous SP-1 units, NVS override (••+T4 1.5s), Universal Device Inquiry,
  *    bidirectional bound-CC/Note LED feedback, 125 Hz / ±1 deadband, & TRS Tier-0 RT preemption
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #include "hal_host_sim.h"
@@ -20,7 +20,7 @@
 #include "../firmware/modes/mode_dsp_rack.h"
 #include "../firmware/modes/mode1_stem_deck.h"
 #include "../firmware/modes/mode2_fx_synth.h"
-#include "../firmware/modes/mode3_dubstudio_midi.h"
+#include "../firmware/modes/mode3_midi_controller.h"
 #include "../firmware/modes/mode4_preamp.h"
 #include "../firmware/ui/button_ladder.h"
 #include "../firmware/ui/fader_pickup.h"
@@ -302,7 +302,7 @@ static void test_mode1_emmc_gating_clock_and_trs_guard(void) {
     hal_emmc_host_set_backing(emmc_img, img_len);
     ASSERT_TRUE(mode1_reload_album(m1), "mode1_reload_album parses ALBUM_PRESENT");
     ASSERT_TRUE(m1->deck.album.valid && m1->deck.album.num_songs == 2U, "Album has 2 songs");
-    ASSERT_TRUE(strcmp(m1->deck.album.songs[0].title, "Oil Lamp") == 0, "Song 0 title matches");
+    ASSERT_TRUE(strcmp(m1->deck.album.active_meta.title, "Oil Lamp") == 0, "Song 0 title matches");
 
     /* Verify exact BLOCK_ORDER {0,2,1,3} 24-bit unpack on Sector 1 frame 3 */
     float stems_lr[4][2];
@@ -1004,7 +1004,7 @@ static void test_headphone_jack_auto_mute(void) {
 }
 
 static void test_mode3_midi_dual_units_feedback_and_trs_preemption(void) {
-    printf("Testing Mode 3 dubstudio_r4 MIDI, Dual Units, Inquiry, LED FB, & TRS preemption...\n");
+    printf("Testing Mode 3 MIDI controller, Dual Units, Inquiry, LED FB, & TRS preemption...\n");
     hal_host_sim_reset();
 
     /* 1. Verify composite USB-MIDI 1.0 + Vendor WebHID descriptors (141 B w/ 8 B IAD) */
@@ -1020,7 +1020,7 @@ static void test_mode3_midi_dual_units_feedback_and_trs_preemption(void) {
                 "Class-compliant composite USB-MIDI 1.0 + IF2 WebHID descriptors");
 
     /* 2. Init Mode 3 Unit A */
-    mode3_dubstudio_midi_t m3a;
+    mode3_midi_controller_t m3a;
     mode3_init(&m3a, true, HAL_USBD_UNIT_A);
     ASSERT_TRUE(hal_trs_midi_is_enabled(), "Mode 3 enables TRS Type-A MIDI Out");
     ASSERT_TRUE(hal_audio_is_hp_midi_guarded(), "Mode 3 guards CS42L42 HP driver");
@@ -1277,14 +1277,14 @@ static void test_mode3_midi_dual_units_feedback_and_trs_preemption(void) {
     mode3_set_unit(&m3a, HAL_USBD_UNIT_B, true);
     ASSERT_TRUE(m3a.unit == HAL_USBD_UNIT_B && m3a.midi_channel == 1U, "mode3_set_unit switches Unit A -> Unit B");
     ASSERT_TRUE(hal_usbd_midi1_get_unit() == HAL_USBD_UNIT_B, "USBD unit switched to Unit B");
-    mode3_dubstudio_midi_t m3_reboot;
+    mode3_midi_controller_t m3_reboot;
     mode3_init(&m3_reboot, false, HAL_USBD_UNIT_A);
     ASSERT_TRUE(m3_reboot.unit == HAL_USBD_UNIT_B, "NVS persists Unit B across reboot");
     mode3_init(&m3_reboot, true, HAL_USBD_UNIT_A);
     ASSERT_TRUE(m3_reboot.unit == HAL_USBD_UNIT_A, "Boot chord T3 overrides NVS to Unit A");
 
     /* 7. Dual Simultaneous SP-1 Units (Unit A + Unit B concurrently) */
-    mode3_dubstudio_midi_t unit_a, unit_b;
+    mode3_midi_controller_t unit_a, unit_b;
     mode3_init(&unit_a, true, HAL_USBD_UNIT_A);
     hal_usbd_midi1_host_set_device_id(0x11111111UL, 0xAAAAAAAAUL);
     hal_usbd_identity_t dual_a;
@@ -1332,7 +1332,7 @@ static void test_mode3_midi_dual_units_feedback_and_trs_preemption(void) {
 
     /* 10. Regression: Unit A & Unit B zero noteBindings/actionBindings collision & 1:1 dubrecord.com alignment */
     {
-        mode3_dubstudio_midi_t chk_a, chk_b;
+        mode3_midi_controller_t chk_a, chk_b;
         mode3_init(&chk_a, true, HAL_USBD_UNIT_A);
         const uint8_t a_note_bindings[12] = { 1U, 4U, 7U, 10U, 3U, 6U, 9U, 12U, 19U, 21U, 22U, 24U };
         for (uint8_t b = 0U; b < MODE3_NUM_BANKS; b++) {
@@ -2122,8 +2122,14 @@ static void test_hardening_regressions(void) {
     mode1_init(m1, dsp);
     m1->deck.album.valid = true;
     m1->deck.album.num_songs = 1U;
-    m1->deck.album.songs[0].offset_sector = 16U;
-    m1->deck.album.songs[0].length_sectors = 32U;
+    m1->deck.album.songs[0].stream_lba512[0] = 16U * HAL_EMMC_BLOCKS_PER_8K;
+    m1->deck.album.songs[0].stream_bytes[0] = 32U * EMMC_STOCK_SECTOR_SIZE;
+    m1->deck.album.songs[0].total_frames = 32U * EMMC_STOCK_FRAMES_PER_SECTOR;
+    m1->deck.album.songs[0].codec = R1_CODEC_STOCK;
+    m1->deck.album.songs[0].stream_count = 4U;
+    m1->deck.album.has_stem_songs = true;
+    m1->deck.has_playable_song = true;
+    m1->deck.active_codec = R1_CODEC_STOCK;
     m1->deck.ring_head = 0U; m1->deck.ring_tail = 0U; m1->deck.next_sector_rel = 0U;
     mode1_service_io(m1);
     ASSERT_TRUE((uint32_t)(m1->deck.ring_head - m1->deck.ring_tail) == 1U,
@@ -2400,7 +2406,7 @@ static void test_live_ctrl_cmd_dispatch_all_modes(void) {
     mode4_preamp_t *m4 = (mode4_preamp_t *)calloc(1U, sizeof(mode4_preamp_t));
     mode1_stem_deck_t *m1 = (mode1_stem_deck_t *)calloc(1U, sizeof(mode1_stem_deck_t));
     mode2_fx_synth_t *m2 = (mode2_fx_synth_t *)calloc(1U, sizeof(mode2_fx_synth_t));
-    mode3_dubstudio_midi_t m3;
+    mode3_midi_controller_t m3;
     ASSERT_TRUE(dsp && m4 && m1 && m2, "Alloc mode contexts for ctrl cmd test");
 
     sp1_ctrl_cmd_t cmd;
@@ -2450,7 +2456,7 @@ static void test_live_ctrl_cmd_dispatch_all_modes(void) {
     ASSERT_TRUE(m2->page == MODE2_PAGE_SYNARE && m2->echo_enabled && fabsf(m2->echo_send - 0.91f) < 0.01f,
                 "Mode 3 ctrl cmd updates page, echo enable, and echo send");
 
-    /* Mode 4 (mode3_dubstudio_midi) + MIDI1 HID IN round-trip */
+    /* Mode 4 (mode3_midi_controller) + MIDI1 HID IN round-trip */
     mode3_init(&m3, true, HAL_USBD_UNIT_A);
     cmd.cmd_id = SP1_CTRL_SET_SUBPAGE; cmd.val_u16 = 3U;
     mode3_apply_ctrl_cmd(&m3, &cmd);
@@ -2472,7 +2478,7 @@ static void test_mode3_fader_hysteresis_and_cc_echo_guard(void) {
     printf("Testing Mode 4 fader sleep/wake adaptive hysteresis & inbound CC echo guard...\n");
     hal_host_sim_reset();
 
-    mode3_dubstudio_midi_t m;
+    mode3_midi_controller_t m;
     mode3_init(&m, true, HAL_USBD_UNIT_A);
     button_ladder_events_t ev;
     memset(&ev, 0, sizeof(ev));
@@ -2588,6 +2594,643 @@ static void test_mode3_fader_hysteresis_and_cc_echo_guard(void) {
                 "Idle remote host jump re-arms soft-takeover pickup direction");
 }
 
+static void test_ds21_unified_boot_echo_and_throw_punch(void) {
+    printf("Testing DS-21 unified M1/M2 boot echo defaults & Repeat #1 throw punch...\n");
+    sp1_dsp_rack_t *dsp1 = (sp1_dsp_rack_t *)calloc(1U, sizeof(*dsp1));
+    sp1_dsp_rack_t *dsp2 = (sp1_dsp_rack_t *)calloc(1U, sizeof(*dsp2));
+    mode4_preamp_t *m4 = (mode4_preamp_t *)calloc(1U, sizeof(*m4));
+    mode1_stem_deck_t *m1 = (mode1_stem_deck_t *)calloc(1U, sizeof(*m1));
+    ASSERT_TRUE(dsp1 && dsp2 && m4 && m1, "Alloc DS-21 test structs");
+
+    mode4_init(m4, dsp1);
+    mode1_init(m1, dsp2);
+
+    ASSERT_TRUE(m4->echo_style == 0U && m4->echo_mode == ECHO_MODE_TAPE1 && !m4->ping_pong,
+                "DS-21 M1 boots Tape 1 dual-mono");
+    ASSERT_TRUE(m1->echo_style == 0U && m1->echo_mode == ECHO_MODE_TAPE1 && !m1->ping_pong,
+                "DS-21 M2 boots Tape 1 dual-mono");
+    ASSERT_TRUE(m4->echo_time_idx == 6U && m1->echo_time_idx == 6U,
+                "DS-21 M1 & M2 boot echo_time_idx == 6 (330 ms)");
+    ASSERT_TRUE(fabsf(dsp1->echo.delay_sec_l - 0.330f) < 1e-3f &&
+                fabsf(dsp2->echo.delay_sec_l - 0.330f) < 1e-3f &&
+                fabsf(dsp1->echo.delay_sec_l - dsp1->echo.delay_sec_r) < 1e-5f &&
+                fabsf(dsp2->echo.delay_sec_l - dsp2->echo.delay_sec_r) < 1e-5f,
+                "DS-21 M1 & M2 boot identical 330 ms dual-mono delay");
+    ASSERT_TRUE(fabsf(dsp1->echo.feedback - 0.50f) < 1e-3f &&
+                fabsf(dsp2->echo.feedback - 0.50f) < 1e-3f,
+                "DS-21 M1 & M2 boot identical 50% effective feedback");
+    ASSERT_TRUE(fabsf(dsp1->echo.fb_hpf_hz - 220.0f) < 1e-2f &&
+                fabsf(dsp2->echo.fb_hpf_hz - 220.0f) < 1e-2f &&
+                fabsf(dsp1->echo.fb_lpf_hz - 3400.0f) < 1e-2f &&
+                fabsf(dsp2->echo.fb_lpf_hz - 3400.0f) < 1e-2f,
+                "DS-21 M1 & M2 boot identical Tape 1 220 Hz / 3400 Hz filters");
+    ASSERT_TRUE(fabsf(m4->echo_wet - 1.12f) < 1e-3f && fabsf(m1->echo_wet - 1.12f) < 1e-3f,
+                "DS-21 M1 & M2 boot echo_wet == 1.12f");
+
+    /* Verify Deep FX / WebHID echo_wet ceiling raised to 1.40f */
+    sp1_ctrl_cmd_t cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.magic_ver = SP1_CTRL_MAGIC_VER;
+    cmd.cmd_id = SP1_CTRL_SET_ECHO_WET_NORM;
+    cmd.val_u16 = 1400U;
+    mode4_apply_ctrl_cmd(m4, &cmd, 100U);
+    mode1_apply_ctrl_cmd(m1, &cmd, 100U);
+    ASSERT_TRUE(fabsf(m4->echo_wet - 1.40f) < 1e-3f && fabsf(m1->echo_wet - 1.40f) < 1e-3f,
+                "DS-21 M1 & M2 allow echo_wet headroom up to 1.40f");
+    cmd.cmd_id = SP1_CTRL_RESET_DEFAULTS;
+    mode4_apply_ctrl_cmd(m4, &cmd, 100U);
+    mode1_apply_ctrl_cmd(m1, &cmd, 100U);
+    ASSERT_TRUE(m1->echo_style == 0U && m1->echo_time_idx == 6U &&
+                fabsf(m1->echo_wet - 1.12f) < 1e-3f &&
+                fabsf(dsp2->echo.feedback - 0.50f) < 1e-3f,
+                "DS-21 M2 RESET_DEFAULTS restores Tape 1 / 330 ms / 50% FB / wet 1.12f");
+
+    /* Measure M1 single-band (midrange) Repeat #1 throw RMS & peak on -6 dBFS 1 kHz burst */
+    mode4_init(m4, dsp1);
+    hal_usbd_uac1_host_reset();
+    hal_usbd_uac1_host_set_streaming(true);
+    hal_usbd_uac1_host_set_muted(false);
+    float faders[4] = { 0.72f, 0.72f, 0.72f, 0.72f };
+    float out_l[128], out_r[128];
+    button_ladder_events_t ev;
+    int16_t pcm[128 * 2];
+    float phase = 0.0f;
+    double r1_sum_sq = 0.0;
+    size_t r1_cnt = 0U;
+    float max_abs = 0.0f;
+    bool all_finite = true;
+    /* Total 240 blocks = 640 ms @ 48 kHz; burst 0..50 (~133 ms), Repeat #1 lands ~330 ms (block ~124..174) */
+    for (int b = 0; b < 240; b++) {
+        for (int i = 0; i < 128; i++) {
+            float s = (b < 50) ? (0.50f * sinf(2.0f * DSP_PI_F * 1000.0f * phase)) : 0.0f;
+            phase += 1.0f / 48000.0f;
+            int16_t v = (int16_t)(s * 32767.0f);
+            pcm[i * 2] = v;
+            pcm[i * 2 + 1] = v;
+        }
+        hal_usbd_uac1_host_push_pcm16(pcm, 128U);
+        memset(&ev, 0, sizeof(ev));
+        if (b < 50) ev.active_mask = SP1_BTN_T3;
+        mode4_handle_controls(m4, &ev, faders, (uint32_t)(100 + b * 3));
+        mode4_process_block(m4, out_l, out_r, 128U);
+        for (size_t i = 0; i < 128U; i++) {
+            if (!dsp_isfinitef(out_l[i]) || !dsp_isfinitef(out_r[i])) all_finite = false;
+            float a = fabsf(out_l[i]) > fabsf(out_r[i]) ? fabsf(out_l[i]) : fabsf(out_r[i]);
+            if (a > max_abs) max_abs = a;
+            if (b >= 130 && b < 165) {
+                r1_sum_sq += (double)(out_l[i] * out_l[i] + out_r[i] * out_r[i]) * 0.5;
+                r1_cnt++;
+            }
+        }
+    }
+    float r1_rms = (r1_cnt > 0U) ? sqrtf((float)(r1_sum_sq / (double)r1_cnt)) : 0.0f;
+    printf("  DS-21 M1 Mid Throw Repeat #1 RMS=%.4f max_abs=%.4f\n", r1_rms, max_abs);
+    ASSERT_TRUE(all_finite && max_abs <= 0.99f && r1_rms > 0.15f,
+                "DS-21 M1 Repeat #1 throw punches cleanly (>0.15 RMS, <=0.99 peak, finite)");
+
+    /* Verify M1 Siren-to-Echo tail decays cleanly without clipping */
+    mode4_init(m4, dsp1);
+    float tail_max = 0.0f, late_rms = 0.0f;
+    double late_sq = 0.0;
+    size_t late_n = 0U;
+    for (int b = 0; b < 500; b++) {
+        memset(&ev, 0, sizeof(ev));
+        if (b == 0) ev.just_pressed_mask = SP1_BTN_PLAY;
+        if (b == 25) ev.just_released_mask = SP1_BTN_PLAY;
+        mode4_handle_controls(m4, &ev, faders, (uint32_t)(100 + b * 3));
+        mode4_process_block(m4, out_l, out_r, 128U);
+        for (size_t i = 0; i < 128U; i++) {
+            float a = fabsf(out_l[i]);
+            if (a > tail_max) tail_max = a;
+            if (b >= 420 && b < 490) {
+                late_sq += (double)(out_l[i] * out_l[i]);
+                late_n++;
+            }
+        }
+    }
+    late_rms = (late_n > 0U) ? sqrtf((float)(late_sq / (double)late_n)) : 0.0f;
+    printf("  DS-21 M1 Siren Echo peak=%.4f late_tail_rms=%.4f\n", tail_max, late_rms);
+    ASSERT_TRUE(tail_max <= 0.99f && late_rms < 0.08f,
+                "DS-21 M1 Siren echo decays cleanly (<=0.99 peak, late tail <0.08 RMS)");
+
+    free(m1); free(m4); free(dsp2); free(dsp1);
+}
+
+static void drive_bl_hold(button_ladder_t *bl,
+                          uint32_t mask,
+                          uint32_t *t_ms,
+                          uint32_t dur_ms,
+                          bool *saw_dbl,
+                          bool *saw_spurious_tap,
+                          button_ladder_events_t *last_ev) {
+    button_ladder_events_t ev;
+    uint32_t end = *t_ms + dur_ms;
+    while (*t_ms <= end) {
+        button_ladder_update(bl, mask, *t_ms, &ev);
+        if ((ev.combo_double_tap_mask & SP1_BTN_RWD) != 0U) *saw_dbl = true;
+        if ((ev.combo_tap_mask & SP1_BTN_RWD) != 0U) *saw_spurious_tap = true;
+        *last_ev = ev;
+        *t_ms += 4U;
+    }
+}
+
+static void drive_fn_rwd_double_tap_bl(button_ladder_t *bl,
+                                       uint32_t *t_ms,
+                                       bool *saw_dbl,
+                                       bool *saw_spurious_tap,
+                                       button_ladder_events_t *last_ev) {
+    uint32_t fn = SP1_BTN_FN;
+    uint32_t fn_rwd = SP1_BTN_FN | SP1_BTN_RWD;
+    *saw_dbl = false;
+    *saw_spurious_tap = false;
+
+    /* Hold FN down, then tap RWD twice within 300 ms (4 ms poll like real firmware) */
+    bool tap1_dbl = false, tap1_tap = false;
+    drive_bl_hold(bl, fn,     t_ms, 40U, &tap1_dbl, &tap1_tap, last_ev);
+    drive_bl_hold(bl, fn_rwd, t_ms, 60U, &tap1_dbl, &tap1_tap, last_ev);
+    drive_bl_hold(bl, fn,     t_ms, 80U, &tap1_dbl, &tap1_tap, last_ev);
+    /* Only assert zero trailing combo_tap_mask on the 2nd press/release */
+    drive_bl_hold(bl, fn_rwd, t_ms, 60U, saw_dbl, saw_spurious_tap, last_ev);
+    drive_bl_hold(bl, fn,     t_ms, 40U, saw_dbl, saw_spurious_tap, last_ev);
+}
+
+static void test_wheel_up_and_cdj_rwd(void) {
+    printf("Testing Wheel-Up & Come Again + CDJ ••+Tap RWD (Mode 1 & Mode 2)...\n");
+    hal_host_sim_reset();
+
+    /* (a) button_ladder suppresses trailing combo_tap_mask on 2nd release of double-tap */
+    button_ladder_t bl;
+    button_ladder_init(&bl, 100U);
+    uint32_t t_ms = 100U;
+    bool saw_dbl = false, saw_spurious_tap = false;
+    button_ladder_events_t last_ev;
+    drive_fn_rwd_double_tap_bl(&bl, &t_ms, &saw_dbl, &saw_spurious_tap, &last_ev);
+    ASSERT_TRUE(saw_dbl && !saw_spurious_tap,
+                "button_ladder emits combo_double_tap_mask for ••+2xRWD without trailing combo_tap_mask");
+
+    /* Build 2-song stock eMMC image (12 sectors each so >3s elapsed test is easy) */
+    const host_sim_song_spec_t specs[2] = {
+        {
+            .artist = "King Tubby",
+            .title = "Song Zero",
+            .length_sectors = 12U,
+            .stem_const_l = { 1800000, 1200000, 800000, 400000 },
+            .stem_const_r = { 1800000, 1200000, 800000, 400000 },
+            .led_env = { 100U, 100U, 80U, 60U },
+            .clock_frame_offset = 0xFFFFU,
+            .tempo_raw = 0U
+        },
+        {
+            .artist = "Scientist",
+            .title = "Song One",
+            .length_sectors = 12U,
+            .stem_const_l = { 1400000, 1600000, 1000000, 500000 },
+            .stem_const_r = { 1400000, 1600000, 1000000, 500000 },
+            .led_env = { 90U, 110U, 90U, 60U },
+            .clock_frame_offset = 0xFFFFU,
+            .tempo_raw = 0U
+        }
+    };
+    size_t img_cap = 32U * EMMC_STOCK_SECTOR_SIZE;
+    uint8_t *emmc_img = (uint8_t *)calloc(1U, img_cap);
+    sp1_dsp_rack_t *dsp = (sp1_dsp_rack_t *)calloc(1U, sizeof(*dsp));
+    mode4_preamp_t *m4 = (mode4_preamp_t *)calloc(1U, sizeof(*m4));
+    mode1_stem_deck_t *m1 = (mode1_stem_deck_t *)calloc(1U, sizeof(*m1));
+    ASSERT_TRUE(emmc_img && dsp && m4 && m1, "Alloc Wheel-Up test structs");
+
+    size_t img_len = hal_host_sim_build_stock_emmc(emmc_img, img_cap, "WheelUp Album", specs, 2U);
+    hal_emmc_host_set_backing(emmc_img, img_len);
+
+    float faders[4] = { 0.72f, 0.72f, 0.72f, 0.72f };
+    float out_l[128], out_r[128];
+    button_ladder_events_t ev;
+    hal_charger_status_t chg;
+    memset(&chg, 0, sizeof(chg));
+
+    /* (b) Mode 1: CDJ ••+Tap RWD (<=3s -> prev, >3s -> restart 0:00) */
+    hal_usbd_uac1_host_reset();
+    mode4_init(m4, dsp);
+    mode4_select_song(m4, 1U, true);
+    memset(&ev, 0, sizeof(ev));
+    ev.combo_tap_mask = SP1_BTN_RWD;
+    mode4_handle_controls(m4, &ev, faders, 1000U);
+    /* Still pending before 300 ms */
+    ASSERT_TRUE(m4->deck.song_idx == 1U && m4->rwd_tap_pending,
+                "M1 ••+Tap RWD defers during 300 ms window");
+    memset(&ev, 0, sizeof(ev));
+    mode4_handle_controls(m4, &ev, faders, 1310U);
+    ASSERT_TRUE(m4->deck.song_idx == 0U && !m4->rwd_tap_pending,
+                "M1 ••+Tap RWD <=3s switches to previous song");
+
+    /* >3s elapsed restarts current song (song 1 -> stays song 1, played_frames reset) */
+    mode4_select_song(m4, 1U, true);
+    m4->deck.played_frames = 4U * 48000U;
+    memset(&ev, 0, sizeof(ev));
+    ev.combo_tap_mask = SP1_BTN_RWD;
+    mode4_handle_controls(m4, &ev, faders, 2000U);
+    memset(&ev, 0, sizeof(ev));
+    mode4_handle_controls(m4, &ev, faders, 2310U);
+    ASSERT_TRUE(m4->deck.song_idx == 1U && emmc_stream_deck_elapsed_frames(&m4->deck) == 0U,
+                "M1 ••+Tap RWD >3s restarts current song at 0:00");
+
+    /* Mode 1 USB-C ••+Tap RWD is a no-op */
+    mode4_set_playing(m4, false);
+    hal_usbd_uac1_host_set_streaming(true);
+    hal_usbd_uac1_host_set_muted(false);
+    m4->deck.song_idx = 1U;
+    m4->deck.played_frames = 0U;
+    memset(&ev, 0, sizeof(ev));
+    ev.combo_tap_mask = SP1_BTN_RWD;
+    mode4_handle_controls(m4, &ev, faders, 3000U);
+    memset(&ev, 0, sizeof(ev));
+    mode4_handle_controls(m4, &ev, faders, 3310U);
+    ASSERT_TRUE(m4->deck.song_idx == 1U && !m4->deck.playing,
+                "M1 ••+Tap RWD is a no-op on USB-C audio");
+    hal_usbd_uac1_host_reset();
+
+    /* (c) Mode 1 cold-boot Wheel-Up fallback produces synthesized vinyl pull-up audio */
+    mode4_init(m4, dsp);
+    ASSERT_TRUE(!dsp->wheel_up.has_audio, "Cold-boot Wheel-Up starts with empty capture ring");
+    memset(&ev, 0, sizeof(ev));
+    ev.combo_double_tap_mask = SP1_BTN_RWD;
+    mode4_handle_controls(m4, &ev, faders, 4000U);
+    ASSERT_TRUE(dsp->wheel_up.phase == WHEEL_UP_SPINBACK && !mode4_is_silent(m4),
+                "M1 cold-boot Wheel-Up enters SPINBACK and wakes is_silent()");
+    float cold_peak = 0.0f;
+    for (int b = 0; b < 120; b++) {
+        mode4_process_block(m4, out_l, out_r, 128U);
+        for (int i = 0; i < 128; i++) {
+            float a = fabsf(out_l[i]);
+            if (a > cold_peak) cold_peak = a;
+        }
+    }
+    ASSERT_TRUE(cold_peak > 0.05f, "Cold-boot Wheel-Up synthesizes audible vinyl pull-up sweep");
+
+    /* (d) Mode 1 eMMC Wheel-Up while PAUSED after capturing audio -> 2s spin-back + 1s dub air + 0:00 drop */
+    mode4_init(m4, dsp);
+    mode4_select_song(m4, 1U, true);
+    for (int b = 0; b < 64; b++) {
+        mode4_service_io(m4);
+        mode4_process_block(m4, out_l, out_r, 128U);
+    }
+    ASSERT_TRUE(dsp->wheel_up.has_audio, "M1 captures real eMMC audio into Wheel-Up ring");
+    mode4_set_playing(m4, false);
+    ASSERT_TRUE(!m4->deck.playing, "M1 paused before Wheel-Up");
+    memset(&ev, 0, sizeof(ev));
+    ev.combo_double_tap_mask = SP1_BTN_RWD;
+    mode4_handle_controls(m4, &ev, faders, 5000U);
+    ASSERT_TRUE(dsp->wheel_up.phase == WHEEL_UP_SPINBACK && dsp->wheel_up.is_emmc_target &&
+                !m4->deck.playing && !mode4_is_silent(m4) && !m4->rwd_tap_pending,
+                "M1 Wheel-Up fires immediately while paused without Tap-1 pending");
+
+    led_mode4_view_t lv4;
+    mode4_fill_led_view(m4, &ev, &chg, 5000U, &lv4);
+    ASSERT_TRUE(lv4.wheel_up_phase == 1U, "M1 LED view reports SPINBACK chase phase");
+
+    /* Advance 1.0 s (375 blocks of 128 = 48000 samples) -> still SPINBACK, audio active */
+    float sb_peak = 0.0f;
+    for (int b = 0; b < 375; b++) {
+        mode4_service_io(m4);
+        mode4_process_block(m4, out_l, out_r, 128U);
+        for (int i = 0; i < 128; i++) {
+            float a = fabsf(out_l[i]);
+            if (a > sb_peak) sb_peak = a;
+        }
+    }
+    ASSERT_TRUE(dsp->wheel_up.phase == WHEEL_UP_SPINBACK && sb_peak > 0.05f,
+                "M1 Wheel-Up stays in audible SPINBACK at t=1.0s");
+
+    /* Re-trigger safety: firing ••+2xRWD mid-spinback resets phase_sample cleanly */
+    memset(&ev, 0, sizeof(ev));
+    ev.combo_double_tap_mask = SP1_BTN_RWD;
+    mode4_handle_controls(m4, &ev, faders, 6000U);
+    ASSERT_TRUE(dsp->wheel_up.phase == WHEEL_UP_SPINBACK && dsp->wheel_up.phase_sample == 0U,
+                "M1 Wheel-Up re-trigger resets SPINBACK cleanly");
+
+    /* Run full 2.0 s SPINBACK (750 blocks = 96000 samples) -> transitions to DUB_AIR */
+    for (int b = 0; b < 751; b++) {
+        mode4_service_io(m4);
+        mode4_process_block(m4, out_l, out_r, 128U);
+    }
+    mode4_fill_led_view(m4, &ev, &chg, 8000U, &lv4);
+    ASSERT_TRUE(dsp->wheel_up.phase == WHEEL_UP_DUB_AIR && lv4.wheel_up_phase == 2U &&
+                !mode4_is_silent(m4),
+                "M1 Wheel-Up enters DUB_AIR at t=2.0s with T1 pulse LED view");
+
+    /* Live Siren still plays during DUB_AIR */
+    memset(&ev, 0, sizeof(ev));
+    ev.just_pressed_mask = SP1_BTN_PLAY;
+    mode4_handle_controls(m4, &ev, faders, 8100U);
+    float air_siren_peak = 0.0f;
+    for (int b = 0; b < 20; b++) {
+        mode4_process_block(m4, out_l, out_r, 128U);
+        for (int i = 0; i < 128; i++) {
+            float a = fabsf(out_l[i]);
+            if (a > air_siren_peak) air_siren_peak = a;
+        }
+    }
+    memset(&ev, 0, sizeof(ev));
+    ev.just_released_mask = SP1_BTN_PLAY;
+    mode4_handle_controls(m4, &ev, faders, 8200U);
+    ASSERT_TRUE(air_siren_peak > 0.05f, "Live Siren stays playable during Wheel-Up DUB_AIR");
+
+    /* Finish remaining 1.0 s DUB_AIR -> Come Again auto-starts song 1 from 0:00 */
+    for (int b = 0; b < 380; b++) {
+        mode4_service_io(m4);
+        mode4_process_block(m4, out_l, out_r, 128U);
+    }
+    ASSERT_TRUE(dsp->wheel_up.phase == WHEEL_UP_IDLE && m4->deck.playing &&
+                m4->deck.song_idx == 1U,
+                "M1 Come Again drops cleanly into eMMC playback from 0:00 even when fired paused");
+
+    /* (e) Mode 1 USB-C Wheel-Up -> 15 ms unmute fade back to live USB-C */
+    mode4_init(m4, dsp);
+    hal_usbd_uac1_host_reset();
+    hal_usbd_uac1_host_set_streaming(true);
+    hal_usbd_uac1_host_set_muted(false);
+    int16_t pcm[128 * 2];
+    for (int i = 0; i < 128; i++) {
+        pcm[i * 2] = 10000;
+        pcm[i * 2 + 1] = 10000;
+    }
+    for (int b = 0; b < 20; b++) {
+        hal_usbd_uac1_host_push_pcm16(pcm, 128U);
+        mode4_process_block(m4, out_l, out_r, 128U);
+    }
+    memset(&ev, 0, sizeof(ev));
+    ev.combo_double_tap_mask = SP1_BTN_RWD;
+    mode4_handle_controls(m4, &ev, faders, 9000U);
+    ASSERT_TRUE(dsp->wheel_up.phase == WHEEL_UP_SPINBACK && !dsp->wheel_up.is_emmc_target,
+                "M1 USB-C Wheel-Up targets USB-C stream");
+    for (int b = 0; b < 1140; b++) {
+        hal_usbd_uac1_host_push_pcm16(pcm, 128U);
+        mode4_process_block(m4, out_l, out_r, 128U);
+    }
+    ASSERT_TRUE(dsp->wheel_up.phase == WHEEL_UP_IDLE && !m4->deck.playing &&
+                dsp->wheel_up.unmute_fade > 0.99f,
+                "M1 USB-C Come Again completes unmute ramp without starting eMMC");
+
+    /* (f) Mode 2 (mode1_stem_deck): CDJ ••+Tap RWD + Wheel-Up + ••+Play cancel + Hold Echo Warp */
+    mode1_init(m1, dsp);
+    mode1_select_song(m1, 1U, true);
+    m1->deck.played_frames = 4U * 48000U;
+    memset(&ev, 0, sizeof(ev));
+    ev.combo_tap_mask = SP1_BTN_RWD;
+    mode1_handle_controls(m1, &ev, faders, 1000U);
+    memset(&ev, 0, sizeof(ev));
+    mode1_handle_controls(m1, &ev, faders, 1310U);
+    ASSERT_TRUE(m1->deck.song_idx == 1U && emmc_stream_deck_elapsed_frames(&m1->deck) == 0U,
+                "M2 ••+Tap RWD >3s restarts current song at 0:00");
+    memset(&ev, 0, sizeof(ev));
+    ev.combo_tap_mask = SP1_BTN_RWD;
+    mode1_handle_controls(m1, &ev, faders, 2000U);
+    memset(&ev, 0, sizeof(ev));
+    mode1_handle_controls(m1, &ev, faders, 2310U);
+    ASSERT_TRUE(m1->deck.song_idx == 0U,
+                "M2 ••+Tap RWD <=3s switches to previous song");
+
+    /* M2 ••+Hold FWD still engages Varispeed Tape Echo Warp */
+    memset(&ev, 0, sizeof(ev));
+    ev.pressed_mask = SP1_BTN_FN | SP1_BTN_FWD;
+    ev.combo_hold_start_mask = SP1_BTN_FWD;
+    mode1_handle_controls(m1, &ev, faders, 2500U);
+    ASSERT_TRUE(m1->echo_warp_active && m1->echo_warp_dir == 1,
+                "M2 ••+Hold FWD preserves Varispeed Tape Echo Warp");
+    memset(&ev, 0, sizeof(ev));
+    mode1_handle_controls(m1, &ev, faders, 2600U);
+    ASSERT_TRUE(!m1->echo_warp_active, "M2 Echo Warp releases cleanly");
+
+    /* M2 Wheel-Up -> DUB_AIR -> ••+Play cancels & resumes immediately */
+    for (int b = 0; b < 32; b++) {
+        mode1_service_io(m1);
+        mode1_process_block(m1, out_l, out_r, 128U);
+    }
+    memset(&ev, 0, sizeof(ev));
+    ev.combo_double_tap_mask = SP1_BTN_RWD;
+    mode1_handle_controls(m1, &ev, faders, 3000U);
+    led_mode1_view_t lv1;
+    mode1_fill_led_view(m1, &ev, &chg, 3000U, &lv1);
+    ASSERT_TRUE(dsp->wheel_up.phase == WHEEL_UP_SPINBACK && lv1.wheel_up_phase == 1U,
+                "M2 Wheel-Up enters SPINBACK with LED chase view");
+    for (int b = 0; b < 751; b++) {
+        mode1_service_io(m1);
+        mode1_process_block(m1, out_l, out_r, 128U);
+    }
+    ASSERT_TRUE(dsp->wheel_up.phase == WHEEL_UP_DUB_AIR,
+                "M2 Wheel-Up enters DUB_AIR at t=2.0s");
+    memset(&ev, 0, sizeof(ev));
+    ev.pressed_mask = SP1_BTN_FN | SP1_BTN_PLAY;
+    ev.combo_mask = SP1_BTN_PLAY;
+    mode1_handle_controls(m1, &ev, faders, 5050U);
+    memset(&ev, 0, sizeof(ev));
+    ev.pressed_mask = SP1_BTN_FN;
+    ev.just_released_mask = SP1_BTN_PLAY;
+    mode1_handle_controls(m1, &ev, faders, 5100U);
+    ASSERT_TRUE(dsp->wheel_up.phase == WHEEL_UP_IDLE && m1->deck.playing,
+                "M2 ••+Play cancels Wheel-Up DUB_AIR and resumes playback");
+
+    hal_emmc_host_set_backing(NULL, 0U);
+    free(emmc_img);
+    free(m1);
+    free(m4);
+    free(dsp);
+}
+
+static void test_r1_index_sp1f_mode2_voice_and_glitch(void) {
+    /* 1. R1 16 KiB A/B superblock + 128-song compact index + power-fail fallback */
+    const uint32_t total_blks = (uint32_t)(R1_SUPERBLOCK_BACKUP_LBA + R1_SUPERBLOCK_BLOCKS_512 + 16U);
+    uint8_t *img = calloc(total_blks, 512U);
+    ASSERT_TRUE(img != NULL, "Alloc sparse R1 eMMC test image");
+    hal_emmc_host_set_rw_backing(img, (size_t)total_blks * 512U);
+    hal_emmc_host_reset_write_stats();
+
+    /* Place a minimal stereo WAV at LBA 16 */
+    uint32_t wav_lba = R1_DATA_BASE_WIPED_LBA;
+    uint8_t *wav = img + wav_lba * 512U;
+    memcpy(wav, "RIFF", 4);
+    uint32_t fsz = 44U + 512U - 8U; memcpy(wav + 4, &fsz, 4);
+    memcpy(wav + 8, "WAVEfmt ", 8);
+    uint32_t fmtsz = 16U; memcpy(wav + 16, &fmtsz, 4);
+    uint16_t tag = 1U, ch = 2U, ba = 4U, bps = 16U;
+    uint32_t sr = 48000U, br = 48000U * 4U, dsz = 512U;
+    memcpy(wav + 20, &tag, 2); memcpy(wav + 22, &ch, 2);
+    memcpy(wav + 24, &sr, 4);  memcpy(wav + 28, &br, 4);
+    memcpy(wav + 32, &ba, 2);  memcpy(wav + 34, &bps, 2);
+    memcpy(wav + 36, "data", 4); memcpy(wav + 40, &dsz, 4);
+
+    sp1_r1_superblock_t *sb = calloc(1U, sizeof(*sb));
+    ASSERT_TRUE(sb != NULL, "Alloc R1 superblock");
+    memcpy(sb->hdr.magic, R1_SUPERBLOCK_MAGIC_STR, R1_SUPERBLOCK_MAGIC_LEN);
+    sb->hdr.version = R1_SUPERBLOCK_VERSION;
+    sb->hdr.flags = R1_SB_FLAG_WIPED_STOCK;
+    sb->hdr.seq_gen = 5U;
+    sb->hdr.data_base_lba512 = R1_DATA_BASE_WIPED_LBA;
+    sb->hdr.data_next_lba512 = R1_DATA_BASE_WIPED_LBA + 16U;
+    sb->hdr.num_songs = 1U;
+    sb->songs[0].codec = R1_CODEC_WAV;
+    sb->songs[0].stream_count = 1U;
+    sb->songs[0].channels_per_str = 2U;
+    sb->songs[0].bits_per_sample = 16U;
+    sb->songs[0].sample_rate = 48000U;
+    sb->songs[0].total_frames = 128U;
+    sb->songs[0].stream_lba512[0] = wav_lba;
+    sb->songs[0].stream_bytes[0] = 44U + 512U;
+    strcpy(sb->songs[0].artist, "Tubby");
+    strcpy(sb->songs[0].title, "Stereo Dub");
+    sb->hdr.crc32_ieee = r1_superblock_compute_crc((const uint8_t *)sb);
+
+    /* Reject collision when preserved stock album overflows 0x75F00 */
+    ASSERT_TRUE(!emmc_r1_index_write_atomic((const uint8_t *)sb, true, R1_SUPERBLOCK_PRIMARY_8K + 1U),
+                "Collision guard rejects stock album overlapping R1 superblock");
+    ASSERT_TRUE(emmc_r1_index_write_atomic((const uint8_t *)sb, false, 0U),
+                "Atomic A/B superblock write succeeds");
+    ASSERT_TRUE(hal_emmc_host_flush_count() >= 3U, "Atomic write issues 3 explicit cache flush barriers");
+
+    /* Corrupt primary and confirm mount recovers from Backup */
+    img[R1_SUPERBLOCK_PRIMARY_LBA * 512U + 10U] ^= 0xFFU;
+    emmc_unified_album_t ua;
+    memset(&ua, 0, sizeof(ua));
+    uint8_t s512[512];
+    ASSERT_TRUE(emmc_r1_index_mount_append(&ua, s512), "Mount recovers from Backup when Primary is corrupt");
+    ASSERT_TRUE(ua.num_songs == 1U && !ua.has_stem_songs, "Recovered 1 stereo song");
+    ASSERT_TRUE(emmc_r1_index_read_song_meta(&ua, 0U, s512, &ua.active_meta), "On-demand active meta read");
+    ASSERT_TRUE(strcmp(ua.active_meta.artist, "Tubby") == 0 && strcmp(ua.active_meta.title, "Stereo Dub") == 0,
+                "Active meta artist/title match");
+
+    /* 2. Mode 2 Option B (stem-only) triggers "No stem tracks." voice prompt on stereo-only eMMC */
+    sp1_dsp_rack_t *dsp = calloc(1U, sizeof(*dsp));
+    mode1_stem_deck_t *m1 = calloc(1U, sizeof(*m1));
+    mode1_init(m1, dsp);
+    ASSERT_TRUE(m1->deck.album.valid && !m1->deck.album.has_stem_songs && !m1->deck.has_playable_song,
+                "Mode 2 rejects stereo-only song cleanly (Option B)");
+    button_ladder_t bl;
+    button_ladder_events_t ev;
+    float fz[4] = {0};
+    button_ladder_init(&bl, bsp_millis());
+    hal_host_sim_advance_ms(10U);
+    button_ladder_update(&bl, SP1_BTN_FN, bsp_millis(), &ev);
+    hal_host_sim_advance_ms(10U);
+    button_ladder_update(&bl, SP1_BTN_FN, bsp_millis(), &ev);
+    mode1_handle_controls(m1, &ev, fz, bsp_millis());
+    hal_host_sim_advance_ms(10U);
+    button_ladder_update(&bl, SP1_BTN_FN | SP1_BTN_PLAY, bsp_millis(), &ev);
+    hal_host_sim_advance_ms(10U);
+    button_ladder_update(&bl, SP1_BTN_FN | SP1_BTN_PLAY, bsp_millis(), &ev);
+    mode1_handle_controls(m1, &ev, fz, bsp_millis());
+    hal_host_sim_advance_ms(20U);
+    button_ladder_update(&bl, SP1_BTN_FN, bsp_millis(), &ev);
+    hal_host_sim_advance_ms(20U);
+    button_ladder_update(&bl, SP1_BTN_FN, bsp_millis(), &ev);
+    mode1_handle_controls(m1, &ev, fz, bsp_millis());
+    ASSERT_TRUE(r1_qoa_rom_is_active(&m1->voice_prompt) && !mode1_is_silent(m1),
+                "Mode 2 ••+Play triggers 'No stem tracks.' voice prompt");
+    float ol[128], orr[128];
+    mode1_process_block(m1, ol, orr, 128U);
+    float pk = 0.0f;
+    for (int i = 0; i < 128; i++) if (fabsf(ol[i]) > pk) pk = fabsf(ol[i]);
+    ASSERT_TRUE(pk > 0.001f, "Voice prompt renders audible dry output");
+    free(m1); free(dsp); free(sb); free(img);
+
+    /* 3. SP1F v2/v3 hole compaction + trailing VU exclusion */
+    uint8_t *sp1f = calloc(40U, 512U);
+    uint32_t magic = SP1F_MAGIC_U32, ver = 3U;
+    memcpy(sp1f, &magic, 4); memcpy(sp1f + 4, &ver, 4);
+    /* Slot 0: deleted hole; Slot 1: valid 17-block song (16 audio + 1 VU) */
+    uint8_t *e1 = sp1f + 512U + 32U;
+    strcpy((char *)e1, "King Tubby");
+    uint32_t bs = 16U, bc = 17U;
+    memcpy(e1 + 24, &bs, 4); memcpy(e1 + 28, &bc, 4);
+    hal_emmc_host_set_backing(sp1f, 40U * 512U);
+    ASSERT_TRUE(emmc_sp1f_audio_blocks(17U, 3U) == 16U, "SP1F v3 excludes trailing VU block");
+    ASSERT_TRUE(emmc_sp1f_probe_and_mount(&ua, s512) && ua.num_songs == 1U, "SP1F compacts deleted holes");
+    ASSERT_TRUE(ua.songs[0].stream_bytes[0] == 16U * 512U, "SP1F audio length excludes VU metadata");
+    free(sp1f);
+
+    /* 4. button_ladder single-sample glitch immunity (read-only audit test) */
+    button_ladder_init(&bl, 0U);
+    button_ladder_update(&bl, SP1_BTN_T1, 0U, &ev);
+    button_ladder_update(&bl, SP1_BTN_T1, 10U, &ev);
+    ASSERT_TRUE((ev.pressed_mask & SP1_BTN_T1) != 0U, "T1 debounced ON");
+    /* Inject single 2 ms dropout (less than 14 ms release debounce) */
+    button_ladder_update(&bl, 0U, 12U, &ev);
+    ASSERT_TRUE((ev.pressed_mask & SP1_BTN_T1) != 0U, "Single-sample glitch does not drop T1 hold");
+    button_ladder_update(&bl, SP1_BTN_T1, 14U, &ev);
+    ASSERT_TRUE((ev.pressed_mask & SP1_BTN_T1) != 0U, "T1 hold remains unbroken after glitch");
+
+    /* 5. Mode 2 plays 4-stem QOA track from SP1R1IDX with per-stem gain & live cur_stem_env */
+    img = calloc(total_blks, 512U);
+    ASSERT_TRUE(img != NULL, "Alloc sparse 4-stem QOA test image");
+    hal_emmc_host_set_rw_backing(img, (size_t)total_blks * 512U);
+    sb = calloc(1U, sizeof(*sb));
+    memcpy(sb->hdr.magic, R1_SUPERBLOCK_MAGIC_STR, R1_SUPERBLOCK_MAGIC_LEN);
+    sb->hdr.version = R1_SUPERBLOCK_VERSION;
+    sb->hdr.flags = R1_SB_FLAG_WIPED_STOCK;
+    sb->hdr.seq_gen = 9U;
+    sb->hdr.data_base_lba512 = R1_DATA_BASE_WIPED_LBA;
+    sb->hdr.data_next_lba512 = R1_DATA_BASE_WIPED_LBA + 16U;
+    sb->hdr.num_songs = 1U;
+    sb->songs[0].codec = R1_CODEC_QOA;
+    sb->songs[0].stream_count = 4U;
+    sb->songs[0].channels_per_str = 2U;
+    sb->songs[0].bits_per_sample = 16U;
+    sb->songs[0].sample_rate = 48000U;
+    sb->songs[0].total_frames = 200U;
+    sb->songs[0].bpm_x100 = 12000U;
+    for (uint32_t s = 0U; s < 4U; s++) {
+        uint32_t lba = R1_DATA_BASE_WIPED_LBA + s * 2U;
+        uint8_t *q = img + lba * 512U;
+        /* "qoaf" + total_samples=200 BE */
+        memcpy(q, "qoaf", 4U);
+        q[4] = 0U; q[5] = 0U; q[6] = 0U; q[7] = 200U;
+        /* Frame header: ch=2, sr=48000 (0x00BB80), fs=200, fz=8+2*(16+10*8)=200 */
+        q[8] = 2U; q[9] = 0x00U; q[10] = 0xBBU; q[11] = 0x80U;
+        q[12] = 0U; q[13] = 200U; q[14] = 0U; q[15] = 200U;
+        if (s == 0U) {
+            /* Stem 0: loud history=8000, weight[3]=8192 (1.0) on both L & R */
+            for (uint32_t c = 0U; c < 2U; c++) {
+                uint8_t *lms = q + 16U + c * 16U;
+                for (uint32_t k = 0U; k < 4U; k++) { lms[k * 2U] = 0x1FU; lms[k * 2U + 1U] = 0x40U; }
+                lms[14] = 0x20U; lms[15] = 0x00U;
+            }
+        }
+        sb->songs[0].stream_lba512[s] = lba;
+        sb->songs[0].stream_bytes[s] = 208U;
+    }
+    strcpy(sb->songs[0].artist, "King Tubby");
+    strcpy(sb->songs[0].title, "Four Stem QOA");
+    sb->hdr.crc32_ieee = r1_superblock_compute_crc((const uint8_t *)sb);
+    ASSERT_TRUE(emmc_r1_index_write_atomic((const uint8_t *)sb, false, 0U),
+                "Write 4-stem QOA R1 superblock");
+
+    dsp = calloc(1U, sizeof(*dsp));
+    m1 = calloc(1U, sizeof(*m1));
+    mode1_init(m1, dsp);
+    ASSERT_TRUE(m1->deck.album.valid && m1->deck.album.has_stem_songs && m1->deck.has_playable_song,
+                "Mode 2 mounts 4-stem QOA track from SP1R1IDX");
+    ASSERT_TRUE(emmc_stream_deck_set_playing(&m1->deck, true), "Start 4-stem QOA playback");
+    float cv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float tv_muted[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float tv_s0[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    float ce[4] = {0}, te[4] = {0}, cr[4] = {0}, tr[4] = {0};
+    float dl[128] = {0}, dr[128] = {0};
+    bool any_e = false, clk = false;
+    bool stv = emmc_stream_deck_read_stems_mix(&m1->deck, 128U, cv, tv_muted, ce, te, cr, tr,
+                                               1.0f, true, dl, dr, NULL, NULL, &any_e, &clk);
+    ASSERT_TRUE(!stv, "4-stem QOA mix does not starve");
+    float pk_muted = 0.0f;
+    for (int i = 0; i < 128; i++) if (fabsf(dl[i]) > pk_muted) pk_muted = fabsf(dl[i]);
+    ASSERT_TRUE(pk_muted < 1e-4f, "Muted stem 0 produces silent mix");
+    ASSERT_TRUE(m1->deck.cur_stem_env[0] > 40U && m1->deck.cur_stem_env[1] == 0U,
+                "Live cur_stem_env reflects loud stem 0 and silent stem 1");
+    memset(dl, 0, sizeof(dl)); memset(dr, 0, sizeof(dr));
+    stv = emmc_stream_deck_read_stems_mix(&m1->deck, 128U, cv, tv_s0, ce, te, cr, tr,
+                                          1.0f, true, dl, dr, NULL, NULL, &any_e, &clk);
+    float pk_on = 0.0f;
+    for (int i = 0; i < 128; i++) if (fabsf(dl[i]) > pk_on) pk_on = fabsf(dl[i]);
+    ASSERT_TRUE(!stv && pk_on > 0.1f, "Unmuted stem 0 renders audible output via Mode 2 mix");
+    free(m1); free(dsp); free(sb); free(img);
+}
+
 int main(void) {
     test_saadc_binary_ladder_decode();
     test_boot_chords_and_system_off();
@@ -2605,6 +3248,9 @@ int main(void) {
     test_mode1_hammer_and_mode3_uac1_idle_bypass();
     test_async_emmc_deck_and_mode1_warp_grab();
     test_live_ctrl_cmd_dispatch_all_modes();
+    test_ds21_unified_boot_echo_and_throw_punch();
+    test_wheel_up_and_cdj_rwd();
+    test_r1_index_sp1f_mode2_voice_and_glitch();
 
     if (g_failures == 0) {
         printf("ALL MODES SUITE TESTS PASSED (0 failures)\n");

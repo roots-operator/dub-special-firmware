@@ -1,7 +1,7 @@
 /*
  * (   (  ( dub+special )  )   ) — Stock SP-1 eMMC Album & Stem Reader
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #include "emmc_stock_reader.h"
@@ -117,6 +117,102 @@ bool emmc_stock_load_album(emmc_album_t *album,
 
     album->valid = true;
     if (out_err) *out_err = EMMC_ALBUM_OK;
+    return true;
+}
+
+bool emmc_stock_load_album_compact(uint8_t *out_num_songs,
+                                   uint32_t *out_album_len_sectors,
+                                   uint32_t out_offsets[EMMC_STOCK_MAX_SONGS],
+                                   uint32_t out_lengths[EMMC_STOCK_MAX_SONGS],
+                                   uint8_t scratch_8192[EMMC_STOCK_SECTOR_SIZE],
+                                   emmc_album_err_t *out_err) {
+    if (!out_num_songs || !out_album_len_sectors || !out_offsets || !out_lengths || !scratch_8192) {
+        if (out_err) *out_err = EMMC_ALBUM_READ_FAILED;
+        return false;
+    }
+    *out_num_songs = 0U;
+    *out_album_len_sectors = 0U;
+    if (!hal_emmc_is_ready() || !hal_emmc_read_sector8k(0U, scratch_8192)) {
+        if (out_err) *out_err = EMMC_ALBUM_READ_FAILED;
+        return false;
+    }
+    if (memcmp(&scratch_8192[0], EMMC_MAGIC, EMMC_MAGIC_LEN) != 0) {
+        if (out_err) *out_err = EMMC_ALBUM_MAGIC_NOT_FOUND;
+        return false;
+    }
+    uint32_t album_len = read_le32(&scratch_8192[13]);
+    if (album_len < 2UL || album_len > EMMC_STOCK_MAX_ALBUM_LEN) {
+        if (out_err) *out_err = (album_len < 2UL) ? EMMC_ALBUM_TOO_SHORT : EMMC_ALBUM_TOO_LONG;
+        return false;
+    }
+    uint8_t num_songs = scratch_8192[17];
+    if (num_songs == 0U || num_songs > EMMC_STOCK_MAX_SONGS) {
+        if (out_err) *out_err = (num_songs > EMMC_STOCK_MAX_SONGS)
+                                    ? EMMC_ALBUM_TOO_MANY_SONGS
+                                    : EMMC_ALBUM_TOO_SHORT;
+        return false;
+    }
+    for (uint8_t i = 0U; i < num_songs; i++) {
+        size_t off = 82U + (size_t)i * 136U;
+        if (off + 136U > EMMC_STOCK_SECTOR_SIZE) {
+            if (out_err) *out_err = EMMC_ALBUM_TOO_MANY_SONGS;
+            return false;
+        }
+        uint32_t s_off = read_le32(&scratch_8192[off + 0U]);
+        uint32_t s_len = read_le32(&scratch_8192[off + 4U]);
+        if (s_off < 1UL || s_off >= album_len) {
+            if (out_err) *out_err = EMMC_ALBUM_SONG_OFFSET_INVALID;
+            return false;
+        }
+        if (s_len == 0UL || s_len > EMMC_STOCK_MAX_SONG_LEN) {
+            if (out_err) *out_err = EMMC_ALBUM_SONG_LENGTH_TOO_LARGE;
+            return false;
+        }
+        if (s_off + s_len > album_len) {
+            if (out_err) *out_err = EMMC_ALBUM_SONG_EXCEEDS_ALBUM;
+            return false;
+        }
+        out_offsets[i] = s_off;
+        out_lengths[i] = s_len;
+    }
+    if (!hal_emmc_read_sector8k(album_len - 1UL, scratch_8192)) {
+        if (out_err) *out_err = EMMC_ALBUM_READ_FAILED;
+        return false;
+    }
+    if (memcmp(&scratch_8192[EMMC_STOCK_SECTOR_SIZE - EMMC_MAGIC_LEN],
+               EMMC_MAGIC,
+               EMMC_MAGIC_LEN) != 0) {
+        if (out_err) *out_err = EMMC_ALBUM_MAGIC_NOT_FOUND_AT_END;
+        return false;
+    }
+    *out_album_len_sectors = album_len;
+    *out_num_songs = num_songs;
+    if (out_err) *out_err = EMMC_ALBUM_OK;
+    return true;
+}
+
+bool emmc_stock_read_song_meta(uint8_t stock_idx,
+                               uint8_t scratch_8192[EMMC_STOCK_SECTOR_SIZE],
+                               char artist_out[28],
+                               char title_out[28]) {
+    if (!scratch_8192 || !artist_out || !title_out || stock_idx >= EMMC_STOCK_MAX_SONGS) {
+        return false;
+    }
+    if (!hal_emmc_read_sector8k(0U, scratch_8192)) {
+        return false;
+    }
+    if (memcmp(&scratch_8192[0], EMMC_MAGIC, EMMC_MAGIC_LEN) != 0) {
+        return false;
+    }
+    if (stock_idx >= scratch_8192[17]) {
+        return false;
+    }
+    size_t off = 82U + (size_t)stock_idx * 136U;
+    if (off + 136U > EMMC_STOCK_SECTOR_SIZE) {
+        return false;
+    }
+    copy_cstr_safe(artist_out, &scratch_8192[off + 8U], 28U);
+    copy_cstr_safe(title_out, &scratch_8192[off + 72U], 28U);
     return true;
 }
 

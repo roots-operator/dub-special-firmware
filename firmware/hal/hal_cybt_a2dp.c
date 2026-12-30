@@ -1,7 +1,7 @@
 /*
  * (   (  ( dub+special )  )   ) — CYBT-353027-02 Bluetooth Classic A2DP Source HAL
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #include "hal_cybt_a2dp.h"
@@ -49,8 +49,12 @@ static uint16_t s_last_rx_op = 0U;
 static bool s_logged_first_rx = false;
 static uint32_t s_unconnected_since_ms = 0U;
 static bool s_unconnected_timer_active = false;
+static bool s_bt_drain_active = false;
+static uint32_t s_bt_drain_until_ms = 0U;
 static uint32_t s_state_enter_ms = 0U;
 static uint32_t s_now_ms = 0U;
+
+#define CYBT_DISCONNECT_DRAIN_MS 30U
 
 static uint8_t s_rx_ring[CYBT_RX_RING_CAP];
 static volatile uint16_t s_rx_head = 0U;
@@ -394,19 +398,26 @@ static void on_wiced_frame(void *ctx, const wiced_hci_frame_t *f) {
 
         case WICED_EVT_AUDIO_STARTED:
             s_unconnected_timer_active = false;
+            s_bt_drain_active = false;
             set_state(CYBT_STATE_STREAMING, s_now_ms);
             hal_audio_set_bt_out_mute(true);
             hal_diag_log("BT stream");
             break;
 
         case WICED_EVT_AUDIO_STOPPED:
-            hal_audio_set_bt_out_mute(false);
+            if (s_state == CYBT_STATE_STREAMING) {
+                /* Keep local speaker/HP muted briefly (30 ms) so in-flight I2S DMA drains
+                 * without a burst or pop; do NOT force-pause transport. */
+                s_bt_drain_active = true;
+                s_bt_drain_until_ms = s_now_ms + CYBT_DISCONNECT_DRAIN_MS;
+                set_state(CYBT_STATE_IDLE, s_now_ms);
+            } else {
+                s_bt_drain_active = false;
+                hal_audio_set_bt_out_mute(false);
+            }
             if (!s_unconnected_timer_active) {
                 s_unconnected_since_ms = s_now_ms;
                 s_unconnected_timer_active = true;
-            }
-            if (s_state == CYBT_STATE_STREAMING) {
-                set_state(CYBT_STATE_IDLE, s_now_ms);
             }
             break;
 
@@ -414,7 +425,13 @@ static void on_wiced_frame(void *ctx, const wiced_hci_frame_t *f) {
         case WICED_EVT_AUDIO_CONN_FAILED:
             s_connect_in_flight = false;
             s_audio_handle = 0U;
-            hal_audio_set_bt_out_mute(false);
+            if (s_state == CYBT_STATE_STREAMING) {
+                s_bt_drain_active = true;
+                s_bt_drain_until_ms = s_now_ms + CYBT_DISCONNECT_DRAIN_MS;
+            } else {
+                s_bt_drain_active = false;
+                hal_audio_set_bt_out_mute(false);
+            }
             if (!s_unconnected_timer_active) {
                 s_unconnected_since_ms = s_now_ms;
                 s_unconnected_timer_active = true;
@@ -436,6 +453,7 @@ void hal_cybt_a2dp_init(void) {
     s_want_scan_on_boot = false;
     s_connect_in_flight = false;
     s_unconnected_timer_active = false;
+    s_bt_drain_active = false;
     s_audio_handle = 0U;
 
     size_t bda_len = 0U;
@@ -464,6 +482,7 @@ void hal_cybt_a2dp_power_off(void) {
     s_connect_in_flight = false;
     s_want_scan_on_boot = false;
     s_unconnected_timer_active = false;
+    s_bt_drain_active = false;
     s_audio_handle = 0U;
     hal_audio_set_bt_out_mute(false);
     cybt_hw_power_off();
@@ -507,6 +526,13 @@ void hal_cybt_a2dp_poll(uint32_t now_ms) {
     uint8_t b;
     while (rx_ring_pop(&b)) {
         wiced_hci_parser_feed(&s_parser, &b, 1U, on_wiced_frame, NULL);
+    }
+
+    if (s_bt_drain_active && (int32_t)(now_ms - s_bt_drain_until_ms) >= 0) {
+        s_bt_drain_active = false;
+        if (s_state != CYBT_STATE_STREAMING) {
+            hal_audio_set_bt_out_mute(false);
+        }
     }
 
     /* 60 s unconnected auto-sleep: stop retrying/scanning and power off BT radio */

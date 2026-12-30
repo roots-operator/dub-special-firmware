@@ -7,7 +7,7 @@
  * •• + Play resets everything to clean defaults while tying faders to current positions.
  * Background UAC1 USB Audio In mixes seamlessly whenever streaming.
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #include "mode2_fx_synth.h"

@@ -1,7 +1,7 @@
 /*
  * (   (  ( dub+special )  )   ) — Soft-Takeover Fader Pickup State
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #include "fader_pickup.h"

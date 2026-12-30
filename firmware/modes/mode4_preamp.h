@@ -13,7 +13,9 @@
  *   - FWD/RWD: 1-click Synare 3 High / Low pair (+ subtle organic per-hit drift)
  *   - Vol+/-: Master volume (persisted in NVS); Vol+ + Vol-: BT A2DP Audio OUT
  *   - •• + Play (tap): Local eMMC Play/Pause  | •• + Play (held) + FWD/RWD: Echo Time +/-
- *   - •• + FWD/RWD (tap): Next/Prev eMMC song | •• + FWD/RWD (hold): Varispeed Echo Warp
+ *   - •• + FWD (tap): Next eMMC song | •• + RWD (tap): CDJ Restart (>3s) / Prev (<=3s)
+ *   - •• + 2x RWD: Wheel-Up & Come Again (2s spin-back + 1s dub air -> 0:00 / USB-C)
+ *   - •• + FWD/RWD (hold): Varispeed Echo Warp
  *   - •• + T1 (tap/hold): Cycle Siren preset / Battery Bar (>= 350 ms hold)
  *   - •• + T2 (tap): Cycle Synare 3 preset (0..4, 1-of-4 side LED + all off = 5th)
  *   - •• + T3 (tap): Toggle 4-stage Stereo Analog Dub Phaser ON/OFF
@@ -21,7 +23,7 @@
  *   - •• + Vol+/-: Echo Feedback +/- (silent, hold-repeat)
  *   - •• (double-tap): Deep FX/Utility Page (single tap •• exits)
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #ifndef SP1_MODES_MODE4_PREAMP_H
@@ -71,6 +73,8 @@ typedef struct {
     bool     siren_latched;
     bool     fn_play_chord_active;
     bool     fn_play_adjusted_echo;
+    bool     rwd_tap_pending;
+    uint32_t rwd_tap_deadline_ms;
 
     uint8_t  synare_preset;       /* 0..MODE4_SYNARE_PRESET_COUNT-1 (shared by FWD/RWD) */
     uint32_t synare_hit_rng;      /* Deterministic LCG for organic per-hit variation */

@@ -1,7 +1,7 @@
 /*
  * (   (  ( dub+special )  )   ) — Engine B: Star Instruments Synare 3 Analog Percussion
  *
- * Clean-room C11 port of dubstudio_r4 synare3-processor.js & fx-synare3/manifest.js:
+ * Clean-room C11 Synare 3 style percussion synthesizer:
  *  - Dual-voice 0.5 ms phase-locked crossfade re-trigger
  *  - 4 SYNARE_MODES (DRUM, LASER w/ SLO LFO, CYM, SUB)
  *  - 2x oversampled PolyBLEP VCO1 + VCO2 + LCG white noise + stick click
@@ -10,7 +10,7 @@
  *  - 15.5 kHz LPF, 18 Hz DC blocker, 2.8 kHz Butterworth reverb-send LPF
  *  - 2-finger / rocker wobble LFO (set_wobble) + exact 0.0f auto-sleep
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #ifndef SP1_DSP_SYNTH_SYNARE3_H

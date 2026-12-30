@@ -1,7 +1,7 @@
 /*
  * (   (  ( dub+special )  )   ) — WICED HCI-Control Wire Protocol & Safety Filter
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #include "wiced_hci.h"

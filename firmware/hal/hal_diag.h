@@ -9,7 +9,7 @@
  *   - 0xC0 / 0xD1 (GET_LOG):     wIndex = byte offset into chronological log ring
  *   - 0x40 / 0xD2 (CLEAR_STATS): wValue=0 clears peaks/errs; wValue=1 also clears log/faults
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef HAL_DIAG_H
@@ -36,6 +36,7 @@ extern "C" {
 #define HAL_DIAG_USB_REQ_GET_LIVE    0xD6U /* 0xC0: returns 32 B sp1_live_state_t */
 #define HAL_DIAG_USB_REQ_GET_FXP     0xD7U /* 0xC0: returns 32 B sp1_fx_params_t */
 #define HAL_DIAG_USB_REQ_CTRL_CMD    0xD8U /* 0x40: wValue=(cmd_id<<8)|arg0, wIndex=val_u16 */
+#define HAL_DIAG_USB_REQ_GET_BUILD_INFO 0xD9U /* 0xC0: returns 32 B sp1_build_info_t */
 
 /* On-device PCM waveform + per-block CPU sampler (16.9 KB SRAM, 0 B when idle) */
 #define HAL_DIAG_PCM_SAMPLES         8192U /* 170.7 ms @ 48 kHz mono int16_t */
@@ -156,6 +157,8 @@ void hal_diag_log_kv(const char *tag, uint32_t val);
 
 void hal_diag_snapshot(hal_diag_stats_t *out);
 size_t hal_diag_read_log(uint16_t offset, uint8_t *dst, size_t max_len);
+void hal_diag_clear(bool clear_log);
+void hal_diag_fill_feature_page(uint8_t page, uint16_t offset, uint8_t out32[32]);
 
 /* Handles USB EP0 Vendor requests (bmReqType & 0x60 == 0x40).
  * Returns true if request was recognized and handled (caller sends IN data or EP0STATUS).

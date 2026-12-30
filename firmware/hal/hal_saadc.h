@@ -2,7 +2,7 @@
  * dub+special SP-1 SAADC HAL
  * Scans 4 slide faders, 2 resistor-ladder button buses, VBAT, and BTN_FN.
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef HAL_SAADC_H

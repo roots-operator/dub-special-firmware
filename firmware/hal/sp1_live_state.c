@@ -1,7 +1,7 @@
 /*
  * (   (  ( dub+special )  )   ) — Shared 32-Byte Live UI Telemetry & Control Protocol
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #include "sp1_live_state.h"
@@ -36,6 +36,8 @@ static const uint8_t s_hid_report_desc[SP1_HID_REPORT_DESC_BYTES] = {
 
 static uint8_t s_live_snap[SP1_LIVE_PACKET_BYTES];
 static uint8_t s_fx_snap[SP1_LIVE_PACKET_BYTES];
+static uint8_t s_feature_diag_snap[SP1_LIVE_PACKET_BYTES];
+static volatile uint8_t s_feature_page = SP1_FEATURE_PAGE_FX;
 
 static sp1_ctrl_cmd_t    s_ctrl_q[SP1_CTRL_QUEUE_CAP];
 static volatile uint8_t  s_ctrl_head = 0U;
@@ -95,6 +97,35 @@ void sp1_live_state_get_fx(uint8_t out32[SP1_LIVE_PACKET_BYTES]) {
     unlock_irq(pm);
 }
 
+void sp1_live_state_set_feature_page(uint8_t page, const uint8_t diag32[SP1_LIVE_PACKET_BYTES]) {
+    uint32_t pm = lock_irq();
+    if (page == SP1_FEATURE_PAGE_FX || !diag32) {
+        s_feature_page = SP1_FEATURE_PAGE_FX;
+        memset(s_feature_diag_snap, 0, sizeof(s_feature_diag_snap));
+    } else {
+        s_feature_page = page;
+        memcpy(s_feature_diag_snap, diag32, SP1_LIVE_PACKET_BYTES);
+    }
+    unlock_irq(pm);
+}
+
+uint8_t sp1_live_state_get_feature_page(void) {
+    return s_feature_page;
+}
+
+void sp1_live_state_get_feature(uint8_t out32[SP1_LIVE_PACKET_BYTES]) {
+    if (!out32) {
+        return;
+    }
+    uint32_t pm = lock_irq();
+    if (s_feature_page == SP1_FEATURE_PAGE_FX) {
+        memcpy(out32, s_fx_snap, SP1_LIVE_PACKET_BYTES);
+    } else {
+        memcpy(out32, s_feature_diag_snap, SP1_LIVE_PACKET_BYTES);
+    }
+    unlock_irq(pm);
+}
+
 bool sp1_ctrl_queue_push(const uint8_t cmd32[SP1_LIVE_PACKET_BYTES]) {
     if (!cmd32 || cmd32[0] != SP1_CTRL_MAGIC_VER) {
         return false;
@@ -129,6 +160,8 @@ bool sp1_ctrl_queue_pop(sp1_ctrl_cmd_t *out) {
 void sp1_live_state_host_reset(void) {
     memset(s_live_snap, 0, sizeof(s_live_snap));
     memset(s_fx_snap, 0, sizeof(s_fx_snap));
+    memset(s_feature_diag_snap, 0, sizeof(s_feature_diag_snap));
+    s_feature_page = SP1_FEATURE_PAGE_FX;
     memset(s_ctrl_q, 0, sizeof(s_ctrl_q));
     s_ctrl_head = 0U;
     s_ctrl_tail = 0U;

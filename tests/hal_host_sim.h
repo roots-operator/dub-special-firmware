@@ -5,7 +5,7 @@
  * SAADC faders/buttons, USB-MIDI 1.0 TX/RX, TRS Type-A UART TX,
  * and dual-SP-1 unit enumeration for test_modes_suite.c.
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #ifndef SP1_TESTS_HAL_HOST_SIM_H

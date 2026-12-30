@@ -1,11 +1,12 @@
 /*
  * dub+special SP-1 Class-Compliant USB-MIDI 1.0 HAL (nRF52840 USBD)
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #include "hal_usbd_midi1.h"
 #include "hal_diag.h"
+#include "hal_usbd_transfer.h"
 #include "hal_usbd_uac1.h"
 #include "sp1_live_state.h"
 #include "../bsp/bsp_sp1.h"
@@ -432,7 +433,7 @@ static void handle_ep0_setup(void) {
             uint8_t rtype = (uint8_t)(wValue >> 8);
             uint8_t pkt[HAL_USBD_MIDI1_HID_PKT_BYTES];
             if (rtype == 0x03U) {
-                sp1_live_state_get_fx(pkt);
+                sp1_live_state_get_feature(pkt);
             } else {
                 sp1_live_state_get_live(pkt);
             }
@@ -809,7 +810,9 @@ void hal_usbd_midi1_irq_handler(void) {
 }
 
 void USBD_IRQHandler(void) {
-    if (hal_usbd_uac1_is_active()) {
+    if (hal_usbd_transfer_is_active()) {
+        hal_usbd_transfer_irq_handler();
+    } else if (hal_usbd_uac1_is_active()) {
         hal_usbd_uac1_irq_handler();
     } else {
         hal_usbd_midi1_irq_handler();

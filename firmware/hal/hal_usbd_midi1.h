@@ -13,7 +13,7 @@
  * NOTE: VID 0x1209 / PID 0x5350-0x5351 are local development IDs (not officially
  * registered on pid.codes). See ATTRIBUTIONS.md.
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef HAL_USBD_MIDI1_H

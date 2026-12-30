@@ -1,10 +1,10 @@
 /*
- * (   (  ( dub+special )  )   ) — Mode 3: dubstudio_r4 USB-MIDI 1.0 & TRS Controller
+ * (   (  ( dub+special )  )   ) — Mode 3: USB-MIDI 1.0 & TRS Type-A Controller
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
-#include "mode3_dubstudio_midi.h"
+#include "mode3_midi_controller.h"
 #include "../hal/hal_nvs.h"
 #include "../hal/hal_trs_midi.h"
 #include "../hal/midi_router.h"
@@ -154,10 +154,10 @@ static const mode3_bank_map_t s_unit_b_banks[MODE3_NUM_BANKS] = {
 };
 
 static void mode3_rx_trampoline(const uint8_t *msg, size_t len, void *ctx) {
-    mode3_process_rx_msg((mode3_dubstudio_midi_t *)ctx, msg, len);
+    mode3_process_rx_msg((mode3_midi_controller_t *)ctx, msg, len);
 }
 
-static void mode3_sync_bank_feedback(mode3_dubstudio_midi_t *m) {
+static void mode3_sync_bank_feedback(mode3_midi_controller_t *m) {
     const mode3_bank_map_t *bm = mode3_get_active_bank_map(m);
     for (uint8_t i = 0U; i < 4U; i++) {
         uint8_t note = bm->track_note[i] & 0x7FU;
@@ -167,7 +167,7 @@ static void mode3_sync_bank_feedback(mode3_dubstudio_midi_t *m) {
     }
 }
 
-static void mode3_release_held_notes(mode3_dubstudio_midi_t *m) {
+static void mode3_release_held_notes(mode3_midi_controller_t *m) {
     const mode3_bank_map_t *bm = mode3_get_active_bank_map(m);
     for (uint8_t i = 0U; i < 4U; i++) {
         uint8_t b = (uint8_t)(1U << i);
@@ -215,7 +215,7 @@ static void mode3_release_held_notes(mode3_dubstudio_midi_t *m) {
     m->siren_unlatch_suppress = false;
 }
 
-static void mode3_handle_latch_note(mode3_dubstudio_midi_t *m,
+static void mode3_handle_latch_note(mode3_midi_controller_t *m,
                                     uint8_t note,
                                     bool pressed,
                                     bool double_tap,
@@ -253,7 +253,7 @@ static void mode3_handle_latch_note(mode3_dubstudio_midi_t *m,
     }
 }
 
-static void mode3_arm_bank_pickup(mode3_dubstudio_midi_t *m) {
+static void mode3_arm_bank_pickup(mode3_midi_controller_t *m) {
     const mode3_bank_map_t *bm = mode3_get_active_bank_map(m);
     float targets[4];
     for (uint8_t i = 0U; i < 4U; i++) {
@@ -301,7 +301,7 @@ static void mode3_send_sysex(const uint8_t *data, size_t len) {
     }
 }
 
-static void mode3_handle_sysex_complete(mode3_dubstudio_midi_t *m) {
+static void mode3_handle_sysex_complete(mode3_midi_controller_t *m) {
     /* Universal Device Inquiry: F0 7E <dev_id: 7F or unit_id> 06 01 F7 */
     uint8_t unit_id = (m->unit == HAL_USBD_UNIT_A) ? 0x01U : 0x02U;
     if (m->sysex_len == 6U &&
@@ -323,7 +323,7 @@ static void mode3_handle_sysex_complete(mode3_dubstudio_midi_t *m) {
     }
 }
 
-static void mode3_dispatch_btn(mode3_dubstudio_midi_t *m,
+static void mode3_dispatch_btn(mode3_midi_controller_t *m,
                                const mode3_btn_map_t *bm,
                                bool pressed,
                                bool released) {
@@ -344,7 +344,7 @@ static void mode3_dispatch_btn(mode3_dubstudio_midi_t *m,
     }
 }
 
-void mode3_init(mode3_dubstudio_midi_t *m, bool boot_override, hal_usbd_unit_t boot_unit) {
+void mode3_init(mode3_midi_controller_t *m, bool boot_override, hal_usbd_unit_t boot_unit) {
     if (!m) return;
     memset(m, 0, sizeof(*m));
 
@@ -352,7 +352,7 @@ void mode3_init(mode3_dubstudio_midi_t *m, bool boot_override, hal_usbd_unit_t b
     for (uint8_t i = 0U; i < 128U; i++) {
         m->cc_abs_state[i] = 64U;
     }
-    /* Match dubstudio_r4 defaults: CC0 Ch4 starts at 0, preamp bands 13..17 start at unity (91) */
+    /* Match default MIDI desk values: CC0 Ch4 starts at 0, preamp bands 13..17 start at unity (91) */
     m->cc_abs_state[0] = 0U;
     for (uint8_t i = 13U; i <= 17U; i++) {
         m->cc_abs_state[i] = 91U;
@@ -391,7 +391,7 @@ void mode3_init(mode3_dubstudio_midi_t *m, bool boot_override, hal_usbd_unit_t b
     mode3_set_unit(m, selected, false);
 }
 
-void mode3_set_unit(mode3_dubstudio_midi_t *m, hal_usbd_unit_t unit, bool persist_nvs) {
+void mode3_set_unit(mode3_midi_controller_t *m, hal_usbd_unit_t unit, bool persist_nvs) {
     if (!m) return;
     mode3_release_held_notes(m);
     m->unit = unit;
@@ -408,7 +408,7 @@ void mode3_set_unit(mode3_dubstudio_midi_t *m, hal_usbd_unit_t unit, bool persis
     mode3_arm_bank_pickup(m);
 }
 
-void mode3_set_bank(mode3_dubstudio_midi_t *m, uint8_t bank) {
+void mode3_set_bank(mode3_midi_controller_t *m, uint8_t bank) {
     if (!m) return;
     mode3_release_held_notes(m);
     m->bank = (uint8_t)(bank % MODE3_NUM_BANKS);
@@ -416,13 +416,13 @@ void mode3_set_bank(mode3_dubstudio_midi_t *m, uint8_t bank) {
     mode3_arm_bank_pickup(m);
 }
 
-const mode3_bank_map_t *mode3_get_active_bank_map(const mode3_dubstudio_midi_t *m) {
+const mode3_bank_map_t *mode3_get_active_bank_map(const mode3_midi_controller_t *m) {
     if (!m) return &s_unit_a_banks[0];
     uint8_t b = (uint8_t)(m->bank % MODE3_NUM_BANKS);
     return (m->unit == HAL_USBD_UNIT_B) ? &s_unit_b_banks[b] : &s_unit_a_banks[b];
 }
 
-void mode3_handle_controls(mode3_dubstudio_midi_t *m,
+void mode3_handle_controls(mode3_midi_controller_t *m,
                            const button_ladder_events_t *ev,
                            const float faders_norm[4],
                            uint32_t now_ms) {
@@ -623,7 +623,7 @@ void mode3_handle_controls(mode3_dubstudio_midi_t *m,
                        (ev->just_released_mask & SP1_BTN_VOL_DOWN) != 0U);
 }
 
-void mode3_process_rx_msg(mode3_dubstudio_midi_t *m, const uint8_t *msg, size_t len) {
+void mode3_process_rx_msg(mode3_midi_controller_t *m, const uint8_t *msg, size_t len) {
     if (!m || !msg || len == 0U) return;
 
     /* SysEx stream check (can span multiple unpacked USB-MIDI packets) */
@@ -706,7 +706,7 @@ void mode3_process_rx_msg(mode3_dubstudio_midi_t *m, const uint8_t *msg, size_t 
     }
 }
 
-void mode3_fill_led_view(const mode3_dubstudio_midi_t *m,
+void mode3_fill_led_view(const mode3_midi_controller_t *m,
                          const button_ladder_events_t *ev,
                          const hal_charger_status_t *chg,
                          led_mode3_view_t *out_view) {
@@ -746,7 +746,7 @@ void mode3_fill_led_view(const mode3_dubstudio_midi_t *m,
     }
 }
 
-void mode3_apply_ctrl_cmd(mode3_dubstudio_midi_t *m, const sp1_ctrl_cmd_t *cmd) {
+void mode3_apply_ctrl_cmd(mode3_midi_controller_t *m, const sp1_ctrl_cmd_t *cmd) {
     if (!m || !cmd) return;
     switch ((sp1_ctrl_cmd_id_t)cmd->cmd_id) {
         case SP1_CTRL_SET_SUBPAGE:

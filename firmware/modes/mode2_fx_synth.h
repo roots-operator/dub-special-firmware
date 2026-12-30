@@ -19,7 +19,7 @@
  * UAC1 48 kHz stereo USB Audio In mixes seamlessly in the background whenever streaming.
  * TRS Type-A MIDI defaults OFF (CS42L42 headphone safe).
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #ifndef SP1_MODES_MODE2_FX_SYNTH_H

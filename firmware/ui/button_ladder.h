@@ -7,7 +7,7 @@
  * - Tap, double-tap, hold detection
  * - •• (SP1_BTN_FN) modifier combos (••+T1, ••+T4, ••+Play, ••+Rocker, ••+Vol+, •• 5s SYSTEM_OFF)
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #ifndef SP1_UI_BUTTON_LADDER_H
@@ -39,7 +39,8 @@ typedef enum {
     SP1_BOOT_MODE2               = 2, /* •• + T2 -> Mode 3: FX Unit & Sound Generator */
     SP1_BOOT_MODE3_UNIT_A        = 3, /* •• + T3 -> Mode 4: MIDI Controller Unit 1 (Ch 1) */
     SP1_BOOT_MODE3_UNIT_B        = 4, /* •• + T4 -> Mode 4: MIDI Controller Unit 2 (Ch 2) */
-    SP1_BOOT_MODE4               = 5  /* •• alone (default) -> Mode 1: 4-Way Reggae Preamp */
+    SP1_BOOT_MODE4               = 5, /* •• alone (default) -> Mode 1: 4-Way Reggae Preamp */
+    SP1_BOOT_TRANSFER            = 6  /* •• + Vol- -> High-speed paused-audio R1TX Transfer Mode */
 } sp1_boot_choice_t;
 
 typedef struct {
@@ -81,6 +82,7 @@ typedef struct {
     bool     has_last_combo_tap[BTN_LADDER_COUNT];
     bool     hold_fired[BTN_LADDER_COUNT];
     bool     combo_consumed[BTN_LADDER_COUNT];
+    bool     combo_dbl_fired[BTN_LADDER_COUNT];
 
     bool     fn_consumed;
     bool     fn_t4_1500_fired;

@@ -1,13 +1,13 @@
 /*
  * (   (  ( dub+special )  )   ) — Lightweight TPT SVF & All-Pass Phaser Utility
  *
- * Clean-room C11 port of dubstudio_r4 tpt-fx2-processor.js (Modes 0 & 2, zero delay buffer):
+ * Clean-room C11 Cytomic TPT SVF & all-pass phaser engine (Modes 0 & 2, zero delay buffer):
  *  - Mode 0: Cytomic TPT/ZDF Dual SVF Dub Filter (LPF/BPF/HPF + soft drive + LFO)
  *  - Mode 2: 4/6/8-Stage 1-sample TPT All-Pass Analog Quadrature Stereo Phaser
  *    (zero-libm sub-block fast_sin_turns + fast_tan_small, Flash I-Code resident)
  *  - <= 256 B SRAM, exact 0.0f idle auto-sleep
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #ifndef SP1_DSP_TPT_FX2_H

@@ -10,7 +10,7 @@
  *  - 46 Hz 18" Super-Scoop sub cabinet resonator + off-axis gyro stereo tilt
  *  - Compact struct state (<= 600 B) + exact 0.0f idle auto-sleep
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #ifndef SP1_DSP_REVERB_MODAL_SPRING_H

@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://dubspecial.com">
-    <img src="https://dubspecial.com/assets/logos/og-card-1200x630.png" alt="( ( ( dub+special ) ) ) — Pocket Dub Instruments for Teenage Engineering SP-1" width="720">
+    <img src="https://dubspecial.com/assets/logos/og-card-1200x630.png" alt="( ( ( dub+special ) ) ) — Pocket Dub Instruments for SP-1" width="720">
   </a>
 </p>
 
@@ -10,14 +10,14 @@
   <a href="https://dubspecial.com/engineers"><strong>Engineering Docs</strong></a>
 </p>
 
-# `(   (  ( dub+special )  )   )` — SP-1 Bare-Metal C11 Firmware
+# `(   (  ( dub+special )  )   )` — SP-1 Firmware, Emulator & Converter
 
-Unified, clean-room bare-metal **C11** firmware for the **Teenage Engineering SP-1** (Nordic `nRF52840`, ARM Cortex-M4F @ 64 MHz). Preserves the stock `128 KB` `T1 + T4` USB bootloader (`0x00000000..0x0001FFFF`), leaves the internal `4 GB` eMMC layout intact, and packs four performance modes into a single binary.
+Unified, clean-room bare-metal **C11** firmware for the **SP-1** (Nordic `nRF52840`, ARM Cortex-M4F @ 64 MHz), plus the full-silicon **`nRF52840` / SP-1 emulator** (`emu/` + `emu/web/`) and the **multi-format audio converter & `R1TX` transport** (`converter/`). Preserves the stock `128 KB` `T1 + T4` USB bootloader (`0x00000000..0x0001FFFF`), supports WAV, QOA, Subset FLAC, IMA-ADPCM, and read-only `SP1F` v1–v3 playback, and packs four performance modes plus `R1TX` Transfer Mode into a single binary.
 
 > **Important Notice — Source-Only Repository & Hardware Risk:**
-> - This repository contains **only** the source code, linker script, build/ROM scripts, and host unit tests required to compile `dub_special.bin` (`.hex` / `.elf` / `.map`). **No flashing or hardware diagnostic utilities are bundled.**
-> - Teenage Engineering never released official stock firmware binaries for the SP-1. Flashing custom firmware overwrites the factory firmware and cannot normally be reversed without SWD hardware access. **Build and use entirely at your own risk.**
-> - **Do not confuse** the Teenage Engineering SP-1 (slim aluminum enclosure, 4 vertical slide faders, `nRF52840`) with the circular 2021 Kano Stem Player.
+> - This repository contains **only** the firmware source, linker script, build/ROM scripts, host unit tests, emulator source (`emu/` + `emu/web/`), and converter/transport code (`converter/`). **No flashing or hardware diagnostic utilities, website assets, or narration media are bundled.**
+> - Official stock firmware binaries were never released for the SP-1. Flashing custom firmware overwrites the factory firmware and cannot normally be reversed without SWD hardware access. **Build and use entirely at your own risk.**
+> - **Hardware target:** Slim aluminum rectangular enclosure with 4 vertical slide faders and `nRF52840` MCU (not circular soft-touch puck stem players).
 
 ---
 
@@ -28,9 +28,9 @@ Power-on chords are sampled **only at boot** so button combos such as `•• + 
 | Boot Chord | Mode | Summary |
 | --- | --- | --- |
 | `T1 + T4` *(at USB plug-in)* | **Stock Bootloader** | Preserved native recovery mode (`LED_TRACK1` solid) |
-| `••` *(3 s wake / default)* | **Mode 1 — 4-Way Preamp** | Auto-switching local eMMC `0 dB` master ↔ `48 kHz` UAC1 USB Audio In → mono-low (`< 500 Hz`) / stereo-high `LR4` isolator (`38–250 / 250–500 / 500–3k / 3–20k Hz`), pre-fader Echo sends, NJD Siren, Synare 3, 4-stage Phaser |
+| `••` *(3 s wake / default)* | **Mode 1 — 4-Way Preamp** | Auto-switching local eMMC `0 dB` master ↔ `48 kHz` UAC1 USB Audio In → mono-low (`< 500 Hz`) / stereo-high `LR4` isolator (`38–250 / 250–500 / 500–3k / 3–20k Hz`), pre-fader Echo sends, Dub Siren, Syndrum, 4-stage Phaser |
 | `•• + T1` *(or `T1`)* | **Mode 2 — 4-Track Stem Deck** | Stock `ALBUM_PRESENT` 4-stem eMMC playback (`CMD18` async `SPIM3` + `64 KB` 8-slot ring), direct stem faders, unified Mode 1 FX/synth surface, `24-PPQN` MIDI clock |
-| `•• + T2` *(or `T2`)* | **Mode 3 — FX & Synths** | NJD SE-1 Siren, Synare 3, and 24 kHz Lickshot bank + Varispeed Echo & 6-stage stereo Phaser + background UAC1 USB Audio In |
+| `•• + T2` *(or `T2`)* | **Mode 3 — FX & Synths** | Dub Siren, Syndrum, and 24 kHz Lickshot bank + Varispeed Echo & 6-stage stereo Phaser + background UAC1 USB Audio In |
 | `•• + T3` *(or `T3`)* | **Mode 4 — MIDI Unit 1** | Class-compliant USB-MIDI 1.0 (`PID 0x5350`, Ch 1) + simultaneous 3.5 mm TRS Type-A MIDI Out (`CS42L42` HP guard engaged) |
 | `•• + T4` *(NOT `T1+T4`)* | **Mode 4 — MIDI Unit 2** | Second simultaneous MIDI unit (`PID 0x5351`, Ch 2) for dual-controller setups |
 
@@ -75,6 +75,12 @@ make firmware CONFIG_DUBSPECIAL_ENABLE_SPRING_REVERB=1
 # Regenerate deterministic Mode 3 Flash sample ROM (firmware/dsp/pad_rom_data.h)
 make gen-pads
 
+# Run the native nRF52840 / SP-1 emulator against build/arm/dub_special.bin
+make test-emu
+
+# Build the browser WebAssembly emulator module (build/emu/sp1-emu.wasm; requires clang wasm32 + wasm-ld)
+make emu-wasm
+
 # Clean build artifacts
 make clean
 ```
@@ -94,11 +100,14 @@ make clean
 | --- | --- |
 | `firmware/app/` | Main runtime loop (`main.c`) and `SMOKE=1` entry (`smoke_main.c`) |
 | `firmware/bsp/` | Startup vector table, clocks/GPIO/power/WDT BSP, clean-room `nRF52840` registers |
-| `firmware/dsp/` | 4-way LR4 crossover, Varispeed Space Echo, NJD Siren, Synare 3, TPT Phaser/SVF, Lickshot bank + ROM |
+| `firmware/dsp/` | 4-way LR4 crossover, Varispeed Space Echo, Dub Siren, Syndrum, TPT Phaser/SVF, Lickshot bank + ROM |
 | `firmware/hal/` | I2S/`CS42L42`/`TAS2505`, SAADC, PWM LEDs, `BQ24232` charger, eMMC `SPIM3`, NVS, UAC1, USB-MIDI 1.0, TRS MIDI, WebHID telemetry, `CYBT` WICED-HCI |
 | `firmware/ld/` | `nRF52840` SP-1 linker script (`0x00020000` origin) |
 | `firmware/modes/` | Modes 1–4 state machines and shared eMMC streaming deck |
 | `firmware/ui/` | Button ladder gesture engine, soft-takeover fader pickup, PWM LED views |
+| `emu/` | Pure C11 ARM Cortex-M4F + `nRF52840` SoC + SP-1 board emulator (`cm4_core`, `nrf52840_soc`, `sp1_board`, `sp1_emu_wasm`, `sp1_emu_cli`) |
+| `emu/web/` | Browser AudioWorklet, sliding eMMC Worker, and `/emu` app controller (`sp1-emu-worklet.js`, `sp1-emu-emmc-worker.js`, `sp1-emu-app.js`) |
+| `converter/` | Pure-JS multi-format codecs (QOA, WAV, FLAC, IMA-ADPCM, 8-ch stem WAV, `SP1R1IDX` superblock), Web Worker, `R1TX` WebUSB/WS transport, UI controller, and `convert_dubstems.py` CLI |
 | `tools/` | `verify_resources.py` (budget & symbol gate) and `gen_pad_rom.py` (ROM generator) |
 | `tests/` | Host hardware simulator + DSP, Modes, and UAC1/CYBT C verification suites |
 
@@ -112,4 +121,4 @@ make clean
 
 ## License
 
-Licensed under the **Mozilla Public License Version 2.0 (`MPL-2.0`)** — see [`LICENSE`](LICENSE). Third-party references and community attributions are preserved in [`ATTRIBUTIONS.md`](ATTRIBUTIONS.md).
+Licensed under the **MIT License (`MIT`)** — see [`LICENSE`](LICENSE). Third-party references and community attributions are preserved in [`ATTRIBUTIONS.md`](ATTRIBUTIONS.md).

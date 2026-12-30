@@ -1,8 +1,8 @@
 /*
  * dub+special SP-1 Board Support Package (BSP)
- * Clean-room pinout and system init for Teenage Engineering SP-1 (nRF52840).
+ * Clean-room pinout and system init for SP-1 (nRF52840).
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef BSP_SP1_H

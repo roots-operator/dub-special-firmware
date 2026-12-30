@@ -12,7 +12,7 @@
  * and WICED NVRAM-delete / SET_LOCAL_BDA commands to protect the CYW20706 Static
  * Section (0xFF000000) holding factory BD_ADDR and RF calibration data.
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef HAL_WICED_HCI_H

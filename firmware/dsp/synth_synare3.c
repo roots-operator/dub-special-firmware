@@ -4,7 +4,7 @@
  * Optimized for Cortex-M4F: 1x 48 kHz ZDF 4-pole ladder, hoisted block constants,
  * cached reciprocal coefficients, and zero-wait-state .ramfunc execution.
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #include "synth_synare3.h"

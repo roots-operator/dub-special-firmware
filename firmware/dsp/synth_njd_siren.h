@@ -1,7 +1,7 @@
 /*
  * (   (  ( dub+special )  )   ) — Engine A: NJD SE-1 Dub Siren
  *
- * Clean-room C11 port of dubstudio_r4 dub-siren-processor.js & fx-dub-siren/manifest.js:
+ * Clean-room C11 NJD SE-1 style dub siren synthesizer:
  *  - 2x oversampled PolyBLEP asymmetric transistor VCO (SQR / SAW / TRI)
  *  - 2-pole Butterworth decimation LPF (fc = 0.42 * sr @ 2x)
  *  - 4 RC-shaped LFO modes (UP / DN / PLS / WOB)
@@ -9,7 +9,7 @@
  *  - 10 ms RC coupling HPF + 6 ms / 24 ms VCA gate + 2.1 kHz Butterworth reverb-send LPF
  *  - Exact 0.0f auto-sleep when idle
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #ifndef SP1_DSP_SYNTH_NJD_SIREN_H

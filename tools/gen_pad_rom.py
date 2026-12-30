@@ -2,11 +2,11 @@
 """
 (   (  ( dub+special )  )   ) — Mode 2 Flash Pad ROM Generator
 
-Clean-room Python generator porting the 8 FACTORY_PADS from dubstudio_r4
+Clean-room Python generator synthesizing the 8 factory pads for dub+special SP-1 Mode 3
 (src/modules/fx-sample-pads/dsp.js) at 24 kHz mono int16_t into:
     firmware/dsp/pad_rom_data.h
 
-Copyright (c) 2026 dub+special contributors — MPL-2.0
+Copyright (c) 2026 dub+special contributors — MIT
 """
 
 import argparse
@@ -355,7 +355,7 @@ def generate_header(out_path: str) -> None:
         f.write(" * (   (  ( dub+special )  )   ) Mode 2 Flash Sample/Lickshot Bank (24 kHz mono int16_t)\n")
         f.write(f" * Total: {total_samples} samples ({total_bytes} bytes = {total_bytes / 1024.0:.2f} KiB)\n")
         f.write(" * Normalized to -1.5 dBFS (0.8414), DC-removed, 2ms/15ms cosine fades.\n")
-        f.write(" * Copyright (c) 2026 dub+special contributors — MPL-2.0\n")
+        f.write(" * Copyright (c) 2026 dub+special contributors — MIT\n")
         f.write(" */\n\n")
         f.write("#ifndef SP1_PAD_ROM_DATA_H\n")
         f.write("#define SP1_PAD_ROM_DATA_H\n\n")

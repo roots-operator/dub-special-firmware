@@ -6,7 +6,7 @@
  * - TIMER2 1 us/tick byte pacing (320 us / byte)
  * - Calls hal_audio_set_hp_midi_guard(enabled) whenever enabled/disabled
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef HAL_TRS_MIDI_H

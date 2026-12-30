@@ -1,7 +1,7 @@
 /*
  * (   (  ( dub+special )  )   ) — Varispeed Space Echo Implementation
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #include "delay_varispeed.h"

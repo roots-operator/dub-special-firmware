@@ -1,7 +1,7 @@
 /*
  * dub+special SP-1 PWM LED HAL
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #include "hal_leds.h"

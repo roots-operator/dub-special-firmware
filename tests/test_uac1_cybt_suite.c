@@ -8,15 +8,19 @@
  * 4. hal_cybt_a2dp full pair -> connect (I2S) -> start (48k stereo) -> mute HP/SPK ->
  *    NVRAM Link Key persistence -> power off -> toggle reconnect state machine
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #include "hal_host_sim.h"
 #include "../firmware/hal/hal_audio.h"
 #include "../firmware/hal/hal_cybt_a2dp.h"
 #include "../firmware/hal/hal_diag.h"
+#include "../firmware/hal/hal_emmc.h"
 #include "../firmware/hal/hal_nvs.h"
+#include "../firmware/hal/hal_usbd_transfer.h"
 #include "../firmware/hal/hal_usbd_uac1.h"
+#include "../firmware/modes/emmc_r1_index.h"
+#include "../firmware/hal/sp1_build_info.h"
 #include "../firmware/hal/sp1_live_state.h"
 #include "../firmware/hal/wiced_hci.h"
 
@@ -763,6 +767,193 @@ static void test_sp1_live_state_hid_and_diag(void) {
     ASSERT_TRUE(!hal_usbd_uac1_host_push_hid_out(bad), "Invalid ctrl magic rejected");
 }
 
+static void test_build_info_and_paged_diag(void) {
+    printf("Testing build identity (0xD9), FW boot log, paged Feature 0x53-0x56 & CLEAR_DIAG...\n");
+    hal_diag_host_cold_reset();
+    sp1_live_state_host_reset();
+    hal_diag_early_boot(0x00010000UL);
+    hal_diag_set_boot_info(5U, 123U, 456U);
+    hal_diag_inc_i2s_underrun();
+    hal_diag_inc_i2s_underrun();
+    hal_diag_set_audio_status(HAL_DIAG_AUDIO_RUNNING, 3U);
+    hal_diag_inc_emmc_stat(false, true, false);
+
+    /* Simulate a recorded fault and long log to exercise wrap + multi-chunk reassembly */
+    const uint32_t fake_frame[8] = { 0, 1, 2, 3, 4, 0x08005678UL, 0x08001234UL, 0x01000000UL };
+    hal_diag_fault_handler(fake_frame, 3U);
+    for (int i = 0; i < 28; i++) {
+        hal_diag_log("LINE-0123456789ABCDEF");
+    }
+
+    /* Check EP0 0xD9 GET_BUILD_INFO */
+    uint8_t vbuf[64];
+    size_t out_len = 0U;
+    bool is_in = false;
+    ASSERT_TRUE(hal_diag_handle_usb_vendor(0xC0U, HAL_DIAG_USB_REQ_GET_BUILD_INFO, 0U, 0U, 32U,
+                                           vbuf, sizeof(vbuf), &out_len, &is_in),
+                "0xD9 GET_BUILD_INFO handled");
+    ASSERT_TRUE(is_in && out_len == sizeof(sp1_build_info_t), "0xD9 returned 32 bytes");
+    const sp1_build_info_t *bi = (const sp1_build_info_t *)vbuf;
+    ASSERT_TRUE(bi->magic == SP1_BUILD_INFO_MAGIC, "0xD9 magic SPBI valid");
+    ASSERT_TRUE(bi->ver_major == SP1_FW_VER_MAJOR && bi->ver_minor == SP1_FW_VER_MINOR,
+                "0xD9 version matches compile-time defines");
+
+    /* Check early boot log emitted FW <ver> <sha> */
+    hal_diag_host_cold_reset();
+    hal_diag_early_boot(0x00010000UL);
+    uint8_t boot_log[HAL_DIAG_LOG_CAP + 1U];
+    size_t boot_log_len = hal_diag_read_log(0U, boot_log, HAL_DIAG_LOG_CAP);
+    boot_log[boot_log_len] = '\0';
+    ASSERT_TRUE(strstr((const char *)boot_log, "FW ") != NULL, "Boot log contains FW <ver> <sha> line");
+
+    /* Re-populate long log + fault for paged Feature report tests */
+    hal_diag_set_boot_info(5U, 123U, 456U);
+    hal_diag_inc_i2s_underrun();
+    hal_diag_set_audio_status(HAL_DIAG_AUDIO_RUNNING, 2U);
+    hal_diag_inc_emmc_stat(false, true, false);
+    hal_diag_fault_handler(fake_frame, 3U);
+    for (int i = 0; i < 30; i++) {
+        hal_diag_log("PAGED-TEST-0123456789");
+    }
+
+    sp1_fx_params_t fxp;
+    sp1_live_state_t live;
+    memset(&fxp, 0, sizeof(fxp));
+    memset(&live, 0, sizeof(live));
+    live.magic_ver = SP1_LIVE_MAGIC_VER;
+    fxp.magic_ver = SP1_FXP_MAGIC_VER;
+    fxp.master_vol = 66U;
+    sp1_live_state_publish(&live, &fxp);
+
+    /* Default page 0 -> 0x53 */
+    uint8_t feat[32];
+    sp1_live_state_get_feature(feat);
+    ASSERT_TRUE(feat[0] == SP1_FXP_MAGIC_VER && feat[3] == 66U, "Default feature page 0 returns 0x53 FX params");
+
+    /* Page 1 -> 0x54 build & health summary */
+    uint8_t page_buf[32];
+    hal_diag_fill_feature_page(SP1_FEATURE_PAGE_BUILD, 0U, page_buf);
+    sp1_live_state_set_feature_page(SP1_FEATURE_PAGE_BUILD, page_buf);
+    sp1_live_state_get_feature(feat);
+    ASSERT_TRUE(feat[0] == SP1_DIAG_BUILD_MAGIC_VER, "Feature page 1 returns 0x54");
+    const sp1_diag_build_pkt_t *bp = (const sp1_diag_build_pkt_t *)feat;
+    ASSERT_TRUE(bp->i2s_underruns == 1U && bp->i2c_err_count == 2U && bp->emmc_err_count == 1U,
+                "Feature page 1 error counters accurate");
+    ASSERT_TRUE(bp->fault_count == 1U && bp->log_used == HAL_DIAG_LOG_CAP,
+                "Feature page 1 fault_count=1 and wrapped log_used=512");
+
+    /* Page 2 -> 0x55 fault dump */
+    hal_diag_fill_feature_page(SP1_FEATURE_PAGE_FAULT, 0U, page_buf);
+    sp1_live_state_set_feature_page(SP1_FEATURE_PAGE_FAULT, page_buf);
+    sp1_live_state_get_feature(feat);
+    ASSERT_TRUE(feat[0] == SP1_DIAG_FAULT_MAGIC_VER, "Feature page 2 returns 0x55");
+    const sp1_diag_fault_pkt_t *fp = (const sp1_diag_fault_pkt_t *)feat;
+    ASSERT_TRUE(fp->fault_lr == 0x08005678UL && fp->fault_pc == 0x08001234UL &&
+                fp->boot_l1_raw == 123U && fp->boot_l2_raw == 456U,
+                "Feature page 2 fault registers & boot ladders match");
+
+    /* Page 3 -> 0x56 full 512 B reassembly across 20 chunks */
+    uint8_t reassembled[HAL_DIAG_LOG_CAP];
+    uint8_t direct_log[HAL_DIAG_LOG_CAP];
+    size_t direct_len = hal_diag_read_log(0U, direct_log, HAL_DIAG_LOG_CAP);
+    size_t pos = 0U;
+    int chunks = 0;
+    while (pos < direct_len && chunks < 24) {
+        hal_diag_fill_feature_page(SP1_FEATURE_PAGE_LOG, (uint16_t)pos, page_buf);
+        sp1_live_state_set_feature_page(SP1_FEATURE_PAGE_LOG, page_buf);
+        sp1_live_state_get_feature(feat);
+        const sp1_diag_log_pkt_t *lp = (const sp1_diag_log_pkt_t *)feat;
+        ASSERT_TRUE(lp->magic_ver == SP1_DIAG_LOG_MAGIC_VER && lp->offset == pos &&
+                    lp->total_used == direct_len && lp->chunk_len > 0U,
+                    "Feature page 3 chunk header valid");
+        memcpy(reassembled + pos, lp->data, lp->chunk_len);
+        pos += lp->chunk_len;
+        chunks++;
+    }
+    ASSERT_TRUE(pos == HAL_DIAG_LOG_CAP && chunks == 20, "512 B log reassembled in exactly 20 chunks");
+    ASSERT_TRUE(memcmp(reassembled, direct_log, HAL_DIAG_LOG_CAP) == 0,
+                "Reassembled log matches direct hal_diag_read_log() byte-for-byte");
+
+    /* Restore page 0 -> 0x53 */
+    sp1_live_state_set_feature_page(SP1_FEATURE_PAGE_FX, NULL);
+    sp1_live_state_get_feature(feat);
+    ASSERT_TRUE(feat[0] == SP1_FXP_MAGIC_VER, "Restoring page 0 returns 0x53 FX params");
+
+    /* CLEAR_DIAG arg0=0 keeps faults & log, clears counters */
+    hal_diag_clear(false);
+    hal_diag_fill_feature_page(SP1_FEATURE_PAGE_BUILD, 0U, page_buf);
+    bp = (const sp1_diag_build_pkt_t *)page_buf;
+    ASSERT_TRUE(bp->i2s_underruns == 0U && bp->i2c_err_count == 0U && bp->emmc_err_count == 0U &&
+                bp->fault_count == 1U && bp->log_used == HAL_DIAG_LOG_CAP,
+                "CLEAR_DIAG(0) clears counters only");
+
+    /* CLEAR_DIAG arg0=1 clears faults & log too */
+    hal_diag_clear(true);
+    hal_diag_fill_feature_page(SP1_FEATURE_PAGE_BUILD, 0U, page_buf);
+    bp = (const sp1_diag_build_pkt_t *)page_buf;
+    ASSERT_TRUE(bp->fault_count == 0U && bp->log_used == 0U, "CLEAR_DIAG(1) clears fault record & log");
+}
+
+static void test_r1tx_and_bt_drain_barrier(void) {
+    /* 1. Reused PID descriptor check (bcdDevice = 0x0102) */
+    size_t dlen = 0U;
+    const uint8_t *dd = hal_usbd_transfer_device_desc(&dlen);
+    ASSERT_TRUE(dd != NULL && dlen == 18U, "Transfer device desc is 18 B");
+    ASSERT_TRUE(dd[8] == 0x09U && dd[9] == 0x12U && dd[10] == 0x52U && dd[11] == 0x53U,
+                "Transfer reuses VID 0x1209 / PID 0x5352");
+    ASSERT_TRUE(dd[12] == 0x02U && dd[13] == 0x01U, "Transfer uses bcdDevice 0x0102");
+
+    /* 2. R1TX command sequence (GET_CAP, WRITE_BEGIN/DATA/COMMIT, EXIT) */
+    static uint8_t s_xfer_stage[16384];
+    static uint8_t s_rsp[16384 + R1TX_HDR_BYTES];
+    uint8_t emmc[64 * 512];
+    memset(emmc, 0, sizeof(emmc));
+    hal_emmc_host_set_rw_backing(emmc, sizeof(emmc));
+    r1tx_state_t st;
+    r1tx_init(&st, s_xfer_stage, sizeof(s_xfer_stage));
+    r1tx_frame_hdr_t req = { .magic = R1TX_MAGIC_U16, .cmd = R1TX_CMD_GET_CAP, .flags = 0U, .payload_len = 0U, .crc32_ieee = 0U };
+    size_t rsz = r1tx_handle_command(&st, &req, NULL, s_rsp, sizeof(s_rsp));
+    ASSERT_TRUE(rsz == R1TX_HDR_BYTES + 24U && s_rsp[2] == R1TX_STATUS_OK, "R1TX GET_CAP ok");
+
+    uint8_t data512[512];
+    memset(data512, 0x5AU, sizeof(data512));
+    uint32_t dcrc = r1_crc32_ieee(data512, sizeof(data512));
+    uint8_t wb[12] = { 16, 0, 0, 0, 0, 2, 0, 0,
+                       (uint8_t)dcrc, (uint8_t)(dcrc >> 8), (uint8_t)(dcrc >> 16), (uint8_t)(dcrc >> 24) };
+    req.cmd = R1TX_CMD_WRITE_BEGIN; req.payload_len = 12U; req.crc32_ieee = r1_crc32_ieee(wb, 12U);
+    rsz = r1tx_handle_command(&st, &req, wb, s_rsp, sizeof(s_rsp));
+    ASSERT_TRUE(s_rsp[2] == R1TX_STATUS_OK, "R1TX WRITE_BEGIN ok");
+    req.cmd = R1TX_CMD_WRITE_DATA; req.payload_len = 512U; req.crc32_ieee = dcrc;
+    rsz = r1tx_handle_command(&st, &req, data512, s_rsp, sizeof(s_rsp));
+    ASSERT_TRUE(s_rsp[2] == R1TX_STATUS_OK, "R1TX WRITE_DATA ok");
+    req.cmd = R1TX_CMD_WRITE_COMMIT; req.payload_len = 0U; req.crc32_ieee = 0U;
+    rsz = r1tx_handle_command(&st, &req, NULL, s_rsp, sizeof(s_rsp));
+    ASSERT_TRUE(s_rsp[2] == R1TX_STATUS_OK && emmc[16 * 512] == 0x5AU, "R1TX WRITE_COMMIT wrote eMMC");
+    req.cmd = R1TX_CMD_EXIT_TRANSFER;
+    rsz = r1tx_handle_command(&st, &req, NULL, s_rsp, sizeof(s_rsp));
+    ASSERT_TRUE(rsz == R1TX_HDR_BYTES && s_rsp[2] == R1TX_STATUS_OK && st.exit_requested, "R1TX EXIT_TRANSFER returns 12 B OK and sets exit flag");
+
+    /* 3. 30 ms BT disconnect local-mute drain barrier */
+    hal_cybt_a2dp_host_reset();
+    hal_audio_set_bt_out_mute(false);
+    hal_cybt_a2dp_toggle(100U);
+    hal_cybt_a2dp_poll(100U);
+    uint8_t ev_pkt[32];
+    size_t elen = wiced_hci_encode(WICED_EVT_AUDIO_STARTED, NULL, 0U, ev_pkt, sizeof(ev_pkt));
+    hal_cybt_a2dp_host_inject_rx(ev_pkt, elen);
+    hal_cybt_a2dp_poll(120U);
+    ASSERT_TRUE(hal_cybt_a2dp_is_streaming() && hal_audio_is_bt_out_muted(), "BT streaming mutes local out");
+    elen = wiced_hci_encode(WICED_EVT_AUDIO_DISCONNECTED, NULL, 0U, ev_pkt, sizeof(ev_pkt));
+    hal_cybt_a2dp_host_inject_rx(ev_pkt, elen);
+    hal_cybt_a2dp_poll(200U);
+    ASSERT_TRUE(!hal_cybt_a2dp_is_streaming() && hal_audio_is_bt_out_muted(),
+                "BT disconnect holds local mute during 30 ms drain window");
+    hal_cybt_a2dp_poll(225U);
+    ASSERT_TRUE(hal_audio_is_bt_out_muted(), "Still muted at +25 ms");
+    hal_cybt_a2dp_poll(230U);
+    ASSERT_TRUE(!hal_audio_is_bt_out_muted(), "Unmutes cleanly once at +30 ms");
+}
+
 int main(void) {
     test_uac1_descriptors();
     test_uac1_resampler_and_drift();
@@ -773,6 +964,8 @@ int main(void) {
     test_hal_diag_telemetry_and_log();
     test_hal_diag_pcm_sampler();
     test_sp1_live_state_hid_and_diag();
+    test_build_info_and_paged_diag();
+    test_r1tx_and_bt_drain_barrier();
 
     if (g_failures == 0) {
         printf("ALL UAC1 & CYBT A2DP SUITE TESTS PASSED (0 failures)\n");

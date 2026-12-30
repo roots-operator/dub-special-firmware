@@ -1,7 +1,7 @@
 /*
  * (   (  ( dub+special )  )   ) — Mode 2 4-Voice Flash Sample & Lickshot Bank
  *
- * Clean-room C11 port of dubstudio_r4 fx-sample-pads:
+ * Clean-room C11 dub sample pad & lickshot bank:
  *  - 4-voice polyphonic Flash-PCM player (24 kHz mono int16_t -> 48 kHz linear interp)
  *  - Pitch scaling (F1)
  *  - Per-voice gate/decay envelope (Page 3 F2)
@@ -10,7 +10,7 @@
  *  - Dedicated 2.8 kHz Butterworth LPF on reverb send
  *  - Exact 0.0f output at rest
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #ifndef SP1_DSP_PAD_LICKSHOT_BANK_H

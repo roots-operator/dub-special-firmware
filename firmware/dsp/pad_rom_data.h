@@ -4,7 +4,7 @@
  * (   (  ( dub+special )  )   ) Mode 2 Flash Sample/Lickshot Bank (24 kHz mono int16_t)
  * Total: 177600 samples (355200 bytes = 346.88 KiB)
  * Normalized to -1.5 dBFS (0.8414), DC-removed, 2ms/15ms cosine fades.
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #ifndef SP1_PAD_ROM_DATA_H

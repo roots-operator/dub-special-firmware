@@ -5,7 +5,7 @@
  * by latching each physical fader (F1..F4) until it matches or crosses
  * the stored target value.
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #ifndef SP1_UI_FADER_PICKUP_H

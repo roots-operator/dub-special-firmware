@@ -1,7 +1,7 @@
 /*
  * (   (  ( dub+special )  )   ) — Varispeed Space Echo (Benidub / RE-201)
  *
- * Clean-room C11 port of dubstudio_r4 varispeed-echo-processor.js:
+ * Clean-room C11 varispeed tape/digital dub echo engine:
  *  - Core loop @ 24 kHz (2:1 decimate/interpolate with ~10.5 kHz 2-pole Butterworth AA LPFs)
  *  - Q2.14 fixed-point ring buffer (int16_t, scale 16384.0f, ±2.0 full scale = ±32767)
  *    2 x 16,384 x int16_t (64 KB stereo ping-pong, 0.682s max) or 32,768 mono (1.365s max)
@@ -12,7 +12,7 @@
  *  - Dynamic HF oxide self-erasure LPF + dual-time-constant opto runaway compander
  *  - 220 ms ERASE dump + exact 0.0f delay-aware auto-sleep
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #ifndef SP1_DSP_DELAY_VARISPEED_H

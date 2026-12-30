@@ -1,7 +1,7 @@
 /*
  * (   (  ( dub+special )  )   ) — Mode 2: Stock eMMC Stem Mixing Desk + FX + Live Synth
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #include "mode1_stem_deck.h"
@@ -77,8 +77,8 @@ static void mode1_apply_fx_params(mode1_stem_deck_t *m) {
     }
 
     float delay_r = delay_sec;
-    float fb_hpf = 200.0f;
-    float fb_lpf = 3200.0f;
+    float fb_hpf = 220.0f;
+    float fb_lpf = 3400.0f;
     float mod_rate = 0.85f;
     float mod_depth = 0.0014f;
     bool quantized = false;
@@ -187,7 +187,7 @@ static void mode1_arm_fx_pickup(mode1_stem_deck_t *m) {
     float targets[4] = {
         m->echo_time_norm,
         m->echo_fb_norm,
-        dsp_clampf(m->echo_wet / 1.25f, 0.0f, 1.0f),
+        dsp_clampf(m->echo_wet / 1.40f, 0.0f, 1.0f),
         m->spring_wet,
     };
     fader_pickup_arm_all(&m->fx_pickup, targets);
@@ -201,12 +201,14 @@ void mode1_init(mode1_stem_deck_t *m, sp1_dsp_rack_t *dsp) {
         sp1_dsp_rack_init(m->dsp);
     }
     emmc_stream_deck_init(&m->deck);
+    emmc_stream_deck_set_stem_only(&m->deck, true); /* Mode 2 Option B: 4-stem tracks only */
+    r1_qoa_rom_init(&m->voice_prompt);
 
     for (uint8_t i = 0U; i < 4U; i++) {
         m->stem_vol[i] = 0.85f;
         m->cur_stem_vol[i] = 0.85f;
     }
-    m->cur_ewet = 0.92f;
+    m->cur_ewet = 1.12f;
     m->cur_rwet = 0.45f;
     m->underrun_fade = 1.0f;
 
@@ -215,12 +217,12 @@ void mode1_init(mode1_stem_deck_t *m, sp1_dsp_rack_t *dsp) {
     m->synare_preset = 0U;
     m->synare_hit_rng = 0x51A9E321UL;
 
-    m->echo_time_idx = 5U;
-    m->echo_time_norm = 0.35f;
-    m->echo_fb_norm = 0.48f;
-    m->echo_wet = 0.92f;
+    m->echo_time_idx = 6U; /* 330 ms */
+    m->echo_time_norm = dsp_clampf((MODE1_ECHO_TIMES_SEC[6] - 0.04f) / 0.62f, 0.0f, 1.0f);
+    m->echo_fb_norm = 0.50f / 0.97f; /* 50% effective feedback */
+    m->echo_wet = 1.12f;
     m->spring_wet = 0.45f;
-    m->echo_style = 3U; /* Preserve Mode 2 default: Ping-Pong stereo dub tape */
+    m->echo_style = 0U; /* Unified M1/M2 default: Tape 1 warm dub */
     mode1_sync_echo_style(m);
     m->spring_enabled = false;
     m->clock_emit_enabled = true;
@@ -268,8 +270,25 @@ void mode1_set_trs_enabled(mode1_stem_deck_t *m, bool enable) {
     }
 }
 
+static void mode1_service_wheel_up(mode1_stem_deck_t *m) {
+    if (!m || !m->dsp) return;
+    wheel_up_t *wu = &m->dsp->wheel_up;
+    if (wheel_up_consume_seek(wu)) {
+        emmc_stream_deck_prepare_start_paused(&m->deck);
+    }
+    if (wheel_up_needs_emmc_prime(wu)) {
+        emmc_stream_deck_service_io(&m->deck);
+    }
+    if (wheel_up_consume_drop(wu)) {
+        if (wu->is_emmc_target && m->deck.album.valid) {
+            mode1_set_playing(m, true);
+        }
+    }
+}
+
 void mode1_service_io(mode1_stem_deck_t *m) {
     if (!m) return;
+    mode1_service_wheel_up(m);
     emmc_stream_deck_service_io(&m->deck);
 }
 
@@ -305,7 +324,7 @@ static void mode1_handle_fx_page(mode1_stem_deck_t *m,
         fx_dirty = true;
     }
     if (changed[1]) { m->echo_fb_norm = eff[1]; fx_dirty = true; }
-    if (changed[2]) { m->echo_wet = eff[2] * 1.25f; fx_dirty = true; }
+    if (changed[2]) { m->echo_wet = eff[2] * 1.40f; fx_dirty = true; }
     if (changed[3]) { m->spring_wet = eff[3];   fx_dirty = true; }
 
     if ((ev->just_pressed_mask & SP1_BTN_T1) != 0U ||
@@ -359,6 +378,7 @@ void mode1_handle_controls(mode1_stem_deck_t *m,
     uint32_t dt_ms = (m->last_update_ms == 0U) ? 4U : (uint32_t)(now_ms - m->last_update_ms);
     if (dt_ms > 50U) dt_ms = 50U;
     m->last_update_ms = now_ms;
+    mode1_service_wheel_up(m);
     uint32_t decay = dt_ms * 3U;
     if (m->synare_fwd_flash > decay) m->synare_fwd_flash = (uint8_t)(m->synare_fwd_flash - decay);
     else m->synare_fwd_flash = 0U;
@@ -458,6 +478,7 @@ void mode1_handle_controls(mode1_stem_deck_t *m,
 
     uint32_t rocker_edge = (ev->combo_mask | ev->combo_repeat_mask) & (SP1_BTN_FWD | SP1_BTN_RWD);
     if (rocker_edge != 0U && (ev->pressed_mask & SP1_BTN_PLAY) != 0U) {
+        m->rwd_tap_pending = false;
         m->fn_play_adjusted_echo = true;
         if ((rocker_edge & SP1_BTN_FWD) != 0U && m->echo_time_idx + 1U < MODE1_ECHO_TIME_STEPS) {
             m->echo_time_idx++;
@@ -471,18 +492,52 @@ void mode1_handle_controls(mode1_stem_deck_t *m,
         m->param_overlay_pct = (uint8_t)(((uint32_t)(m->echo_time_idx + 1U) * 100U) / MODE1_ECHO_TIME_STEPS);
         m->param_overlay_until_ms = now_ms + 600U;
     } else if ((ev->pressed_mask & SP1_BTN_PLAY) == 0U) {
-        if ((ev->combo_tap_mask & SP1_BTN_FWD) != 0U && m->deck.album.num_songs > 0U) {
-            mode1_select_song(m, (m->deck.song_idx + 1U) % m->deck.album.num_songs, m->deck.playing);
-        } else if ((ev->combo_tap_mask & SP1_BTN_RWD) != 0U && m->deck.album.num_songs > 0U) {
-            uint32_t prev = (m->deck.song_idx == 0U) ? (m->deck.album.num_songs - 1U) : (m->deck.song_idx - 1U);
-            mode1_select_song(m, prev, m->deck.playing);
+        if ((ev->combo_double_tap_mask & SP1_BTN_RWD) != 0U && m->dsp) {
+            /* Wheel-Up & Come Again: immediate on 2nd press (playing or paused) */
+            m->rwd_tap_pending = false;
+            m->echo_warp_active = false;
+            m->echo_warp_dir = 0;
+            m->echo_warp_offset = 0.0f;
+            bool is_emmc = m->deck.album.valid && m->deck.album.num_songs > 0U;
+            if (is_emmc && m->deck.playing) {
+                m->deck.playing = false;
+                __DSB();
+            }
+            wheel_up_trigger(&m->dsp->wheel_up, is_emmc);
+        } else if ((ev->combo_tap_mask & SP1_BTN_FWD) != 0U) {
+            m->rwd_tap_pending = false;
+            if (!m->deck.album.has_stem_songs) {
+                r1_qoa_rom_trigger_no_stems(&m->voice_prompt);
+            } else {
+                (void)emmc_stream_deck_step_song(&m->deck, 1, m->deck.playing);
+                m->prev_stems_active = mode1_is_stems_active(m);
+            }
+        } else if ((ev->combo_tap_mask & SP1_BTN_RWD) != 0U) {
+            m->rwd_tap_pending = true;
+            m->rwd_tap_deadline_ms = now_ms + BTN_DOUBLE_TAP_MS;
         }
         if ((ev->combo_hold_start_mask & SP1_BTN_FWD) != 0U) {
+            m->rwd_tap_pending = false;
             m->echo_warp_dir = 1;
             m->echo_warp_active = true;
         } else if ((ev->combo_hold_start_mask & SP1_BTN_RWD) != 0U) {
+            m->rwd_tap_pending = false;
             m->echo_warp_dir = -1;
             m->echo_warp_active = true;
+        }
+    }
+
+    if (m->rwd_tap_pending && (int32_t)(now_ms - m->rwd_tap_deadline_ms) >= 0) {
+        m->rwd_tap_pending = false;
+        if (!m->deck.album.has_stem_songs) {
+            r1_qoa_rom_trigger_no_stems(&m->voice_prompt);
+        } else if (m->deck.album.valid && m->deck.album.num_songs > 0U) {
+            if (emmc_stream_deck_elapsed_frames(&m->deck) > (3U * (uint32_t)SP1_SAMPLE_RATE)) {
+                mode1_select_song(m, m->deck.song_idx, m->deck.playing);
+            } else {
+                (void)emmc_stream_deck_step_song(&m->deck, -1, m->deck.playing);
+                m->prev_stems_active = mode1_is_stems_active(m);
+            }
         }
     }
 
@@ -510,8 +565,18 @@ void mode1_handle_controls(mode1_stem_deck_t *m,
     if (m->fn_play_chord_active &&
         (((ev->just_released_mask & SP1_BTN_PLAY) != 0U) ||
          ((ev->pressed_mask & SP1_BTN_PLAY) == 0U))) {
-        if (!m->fn_play_adjusted_echo && m->deck.album.valid) {
-            mode1_set_playing(m, !m->deck.playing);
+        if (!m->fn_play_adjusted_echo) {
+            if (m->dsp && wheel_up_is_muting_dry(&m->dsp->wheel_up)) {
+                bool was_emmc = m->dsp->wheel_up.is_emmc_target;
+                wheel_up_cancel(&m->dsp->wheel_up);
+                if (was_emmc && m->deck.album.valid) {
+                    mode1_set_playing(m, true);
+                }
+            } else if (m->deck.album.valid && m->deck.album.has_stem_songs) {
+                mode1_set_playing(m, !m->deck.playing);
+            } else {
+                r1_qoa_rom_trigger_no_stems(&m->voice_prompt);
+            }
         }
         m->fn_play_chord_active = false;
         m->fn_play_adjusted_echo = false;
@@ -735,6 +800,8 @@ static __attribute__((noinline)) void mode1_sum_master(mode1_stem_deck_t *m,
 
 bool mode1_is_silent(const mode1_stem_deck_t *m) {
     if (!m || !m->dsp) return true;
+    if (wheel_up_is_active(&m->dsp->wheel_up)) return false;
+    if (r1_qoa_rom_is_active(&m->voice_prompt)) return false;
     const bool phs_on = !m->fx_bypass && m->spring_enabled && (m->spring_wet > 0.005f);
     return !mode1_is_stems_active(m) &&
            !m->dsp->siren.gate && m->dsp->siren.asleep &&
@@ -758,7 +825,7 @@ static __attribute__((noinline)) bool mode1_unpack_stems_chunk(mode1_stem_deck_t
         tgt_vol[k] = m->stem_vol[k];
         tgt_rev[k] = 0.0f;
         if ((active_sends & (1U << k)) != 0U) {
-            tgt_echo[k] = (m->post_fader_sends ? m->stem_vol[k] : 1.0f) * 0.95f;
+            tgt_echo[k] = (m->post_fader_sends ? m->stem_vol[k] : 1.0f) * 1.45f;
             need_echo_buf = true;
         } else if (warp_grab) {
             tgt_echo[k] = m->stem_vol[k] * 0.75f;
@@ -777,69 +844,119 @@ static __attribute__((noinline)) bool mode1_unpack_stems_chunk(mode1_stem_deck_t
     }
 
     const float gain_alpha = 0.008f;
-    size_t pos = 0U;
-    while (pos < n) {
-#ifdef DUBSPECIAL_HOST_TEST
-        if ((uint32_t)(d->ring_head - d->ring_tail) == 0U) {
-            emmc_stream_deck_service_io(d);
-        }
-#endif
-        uint32_t avail = (uint32_t)(d->ring_head - d->ring_tail);
-        if (avail == 0U) {
-            d->ring_starve_count++;
-            d->repriming = true;
-            stem_starved = true;
-            break;
-        }
-        if (d->repriming && avail < 2U) {
-#ifndef DUBSPECIAL_HOST_TEST
-            stem_starved = true;
-            break;
-#endif
-        }
-        d->repriming = false;
-
-        uint8_t slot = (uint8_t)(d->ring_tail & (EMMC_DECK_RING_SLOTS - 1U));
-        const emmc_sector_meta_t *meta = &d->sector_meta[slot];
-        if (d->cur_frame == 0U) {
-            memcpy(d->cur_stem_env, meta->led_env, 4U);
-        }
-        uint16_t rem_sec = (uint16_t)(EMMC_STOCK_FRAMES_PER_SECTOR - d->cur_frame);
-        uint16_t chunk = (uint16_t)((n - pos < rem_sec) ? (n - pos) : rem_sec);
-        if (m->clock_emit_enabled && meta->has_clock &&
-            meta->clock_frame_offset >= d->cur_frame &&
-            meta->clock_frame_offset < (uint16_t)(d->cur_frame + chunk)) {
-            midi_router_send_realtime(0xF8U);
-        }
-
-        emmc_stock_unpack_mix_block(d->sector_ring[slot],
-                                    d->cur_frame,
-                                    chunk,
-                                    m->cur_stem_vol,
-                                    tgt_vol,
-                                    m->cur_echo_send,
-                                    tgt_echo,
-                                    m->cur_rev_send,
-                                    tgt_rev,
-                                    gain_alpha,
-                                    &s_m1_dry_l[pos], &s_m1_dry_r[pos],
-                                    need_echo_buf ? &s_m1_echo_in_l[pos] : NULL,
-                                    need_echo_buf ? &s_m1_echo_in_r[pos] : NULL,
-                                    NULL, NULL,
-                                    &stem_echo_sent,
-                                    NULL);
-
-        d->cur_frame = (uint16_t)(d->cur_frame + chunk);
-        pos += chunk;
-        if (d->cur_frame >= EMMC_STOCK_FRAMES_PER_SECTOR) {
-            d->cur_frame = 0U;
-            __DSB();
-            d->ring_tail++;
-        }
+    bool clock_tick = false;
+    stem_starved = emmc_stream_deck_read_stems_mix(
+        d, n,
+        m->cur_stem_vol, tgt_vol,
+        m->cur_echo_send, tgt_echo,
+        m->cur_rev_send, tgt_rev,
+        gain_alpha,
+        m->clock_emit_enabled,
+        s_m1_dry_l, s_m1_dry_r,
+        need_echo_buf ? s_m1_echo_in_l : NULL,
+        need_echo_buf ? s_m1_echo_in_r : NULL,
+        &stem_echo_sent,
+        &clock_tick);
+    if (clock_tick) {
+        midi_router_send_realtime(0xF8U);
     }
 
     *out_echo_sent = stem_echo_sent;
     return stem_starved;
+}
+
+static __attribute__((noinline)) bool mode1_process_wheel_up_chunk(mode1_stem_deck_t *m,
+                                                                     bool siren_run,
+                                                                     bool synare_run,
+                                                                     float sir_send,
+                                                                     size_t n) {
+    bool wu_ran = wheel_up_process_block(&m->dsp->wheel_up, s_m1_dry_l, s_m1_echo_in_l, n);
+    if (wu_ran) {
+        memcpy(s_m1_dry_r, s_m1_dry_l, n * sizeof(float));
+        memcpy(s_m1_echo_in_r, s_m1_echo_in_l, n * sizeof(float));
+    }
+    if (siren_run || synare_run) {
+        mode1_mix_synths(siren_run ? s_m1_sir_dry : NULL,
+                         synare_run ? s_m1_syn_dry : NULL,
+                         sir_send, !wu_ran,
+                         s_m1_dry_l, s_m1_dry_r,
+                         s_m1_echo_in_l, s_m1_echo_in_r, n);
+    } else if (!wu_ran) {
+        mode1_zero_fbuf(s_m1_dry_l, n);
+        mode1_zero_fbuf(s_m1_dry_r, n);
+    }
+    return wu_ran;
+}
+
+static __attribute__((noinline)) void mode1_process_chunk(mode1_stem_deck_t *m,
+                                                           bool stems_active,
+                                                           uint8_t active_sends,
+                                                           bool fx_on,
+                                                           bool phs_on,
+                                                           float ewet,
+                                                           float pwet,
+                                                           float sir_send,
+                                                           float *out_l,
+                                                           float *out_r,
+                                                           size_t n) {
+    const bool siren_run  = m->dsp->siren.gate || !m->dsp->siren.asleep;
+    const bool synare_run = !m->dsp->synare.asleep;
+    const bool has_synth  = siren_run || synare_run;
+
+    if (siren_run) synth_njd_siren_process_block(&m->dsp->siren, s_m1_sir_dry, NULL, n);
+    if (synare_run) synth_synare3_process_block(&m->dsp->synare, s_m1_syn_dry, NULL, n);
+    if (hal_diag_pcm_is_recording(HAL_DIAG_PCM_TAP_SYNTH)) {
+        mode1_tap_synth_pcm(siren_run ? s_m1_sir_dry : NULL,
+                            synare_run ? s_m1_syn_dry : NULL,
+                            stems_active ? 1.00f : 1.35f, n);
+    }
+
+    bool stem_echo_sent = false;
+    bool stem_starved = false;
+    bool wu_ran = false;
+    if (wheel_up_is_muting_dry(&m->dsp->wheel_up)) {
+        wu_ran = mode1_process_wheel_up_chunk(m, siren_run, synare_run, sir_send, n);
+    } else if (stems_active) {
+        stem_starved = mode1_unpack_stems_chunk(m, active_sends, has_synth, n, &stem_echo_sent);
+        wheel_up_apply_unmute_fade(&m->dsp->wheel_up, s_m1_dry_l, s_m1_dry_r, n);
+        wheel_up_capture_block(&m->dsp->wheel_up, s_m1_dry_l, s_m1_dry_r, n);
+        if (has_synth) {
+            mode1_mix_synths(siren_run ? s_m1_sir_dry : NULL,
+                             synare_run ? s_m1_syn_dry : NULL,
+                             sir_send, false,
+                             s_m1_dry_l, s_m1_dry_r,
+                             s_m1_echo_in_l, s_m1_echo_in_r, n);
+        }
+    } else {
+        mode1_mix_synths(siren_run ? s_m1_sir_dry : NULL,
+                         synare_run ? s_m1_syn_dry : NULL,
+                         sir_send, true,
+                         s_m1_dry_l, s_m1_dry_r,
+                         s_m1_echo_in_l, s_m1_echo_in_r, n);
+    }
+
+    const bool echo_has_in = stem_echo_sent || has_synth || wu_ran;
+    bool echo_ran = false;
+    if (fx_on && (echo_has_in || !m->dsp->echo.asleep)) {
+        delay_varispeed_process_block(&m->dsp->echo,
+                                      echo_has_in ? s_m1_echo_in_l : NULL,
+                                      echo_has_in ? s_m1_echo_in_r : NULL,
+                                      s_m1_echo_out_l, s_m1_echo_out_r, n);
+        echo_ran = true;
+    }
+    if (hal_diag_pcm_is_recording(HAL_DIAG_PCM_TAP_ECHO_OUT)) {
+        hal_diag_pcm_tap_stereo(HAL_DIAG_PCM_TAP_ECHO_OUT,
+                                echo_ran ? s_m1_echo_out_l : NULL,
+                                echo_ran ? s_m1_echo_out_r : NULL, n);
+    }
+
+    const bool phs_active = phs_on && (stems_active || wu_ran || has_synth || echo_ran || !tpt_fx2_is_asleep(&m->dsp->fx2));
+    mode1_sum_master(m,
+                     s_m1_dry_l, s_m1_dry_r,
+                     echo_ran ? s_m1_echo_out_l : NULL,
+                     echo_ran ? s_m1_echo_out_r : NULL,
+                     ewet, pwet, phs_active, stem_starved,
+                     out_l, out_r, n);
 }
 
 void mode1_process_block(mode1_stem_deck_t *m,
@@ -854,11 +971,13 @@ void mode1_process_block(mode1_stem_deck_t *m,
     }
 
     const bool stems_active = mode1_is_stems_active(m);
+    const bool wu_mute = wheel_up_is_muting_dry(&m->dsp->wheel_up);
     const bool fx_on = !m->fx_bypass;
     const bool phs_on = fx_on && m->spring_enabled && (m->spring_wet > 0.005f);
     const bool phs_tail = phs_on && !tpt_fx2_is_asleep(&m->dsp->fx2);
 
-    if (!stems_active &&
+    if (!stems_active && !wu_mute &&
+        !r1_qoa_rom_is_active(&m->voice_prompt) &&
         !m->dsp->siren.gate && m->dsp->siren.asleep &&
         m->dsp->synare.asleep &&
         m->dsp->echo.asleep &&
@@ -877,60 +996,12 @@ void mode1_process_block(mode1_stem_deck_t *m,
     while (offset < frames) {
         size_t n = frames - offset;
         if (n > MODE1_BLOCK_SCRATCH) n = MODE1_BLOCK_SCRATCH;
-
-        const bool siren_run  = m->dsp->siren.gate || !m->dsp->siren.asleep;
-        const bool synare_run = !m->dsp->synare.asleep;
-        const bool has_synth  = siren_run || synare_run;
-
-        if (siren_run) synth_njd_siren_process_block(&m->dsp->siren, s_m1_sir_dry, NULL, n);
-        if (synare_run) synth_synare3_process_block(&m->dsp->synare, s_m1_syn_dry, NULL, n);
-        if (hal_diag_pcm_is_recording(HAL_DIAG_PCM_TAP_SYNTH)) {
-            mode1_tap_synth_pcm(siren_run ? s_m1_sir_dry : NULL,
-                                synare_run ? s_m1_syn_dry : NULL,
-                                stems_active ? 1.00f : 1.35f, n);
+        mode1_process_chunk(m, stems_active, active_sends, fx_on, phs_on,
+                            ewet, pwet, sir_send, out_l + offset, out_r + offset, n);
+        if (r1_qoa_rom_is_active(&m->voice_prompt)) {
+            r1_qoa_rom_render_add_48k(&m->voice_prompt, 0.90f, out_l + offset, out_r + offset, n);
+            mode1_apply_limit_pair(out_l + offset, out_r + offset, n);
         }
-
-        bool stem_echo_sent = false;
-        bool stem_starved = false;
-        if (stems_active) {
-            stem_starved = mode1_unpack_stems_chunk(m, active_sends, has_synth, n, &stem_echo_sent);
-            if (has_synth) {
-                mode1_mix_synths(siren_run ? s_m1_sir_dry : NULL,
-                                 synare_run ? s_m1_syn_dry : NULL,
-                                 sir_send, false,
-                                 s_m1_dry_l, s_m1_dry_r,
-                                 s_m1_echo_in_l, s_m1_echo_in_r, n);
-            }
-        } else {
-            mode1_mix_synths(siren_run ? s_m1_sir_dry : NULL,
-                             synare_run ? s_m1_syn_dry : NULL,
-                             sir_send, true,
-                             s_m1_dry_l, s_m1_dry_r,
-                             s_m1_echo_in_l, s_m1_echo_in_r, n);
-        }
-
-        const bool echo_has_in = stem_echo_sent || has_synth;
-        bool echo_ran = false;
-        if (fx_on && (echo_has_in || !m->dsp->echo.asleep)) {
-            delay_varispeed_process_block(&m->dsp->echo,
-                                          echo_has_in ? s_m1_echo_in_l : NULL,
-                                          echo_has_in ? s_m1_echo_in_r : NULL,
-                                          s_m1_echo_out_l, s_m1_echo_out_r, n);
-            echo_ran = true;
-        }
-        if (hal_diag_pcm_is_recording(HAL_DIAG_PCM_TAP_ECHO_OUT)) {
-            hal_diag_pcm_tap_stereo(HAL_DIAG_PCM_TAP_ECHO_OUT,
-                                    echo_ran ? s_m1_echo_out_l : NULL,
-                                    echo_ran ? s_m1_echo_out_r : NULL, n);
-        }
-
-        const bool phs_active = phs_on && (stems_active || has_synth || echo_ran || !tpt_fx2_is_asleep(&m->dsp->fx2));
-        mode1_sum_master(m,
-                         s_m1_dry_l, s_m1_dry_r,
-                         echo_ran ? s_m1_echo_out_l : NULL,
-                         echo_ran ? s_m1_echo_out_r : NULL,
-                         ewet, pwet, phs_active, stem_starved,
-                         out_l + offset, out_r + offset, n);
         offset += n;
     }
 }
@@ -975,6 +1046,10 @@ void mode1_fill_led_view(const mode1_stem_deck_t *m,
     if (chg) {
         out_view->charger = *chg;
     }
+    if (m->dsp) {
+        out_view->wheel_up_phase = m->dsp->wheel_up.phase;
+        out_view->wheel_up_chase_pos = m->dsp->wheel_up.chase_pos;
+    }
 }
 
 void mode1_apply_ctrl_cmd(mode1_stem_deck_t *m,
@@ -1013,7 +1088,7 @@ void mode1_apply_ctrl_cmd(mode1_stem_deck_t *m,
             fx_dirty = true;
             break;
         case SP1_CTRL_SET_ECHO_WET_NORM:
-            m->echo_wet = dsp_clampf((float)cmd->val_u16 * 0.001f, 0.0f, 1.25f);
+            m->echo_wet = dsp_clampf((float)cmd->val_u16 * 0.001f, 0.0f, 1.40f);
             fx_dirty = true;
             break;
         case SP1_CTRL_SET_ECHO_SEND_NORM:
@@ -1048,9 +1123,17 @@ void mode1_apply_ctrl_cmd(mode1_stem_deck_t *m,
             if (cmd->arg0 == 0U) {
                 mode1_set_playing(m, false);
             } else if (cmd->arg0 == 1U) {
-                mode1_set_playing(m, true);
+                if (m->deck.album.has_stem_songs) {
+                    mode1_set_playing(m, true);
+                } else {
+                    r1_qoa_rom_trigger_no_stems(&m->voice_prompt);
+                }
             } else if (cmd->arg0 == 2U) {
-                mode1_set_playing(m, !m->deck.playing);
+                if (m->deck.album.has_stem_songs) {
+                    mode1_set_playing(m, !m->deck.playing);
+                } else {
+                    r1_qoa_rom_trigger_no_stems(&m->voice_prompt);
+                }
             } else if (cmd->arg0 == 3U && m->deck.album.valid && m->deck.album.num_songs > 0U) {
                 mode1_select_song(m, (uint32_t)(cmd->val_u16 % m->deck.album.num_songs), true);
             }
@@ -1070,12 +1153,12 @@ void mode1_apply_ctrl_cmd(mode1_stem_deck_t *m,
         case SP1_CTRL_RESET_DEFAULTS:
             m->fx_bypass = false;
             m->post_fader_sends = false;
-            m->echo_time_idx = 5U;
-            m->echo_time_norm = 0.35f;
-            m->echo_fb_norm = 0.48f;
-            m->echo_wet = 0.92f;
+            m->echo_time_idx = 6U;
+            m->echo_time_norm = dsp_clampf((MODE1_ECHO_TIMES_SEC[6] - 0.04f) / 0.62f, 0.0f, 1.0f);
+            m->echo_fb_norm = 0.50f / 0.97f;
+            m->echo_wet = 1.12f;
             m->spring_wet = 0.45f;
-            m->echo_style = 3U;
+            m->echo_style = 0U;
             mode1_sync_echo_style(m);
             m->spring_enabled = false;
             m->siren_preset = 0U;

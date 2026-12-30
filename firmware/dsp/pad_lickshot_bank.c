@@ -1,7 +1,7 @@
 /*
  * (   (  ( dub+special )  )   ) — Mode 2 4-Voice Flash Sample & Lickshot Bank
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #define PAD_ROM_DATA_IMPLEMENTATION

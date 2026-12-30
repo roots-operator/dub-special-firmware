@@ -1,7 +1,7 @@
 /*
  * (   (  ( dub+special )  )   ) — 2-Coil Dispersive Dub Spring Tank Implementation
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #include "reverb_modal_spring.h"

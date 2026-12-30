@@ -8,7 +8,7 @@
  * Never writes or erases CYBT flash (0xFF000000 Static Section preserved).
  * Saves peer BDA & Link Key blob in internal 32 KB Flash NVS (0 eMMC used).
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef HAL_CYBT_A2DP_H

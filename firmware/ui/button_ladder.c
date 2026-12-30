@@ -1,7 +1,7 @@
 /*
  * (   (  ( dub+special )  )   ) — Boot Chord Sampler & Debounced Button Ladder
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #include "button_ladder.h"
@@ -31,6 +31,9 @@ sp1_boot_choice_t sp1_boot_decode_chord(uint32_t buttons_mask) {
     }
     if ((buttons_mask & SP1_BTN_T4) != 0U) {
         return SP1_BOOT_MODE3_UNIT_B; /* Mode 4: MIDI Unit 2 (•• + T4) */
+    }
+    if ((buttons_mask & SP1_BTN_VOL_DOWN) != 0U) {
+        return SP1_BOOT_TRANSFER; /* R1TX Transfer Mode (•• + Vol-) */
     }
     return SP1_BOOT_MODE4; /* Mode 1 default: 4-Way Preamp (•• alone / none) */
 }
@@ -164,6 +167,7 @@ void button_ladder_update(button_ladder_t *bl,
         bl->press_ts[i] = now_ms;
         bl->hold_fired[i] = false;
         bl->combo_consumed[i] = false;
+        bl->combo_dbl_fired[i] = false;
 
         if (i != BTN_IDX_FN && fn_held) {
             bl->fn_consumed = true;
@@ -172,6 +176,7 @@ void button_ladder_update(button_ladder_t *bl,
             if (bl->has_last_combo_tap[i] &&
                 (uint32_t)(now_ms - bl->last_combo_tap_ts[i]) <= bl->double_tap_ms) {
                 ev.combo_double_tap_mask |= bit;
+                bl->combo_dbl_fired[i] = true;
                 bl->has_last_combo_tap[i] = false;
             }
             if (i == BTN_IDX_T4) {
@@ -293,7 +298,7 @@ void button_ladder_update(button_ladder_t *bl,
             if (!((bit == SP1_BTN_VOL_UP || bit == SP1_BTN_VOL_DOWN) &&
                   (bl->vol_combo_active || ev.vol_combo_short_release))) {
                 ev.combo_released_mask |= bit;
-                if (!bl->hold_fired[i]) {
+                if (!bl->hold_fired[i] && !bl->combo_dbl_fired[i]) {
                     ev.combo_tap_mask |= bit;
                     bl->last_combo_tap_ts[i] = now_ms;
                     bl->has_last_combo_tap[i] = true;
@@ -304,6 +309,7 @@ void button_ladder_update(button_ladder_t *bl,
             bl->fn_t4_1500_fired = false;
         }
         bl->combo_consumed[i] = false;
+        bl->combo_dbl_fired[i] = false;
         bl->hold_fired[i] = false;
     }
 

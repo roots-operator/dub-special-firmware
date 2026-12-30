@@ -1,11 +1,11 @@
 /*
  * (   (  ( dub+special )  )   ) — M2 Host DSP Verification Suite
  *
- * Verifies exact dubstudio_r4 DSP parity, numerical stability, non-clipping,
+ * Verifies DSP parity, numerical stability, non-clipping,
  * Q2.14 echo headroom, opto compander, ERASE dump, spring slap, pad ROM,
  * F2 decay/drive, and exact 0.0f auto-sleep under ASan + UBSan.
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #include "../firmware/dsp/delay_varispeed.h"
@@ -17,6 +17,10 @@
 #include "../firmware/dsp/synth_synare3.h"
 #include "../firmware/dsp/tpt_fx2.h"
 #include "../firmware/modes/emmc_stock_reader.h"
+#include "../firmware/modes/r1_codec_flac.h"
+#include "../firmware/modes/r1_codec_ima.h"
+#include "../firmware/modes/r1_codec_qoa.h"
+#include "../firmware/modes/r1_codec_wav.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -988,9 +992,112 @@ static void test_emmc_stock_unpack_unity_mix(void) {
     ASSERT_TRUE(max_diff < 1e-6f, "emmc_stock_unpack_unity_mix matches 1.0x stem mix within 1e-6");
 }
 
+static void test_r1_multi_format_codecs(void) {
+    /* 1. WAV PCM16 stereo header parse + exact unpack */
+    uint8_t wav[44 + 16];
+    memset(wav, 0, sizeof(wav));
+    memcpy(wav, "RIFF", 4);
+    uint32_t fsz = sizeof(wav) - 8U;
+    memcpy(wav + 4, &fsz, 4);
+    memcpy(wav + 8, "WAVEfmt ", 8);
+    uint32_t fmtsz = 16U; memcpy(wav + 16, &fmtsz, 4);
+    uint16_t tag = 1U, ch = 2U, ba = 4U, bps = 16U;
+    uint32_t sr = 48000U, br = 48000U * 4U, dsz = 16U;
+    memcpy(wav + 20, &tag, 2); memcpy(wav + 22, &ch, 2);
+    memcpy(wav + 24, &sr, 4);  memcpy(wav + 28, &br, 4);
+    memcpy(wav + 32, &ba, 2);  memcpy(wav + 34, &bps, 2);
+    memcpy(wav + 36, "data", 4); memcpy(wav + 40, &dsz, 4);
+    int16_t samples[8] = { 16384, -16384, 8192, -8192, 0, 0, 32767, -32768 };
+    memcpy(wav + 44, samples, sizeof(samples));
+
+    r1_wav_info_t wi;
+    ASSERT_TRUE(r1_wav_parse_header(wav, sizeof(wav), &wi), "WAV header parses");
+    ASSERT_TRUE(wi.channels == 2U && wi.bits_per_sample == 16U && wi.total_frames == 4U, "WAV fields match");
+    float wl[4], wr[4];
+    size_t used = 0U;
+    size_t got = r1_wav_unpack_stereo_f32(wav + wi.data_offset, wi.data_bytes, 2U, 16U, wl, wr, 4U, &used);
+    ASSERT_TRUE(got == 4U && used == 16U, "WAV decoded 4 frames");
+    ASSERT_TRUE(fabsf(wl[0] - 0.5f) < 1e-5f && fabsf(wr[0] + 0.5f) < 1e-5f, "WAV exact unity scale");
+
+    /* 2. IMA-ADPCM safe nibble + SP1F 8-ch block planar decode */
+    r1_ima_state_t st8[R1_SP1F_CHANNELS];
+    memset(st8, 0, sizeof(st8));
+    uint8_t blk512[R1_SP1F_BLOCK_BYTES];
+    memset(blk512, 0x33U, sizeof(blk512));
+    int16_t pcm8[R1_SP1F_CHANNELS][R1_SP1F_BLOCK_FRAMES];
+    uint8_t env4[4] = {0};
+    r1_ima_decode_sp1f_block_planar(blk512, st8, pcm8, env4);
+    ASSERT_TRUE(env4[0] > 0U && pcm8[0][0] != 0, "SP1F planar decode produces audio & env");
+
+    /* 3. QOA Flash-ROM "No stem tracks." voice prompt full decode */
+    r1_qoa_rom_player_t vp;
+    r1_qoa_rom_init(&vp);
+    ASSERT_TRUE(!r1_qoa_rom_is_active(&vp), "Voice prompt idle at init");
+    r1_qoa_rom_trigger_no_stems(&vp);
+    ASSERT_TRUE(r1_qoa_rom_is_active(&vp), "Voice prompt active after trigger");
+    double energy = 0.0;
+    size_t total_out = 0U;
+    bool all_finite = true;
+    for (int iter = 0; iter < 1000 && r1_qoa_rom_is_active(&vp); iter++) {
+        float ol[128], orr[128];
+        memset(ol, 0, sizeof(ol));
+        memset(orr, 0, sizeof(orr));
+        r1_qoa_rom_render_add_48k(&vp, 1.0f, ol, orr, 128U);
+        for (size_t k = 0U; k < 128U; k++) {
+            if (!isfinite(ol[k]) || !isfinite(orr[k])) all_finite = false;
+            energy += (double)ol[k] * (double)ol[k];
+        }
+        total_out += 128U;
+    }
+    ASSERT_TRUE(all_finite && !r1_qoa_rom_is_active(&vp), "Voice prompt finished cleanly with finite samples");
+    ASSERT_TRUE(energy > 10.0 && total_out > 20000U, "Voice prompt produced full-length speech energy");
+
+    /* 4. FLAC Subset CRC-8/16, STREAMINFO, CONSTANT subframe & negative fuzz */
+    uint8_t flac_bad[48] = { 'X', 'Y', 'Z', 'W' };
+    r1_flac_streaminfo_t si;
+    ASSERT_TRUE(!r1_flac_parse_streaminfo(flac_bad, sizeof(flac_bad), &si), "FLAC rejects bad magic");
+    uint8_t flac_hdr[42];
+    memset(flac_hdr, 0, sizeof(flac_hdr));
+    memcpy(flac_hdr, "fLaC", 4);
+    flac_hdr[4] = 0x80U; /* last=1, type=STREAMINFO */
+    flac_hdr[7] = 34U;
+    flac_hdr[8] = 0x02U; flac_hdr[9] = 0x00U;  /* min_bs = 512 */
+    flac_hdr[10] = 0x02U; flac_hdr[11] = 0x00U; /* max_bs = 512 */
+    /* sample_rate=48000 (0x0BB80), ch=2 (1), bps=16 (15) */
+    flac_hdr[18] = 0x0BU; flac_hdr[19] = 0xB8U; flac_hdr[20] = 0x02U; flac_hdr[21] = 0xF0U;
+    flac_hdr[25] = 0x40U; /* total_samples = 64 */
+    ASSERT_TRUE(r1_flac_parse_streaminfo(flac_hdr, sizeof(flac_hdr), &si), "FLAC parses valid STREAMINFO");
+    ASSERT_TRUE(si.sample_rate == 48000U && si.channels == 2U && si.bits_per_sample == 16U && si.audio_offset == 42U,
+                "FLAC STREAMINFO fields match");
+    /* Craft minimal CONSTANT 2-ch 16-bit frame (bs=16 -> code=6, 8-bit val=15) */
+    uint8_t frame[32];
+    memset(frame, 0, sizeof(frame));
+    frame[0] = 0xFFU; frame[1] = 0xF8U;
+    frame[2] = 0x6AU; /* bs_code=6 (8b), sr_code=10 (48kHz) */
+    frame[3] = 0x18U; /* ch_code=1 (2ch), ss_code=4 (16b) */
+    frame[4] = 0x00U; /* utf8 frame 0 */
+    frame[5] = 15U;   /* bs - 1 = 15 -> 16 frames */
+    frame[6] = r1_flac_crc8(frame, 6U);
+    /* ch0: pad=0, type=000000 (CONSTANT), wasted=0 -> 0x00, 16-bit val=0x1234 */
+    frame[7] = 0x00U; frame[8] = 0x12U; frame[9] = 0x34U;
+    /* ch1: 0x00, 16-bit val=0xFEEF (-273) */
+    frame[10] = 0x00U; frame[11] = 0xFEU; frame[12] = 0xEFU;
+    uint16_t fcrc = r1_flac_crc16(frame, 13U);
+    frame[13] = (uint8_t)(fcrc >> 8); frame[14] = (uint8_t)(fcrc & 0xFFU);
+    int32_t c0[16], c1[16];
+    r1_flac_dec_t fd;
+    r1_flac_dec_init(&fd, &si, 16U, 12U, c0, c1);
+    r1_flac_dec_set_input(&fd, frame, 15U);
+    r1_flac_status_t fst = r1_flac_decode_frame_sync(&fd);
+    ASSERT_TRUE(fst == R1_FLAC_OK && fd.frame_frames == 16U && c0[0] == 0x1234 && c1[0] == -273,
+                "FLAC CONSTANT frame decodes bit-exact");
+    ASSERT_TRUE(r1_flac_crc8(frame, 6U) == frame[6], "FLAC CRC-8 helper consistent");
+}
+
 int main(void) {
     test_soft_clip_and_biquad();
     test_emmc_stock_unpack_unity_mix();
+    test_r1_multi_format_codecs();
     test_crossover_4way();
     test_tops_imd_and_echo_antialias();
     test_fast_pow2f_siren_sleep_and_echo_headroom();

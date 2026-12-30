@@ -1,7 +1,7 @@
 /*
  * dub+special SP-1 SAADC HAL
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #include "hal_saadc.h"

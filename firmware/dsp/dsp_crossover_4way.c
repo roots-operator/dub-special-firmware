@@ -1,7 +1,7 @@
 /*
  * (   (  ( dub+special )  )   ) — 4-Way Phase-Aligned Linkwitz-Riley (LR4) Crossover
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #include "dsp_crossover_4way.h"

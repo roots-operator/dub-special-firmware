@@ -2,7 +2,7 @@
  * dub+special SP-1 Battery Charger HAL (TI BQ24232)
  * P1.00 ISET, P0.21 nCE, P0.22 nCHG, P0.24 nPGOOD, P0.28/AIN4 VBAT
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef HAL_CHARGER_H

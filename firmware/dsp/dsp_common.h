@@ -2,7 +2,7 @@
  * (   (  ( dub+special )  )   ) — Shared DSP Common Definitions & Butterworth Biquad
  *
  * Clean-room C11 implementation for Cortex-M4F (-mfpu=fpv4-sp-d16) and host builds.
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #ifndef SP1_DSP_COMMON_H

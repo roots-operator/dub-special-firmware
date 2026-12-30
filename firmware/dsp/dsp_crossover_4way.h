@@ -11,7 +11,7 @@
  *   Band 2 (MIDRANGE): 500 Hz – 3 kHz (stereo)
  *   Band 3 (TOPS):     3 – 20 kHz    (stereo)
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #ifndef SP1_DSP_CROSSOVER_4WAY_H
@@ -85,7 +85,7 @@ void dsp_crossover_4way_process_block_monolow(dsp_crossover_4way_t *x,
                                               float *top_l, float *top_r,
                                               size_t frames);
 
-/* Isolator fader taper matching dubstudio_r4 isoBandToGain:
+/* Isolator fader taper (kill below 0.01, unity at ~0.72, boost above):
  *   v <= 0.01  -> exact 0.0f (-inf dB kill)
  *   |v - 0.72| < 0.012 -> exact 1.0f (0 dB unity detent)
  *   v == 1.00  -> ~2.818f (+9 dB boost)

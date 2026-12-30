@@ -2,7 +2,7 @@
  * dub+special SP-1 Flash NVS Storage HAL
  * Power-fail-safe, CRC-32 verified, wear-leveled circular page log.
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #include "hal_nvs.h"

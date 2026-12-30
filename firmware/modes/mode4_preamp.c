@@ -1,10 +1,11 @@
 /*
  * (   (  ( dub+special )  )   ) — Mode 1: 4-Way Reggae Sound-System Preamp
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #include "mode4_preamp.h"
+#include "../bsp/bsp_sp1.h"
 #include "../hal/hal_audio.h"
 #include "../hal/hal_diag.h"
 #include "../hal/hal_usbd_uac1.h"
@@ -209,7 +210,7 @@ static void mode4_arm_fx_pickup(mode4_preamp_t *m) {
     float targets[4] = {
         m->echo_time_norm,
         dsp_clampf((m->echo_fb - 0.15f) / (0.92f - 0.15f), 0.0f, 1.0f),
-        dsp_clampf(m->echo_wet / 1.25f, 0.0f, 1.0f),
+        dsp_clampf(m->echo_wet / 1.40f, 0.0f, 1.0f),
         m->phaser_wet,
     };
     fader_pickup_arm_all(&m->fx_pickup, targets);
@@ -261,9 +262,9 @@ void mode4_init(mode4_preamp_t *m, sp1_dsp_rack_t *dsp) {
     m->echo_time_norm = dsp_clampf((MODE4_ECHO_TIMES_SEC[6] - 0.04f) / 0.62f, 0.0f, 1.0f);
     m->echo_style = 0U;
     mode4_sync_echo_style(m);
-    m->echo_fb = 0.55f;
-    m->echo_wet = 0.95f;
-    m->cur_ewet = 0.95f;
+    m->echo_fb = 0.50f;
+    m->echo_wet = 1.12f;
+    m->cur_ewet = 1.12f;
     m->phaser_enabled = false;
     m->phaser_wet = 0.62f;
     m->cur_pwet = 0.62f;
@@ -279,8 +280,27 @@ bool mode4_reload_album(mode4_preamp_t *m) {
     return emmc_stream_deck_reload_album(&m->deck);
 }
 
+static void mode4_service_wheel_up(mode4_preamp_t *m) {
+    if (!m || !m->dsp) return;
+    wheel_up_t *wu = &m->dsp->wheel_up;
+    if (wheel_up_consume_seek(wu)) {
+        emmc_stream_deck_prepare_start_paused(&m->deck);
+    }
+    if (wheel_up_needs_emmc_prime(wu)) {
+        emmc_stream_deck_service_io(&m->deck);
+    }
+    if (wheel_up_consume_drop(wu)) {
+        if (wu->is_emmc_target && m->deck.album.valid) {
+            mode4_set_playing(m, true);
+        }
+        m->xover_idle_blocks = 0U;
+    }
+}
+
 void mode4_service_io(mode4_preamp_t *m) {
-    if (!m || !m->deck.playing) return;
+    if (!m) return;
+    mode4_service_wheel_up(m);
+    if (!m->deck.playing) return;
     emmc_stream_deck_service_io(&m->deck);
 }
 
@@ -327,7 +347,7 @@ static void mode4_handle_fx_page(mode4_preamp_t *m,
         m->echo_fb = 0.15f + eff[1] * (0.92f - 0.15f);
         fx_dirty = true;
     }
-    if (changed[2]) { m->echo_wet = eff[2] * 1.25f; fx_dirty = true; }
+    if (changed[2]) { m->echo_wet = eff[2] * 1.40f; fx_dirty = true; }
     if (changed[3]) { m->phaser_wet = eff[3]; fx_dirty = true; }
 
     if ((ev->just_pressed_mask & SP1_BTN_T1) != 0U ||
@@ -384,6 +404,7 @@ void mode4_handle_controls(mode4_preamp_t *m,
     uint32_t dt_ms = (m->last_update_ms == 0U) ? 4U : (uint32_t)(now_ms - m->last_update_ms);
     if (dt_ms > 50U) dt_ms = 50U;
     m->last_update_ms = now_ms;
+    mode4_service_wheel_up(m);
     uint32_t decay = dt_ms * 3U;
     if (m->synare_fwd_flash > decay) m->synare_fwd_flash = (uint8_t)(m->synare_fwd_flash - decay);
     else m->synare_fwd_flash = 0U;
@@ -499,6 +520,7 @@ void mode4_handle_controls(mode4_preamp_t *m,
 
     uint32_t rocker_edge = (ev->combo_mask | ev->combo_repeat_mask) & (SP1_BTN_FWD | SP1_BTN_RWD);
     if (rocker_edge != 0U && (ev->pressed_mask & SP1_BTN_PLAY) != 0U) {
+        m->rwd_tap_pending = false;
         m->fn_play_adjusted_echo = true;
         if ((rocker_edge & SP1_BTN_FWD) != 0U && m->echo_time_idx + 1U < MODE4_ECHO_TIME_STEPS) {
             m->echo_time_idx++;
@@ -513,18 +535,50 @@ void mode4_handle_controls(mode4_preamp_t *m,
         m->param_overlay_pct = (uint8_t)(((uint32_t)(m->echo_time_idx + 1U) * 100U) / MODE4_ECHO_TIME_STEPS);
         m->param_overlay_until_ms = now_ms + 600U;
     } else if ((ev->pressed_mask & SP1_BTN_PLAY) == 0U) {
-        if ((ev->combo_tap_mask & SP1_BTN_FWD) != 0U && m->deck.album.num_songs > 0U) {
+        if ((ev->combo_double_tap_mask & SP1_BTN_RWD) != 0U && m->dsp) {
+            /* Wheel-Up & Come Again: immediate on 2nd press (playing or paused, eMMC or USB-C) */
+            m->rwd_tap_pending = false;
+            m->echo_warp_active = false;
+            m->echo_warp_dir = 0;
+            m->echo_warp_offset = 0.0f;
+            bool is_emmc = m->deck.album.valid && m->deck.album.num_songs > 0U &&
+                           (m->deck.playing || !hal_usbd_uac1_is_streaming());
+            if (is_emmc && m->deck.playing) {
+                m->deck.playing = false;
+                __DSB();
+            }
+            wheel_up_trigger(&m->dsp->wheel_up, is_emmc);
+            m->xover_idle_blocks = 0U;
+        } else if ((ev->combo_tap_mask & SP1_BTN_FWD) != 0U && m->deck.album.num_songs > 0U) {
+            m->rwd_tap_pending = false;
             mode4_select_song(m, (m->deck.song_idx + 1U) % m->deck.album.num_songs, m->deck.playing);
-        } else if ((ev->combo_tap_mask & SP1_BTN_RWD) != 0U && m->deck.album.num_songs > 0U) {
-            uint32_t prev = (m->deck.song_idx == 0U) ? (m->deck.album.num_songs - 1U) : (m->deck.song_idx - 1U);
-            mode4_select_song(m, prev, m->deck.playing);
+        } else if ((ev->combo_tap_mask & SP1_BTN_RWD) != 0U) {
+            /* Defer CDJ Restart/Prev until BTN_DOUBLE_TAP_MS passes so tap 1 never disrupts Wheel-Up */
+            m->rwd_tap_pending = true;
+            m->rwd_tap_deadline_ms = now_ms + BTN_DOUBLE_TAP_MS;
         }
         if ((ev->combo_hold_start_mask & SP1_BTN_FWD) != 0U) {
+            m->rwd_tap_pending = false;
             m->echo_warp_dir = 1;
             m->echo_warp_active = true;
         } else if ((ev->combo_hold_start_mask & SP1_BTN_RWD) != 0U) {
+            m->rwd_tap_pending = false;
             m->echo_warp_dir = -1;
             m->echo_warp_active = true;
+        }
+    }
+
+    if (m->rwd_tap_pending && (int32_t)(now_ms - m->rwd_tap_deadline_ms) >= 0) {
+        m->rwd_tap_pending = false;
+        /* Classic CDJ rule on eMMC only (no-op on USB-C audio stream) */
+        bool usb_only = !m->deck.playing && hal_usbd_uac1_is_streaming();
+        if (!usb_only && m->deck.album.valid && m->deck.album.num_songs > 0U) {
+            if (emmc_stream_deck_elapsed_frames(&m->deck) > (3U * (uint32_t)SP1_SAMPLE_RATE)) {
+                mode4_select_song(m, m->deck.song_idx, m->deck.playing);
+            } else {
+                uint32_t prev = (m->deck.song_idx == 0U) ? (m->deck.album.num_songs - 1U) : (m->deck.song_idx - 1U);
+                mode4_select_song(m, prev, m->deck.playing);
+            }
         }
     }
 
@@ -552,8 +606,17 @@ void mode4_handle_controls(mode4_preamp_t *m,
     if (m->fn_play_chord_active &&
         (((ev->just_released_mask & SP1_BTN_PLAY) != 0U) ||
          ((ev->pressed_mask & SP1_BTN_PLAY) == 0U))) {
-        if (!m->fn_play_adjusted_echo && m->deck.album.valid) {
-            mode4_set_playing(m, !m->deck.playing);
+        if (!m->fn_play_adjusted_echo) {
+            if (m->dsp && wheel_up_is_muting_dry(&m->dsp->wheel_up)) {
+                bool was_emmc = m->dsp->wheel_up.is_emmc_target;
+                wheel_up_cancel(&m->dsp->wheel_up);
+                if (was_emmc && m->deck.album.valid) {
+                    mode4_set_playing(m, true);
+                }
+                m->xover_idle_blocks = 0U;
+            } else if (m->deck.album.valid) {
+                mode4_set_playing(m, !m->deck.playing);
+            }
         }
         m->fn_play_chord_active = false;
         m->fn_play_adjusted_echo = false;
@@ -611,6 +674,7 @@ static float s_m4_top_l[MODE4_BLOCK_SCRATCH], s_m4_top_r[MODE4_BLOCK_SCRATCH];
 
 bool mode4_is_silent(const mode4_preamp_t *m) {
     if (!m || !m->dsp) return true;
+    if (wheel_up_is_active(&m->dsp->wheel_up)) return false;
     if (emmc_stream_deck_is_active(&m->deck)) return false;
     if (hal_usbd_uac1_is_fading()) return false;
     if (m->xover_idle_blocks < 48U) return false;
@@ -800,16 +864,16 @@ static __attribute__((noinline)) void mode4_mix_echo_send(mode4_preamp_t *m,
                                                           float *echo_in_l,
                                                           float *echo_in_r,
                                                           size_t n) {
-    /* Branch-free synth seed into echo_in_l/r */
+    /* Branch-free synth seed into echo_in_l/r (Siren trimmed to 0.68x for clean decay) */
     if (sir_dry && syn_dry) {
         for (size_t i = 0U; i < n; i++) {
-            const float se = (sir_dry[i] + syn_dry[i]) * 0.85f;
+            const float se = sir_dry[i] * 0.68f + syn_dry[i] * 0.85f;
             echo_in_l[i] = se;
             echo_in_r[i] = se;
         }
     } else if (sir_dry) {
         for (size_t i = 0U; i < n; i++) {
-            const float se = sir_dry[i] * 0.85f;
+            const float se = sir_dry[i] * 0.68f;
             echo_in_l[i] = se;
             echo_in_r[i] = se;
         }
@@ -842,7 +906,7 @@ static __attribute__((noinline)) void mode4_mix_echo_send(mode4_preamp_t *m,
         m->band_send_cur[2] = ts2;
         m->band_send_cur[3] = ts3;
         if (ts0 > 0.0f) {
-            const float g0 = 1.00f * ts0;
+            const float g0 = 1.45f * ts0;
             for (size_t i = 0U; i < n; i++) {
                 const float v = s_m4_sub[i] * g0;
                 echo_in_l[i] += v;
@@ -850,7 +914,7 @@ static __attribute__((noinline)) void mode4_mix_echo_send(mode4_preamp_t *m,
             }
         }
         if (ts1 > 0.0f) {
-            const float g1 = 1.00f * ts1;
+            const float g1 = 1.45f * ts1;
             for (size_t i = 0U; i < n; i++) {
                 const float v = s_m4_bass[i] * g1;
                 echo_in_l[i] += v;
@@ -858,14 +922,14 @@ static __attribute__((noinline)) void mode4_mix_echo_send(mode4_preamp_t *m,
             }
         }
         if (ts2 > 0.0f) {
-            const float g2 = 1.00f * ts2;
+            const float g2 = 1.45f * ts2;
             for (size_t i = 0U; i < n; i++) {
                 echo_in_l[i] += s_m4_mid_l[i] * g2;
                 echo_in_r[i] += s_m4_mid_r[i] * g2;
             }
         }
         if (ts3 > 0.0f) {
-            const float g3 = 1.00f * ts3;
+            const float g3 = 1.45f * ts3;
             for (size_t i = 0U; i < n; i++) {
                 echo_in_l[i] += s_m4_top_l[i] * g3;
                 echo_in_r[i] += s_m4_top_r[i] * g3;
@@ -881,8 +945,8 @@ static __attribute__((noinline)) void mode4_mix_echo_send(mode4_preamp_t *m,
         s2 += send_alpha * (ts2 - s2);
         s3 += send_alpha * (ts3 - s3);
         const float low_s = s_m4_sub[i] * s0 + s_m4_bass[i] * s1;
-        echo_in_l[i] += 1.00f * (low_s + s_m4_mid_l[i] * s2 + s_m4_top_l[i] * s3);
-        echo_in_r[i] += 1.00f * (low_s + s_m4_mid_r[i] * s2 + s_m4_top_r[i] * s3);
+        echo_in_l[i] += 1.45f * (low_s + s_m4_mid_l[i] * s2 + s_m4_top_l[i] * s3);
+        echo_in_r[i] += 1.45f * (low_s + s_m4_mid_r[i] * s2 + s_m4_top_r[i] * s3);
     }
 
     if (s0 < 1e-6f && ts0 == 0.0f) s0 = 0.0f;
@@ -1074,6 +1138,128 @@ static __attribute__((noinline)) void mode4_sum_master(mode4_preamp_t *m,
                               out_l, out_r, n);
 }
 
+static __attribute__((noinline)) bool mode4_run_wheel_up_or_echo(mode4_preamp_t *m,
+                                                                  const float target_send[4],
+                                                                  bool sir_run,
+                                                                  bool syn_run,
+                                                                  bool wu_ran,
+                                                                  bool echo_has_in,
+                                                                  size_t n) {
+    if (wu_ran) {
+        memcpy(s_m4_dry_buf_l, s_m4_in_l, n * sizeof(float));
+        memcpy(s_m4_dry_buf_r, s_m4_in_l, n * sizeof(float));
+    }
+    if (echo_has_in) {
+        mode4_mix_echo_send(m, target_send, false,
+                            (sir_run && m->synth_to_echo) ? s_m4_sir_dry : NULL,
+                            (syn_run && m->synth_to_echo) ? s_m4_syn_dry : NULL,
+                            s_m4_echo_in_l, s_m4_echo_in_r, n);
+        if (wu_ran) {
+            for (size_t i = 0U; i < n; i++) {
+                s_m4_echo_in_l[i] += s_m4_in_r[i];
+                s_m4_echo_in_r[i] += s_m4_in_r[i];
+            }
+        }
+    }
+    return wu_ran;
+}
+
+static __attribute__((noinline)) void mode4_process_wheel_up_dry(mode4_preamp_t *m,
+                                                                 bool *wu_ran_out,
+                                                                 size_t n) {
+    if (hal_usbd_uac1_is_fading()) {
+        hal_usbd_uac1_discard(n);
+    }
+    *wu_ran_out = wheel_up_process_block(&m->dsp->wheel_up, s_m4_in_l, s_m4_in_r, n);
+}
+
+static __attribute__((noinline)) void mode4_process_chunk(mode4_preamp_t *m,
+                                                           const float target_gain[4],
+                                                           const float target_send[4],
+                                                           bool any_band_send,
+                                                           bool sir_run,
+                                                           bool syn_run,
+                                                           bool has_synth,
+                                                           bool synth_echo,
+                                                           bool fx_on,
+                                                           bool phs_on,
+                                                           float ewet,
+                                                           float pwet,
+                                                           float *out_l,
+                                                           float *out_r,
+                                                           size_t n) {
+    bool xover_run = false;
+    bool wu_ran = false;
+    if (wheel_up_is_muting_dry(&m->dsp->wheel_up)) {
+        mode4_process_wheel_up_dry(m, &wu_ran, n);
+    } else {
+        mode4_read_input_chunk(m, s_m4_in_l, s_m4_in_r, n, &xover_run);
+    }
+
+    if (sir_run) synth_njd_siren_process_block(&m->dsp->siren, s_m4_sir_dry, NULL, n);
+    if (syn_run) synth_synare3_process_block(&m->dsp->synare, s_m4_syn_dry, NULL, n);
+
+    if (hal_diag_pcm_is_recording(HAL_DIAG_PCM_TAP_USB_IN)) {
+        hal_diag_pcm_tap_stereo(HAL_DIAG_PCM_TAP_USB_IN,
+                                xover_run ? s_m4_in_l : NULL,
+                                xover_run ? s_m4_in_r : NULL, n);
+    }
+    if (hal_diag_pcm_is_recording(HAL_DIAG_PCM_TAP_SYNTH)) {
+        mode4_tap_synth_pcm(sir_run ? s_m4_sir_dry : NULL, syn_run ? s_m4_syn_dry : NULL, n);
+    }
+
+    const bool echo_has_in = fx_on && ((xover_run && any_band_send) || synth_echo || wu_ran);
+    if (xover_run) {
+        dsp_crossover_4way_process_block_monolow(&m->xover, s_m4_in_l, s_m4_in_r,
+                                                 s_m4_sub, s_m4_bass,
+                                                 s_m4_mid_l, s_m4_mid_r,
+                                                 s_m4_top_l, s_m4_top_r,
+                                                 n);
+        mode4_mix_dry_bands(m, target_gain, s_m4_dry_buf_l, s_m4_dry_buf_r, n);
+        wheel_up_apply_unmute_fade(&m->dsp->wheel_up, s_m4_dry_buf_l, s_m4_dry_buf_r, n);
+        wheel_up_capture_block(&m->dsp->wheel_up, s_m4_dry_buf_l, s_m4_dry_buf_r, n);
+        if (echo_has_in) {
+            mode4_mix_echo_send(m, target_send, any_band_send,
+                                (sir_run && m->synth_to_echo) ? s_m4_sir_dry : NULL,
+                                (syn_run && m->synth_to_echo) ? s_m4_syn_dry : NULL,
+                                s_m4_echo_in_l, s_m4_echo_in_r, n);
+        }
+    } else {
+        for (uint8_t b = 0U; b < 4U; b++) {
+            m->band_env[b] = (m->band_env[b] > 1e-4f) ? (m->band_env[b] * 0.85f) : 0.0f;
+            m->band_gain_cur[b] = target_gain[b];
+            m->band_send_cur[b] = target_send[b];
+        }
+        (void)mode4_run_wheel_up_or_echo(m, target_send, sir_run, syn_run, wu_ran, echo_has_in, n);
+    }
+
+    bool echo_ran = false;
+    if (fx_on && (echo_has_in || !m->dsp->echo.asleep)) {
+        delay_varispeed_process_block(&m->dsp->echo,
+                                      echo_has_in ? s_m4_echo_in_l : NULL,
+                                      echo_has_in ? s_m4_echo_in_r : NULL,
+                                      s_m4_echo_out_l, s_m4_echo_out_r, n);
+        echo_ran = true;
+    }
+    if (hal_diag_pcm_is_recording(HAL_DIAG_PCM_TAP_ECHO_OUT)) {
+        hal_diag_pcm_tap_stereo(HAL_DIAG_PCM_TAP_ECHO_OUT,
+                                echo_ran ? s_m4_echo_out_l : NULL,
+                                echo_ran ? s_m4_echo_out_r : NULL, n);
+    }
+
+    const bool have_dry = xover_run || wu_ran;
+    const bool phs_active = phs_on && (have_dry || has_synth || echo_ran || !tpt_fx2_is_asleep(&m->dsp->fx2));
+    mode4_sum_master(m,
+                     have_dry ? s_m4_dry_buf_l : NULL,
+                     have_dry ? s_m4_dry_buf_r : NULL,
+                     sir_run ? s_m4_sir_dry : NULL,
+                     syn_run ? s_m4_syn_dry : NULL,
+                     echo_ran ? s_m4_echo_out_l : NULL,
+                     echo_ran ? s_m4_echo_out_r : NULL,
+                     ewet, pwet, phs_active,
+                     out_l, out_r, n);
+}
+
 void mode4_process_block(mode4_preamp_t *m,
                          float *out_l,
                          float *out_r,
@@ -1086,6 +1272,7 @@ void mode4_process_block(mode4_preamp_t *m,
     }
 
     const bool disk_on   = emmc_stream_deck_is_active(&m->deck);
+    const bool wu_mute   = wheel_up_is_muting_dry(&m->dsp->wheel_up);
     const bool sir_run   = m->dsp->siren.gate || !m->dsp->siren.asleep;
     const bool syn_run   = !m->dsp->synare.asleep;
     const bool has_synth = sir_run || syn_run;
@@ -1094,8 +1281,8 @@ void mode4_process_block(mode4_preamp_t *m,
     const bool phs_on    = fx_on && m->phaser_enabled && (m->phaser_wet > 0.005f);
     const bool phs_tail  = phs_on && !tpt_fx2_is_asleep(&m->dsp->fx2);
 
-    /* Fast idle check when neither eMMC, UAC1, synths, Echo, nor Phaser are active */
-    if (!disk_on && !hal_usbd_uac1_is_fading() && m->xover_idle_blocks >= 48U &&
+    /* Fast idle check when neither eMMC, UAC1, Wheel-Up, synths, Echo, nor Phaser are active */
+    if (!disk_on && !wu_mute && !hal_usbd_uac1_is_fading() && m->xover_idle_blocks >= 48U &&
         !has_synth && !echo_tail && !phs_tail) {
         for (uint8_t b = 0U; b < 4U; b++) {
             m->band_env[b] = (m->band_env[b] > 1e-4f) ? (m->band_env[b] * 0.85f) : 0.0f;
@@ -1128,74 +1315,10 @@ void mode4_process_block(mode4_preamp_t *m,
     while (offset < frames) {
         size_t n = frames - offset;
         if (n > MODE4_BLOCK_SCRATCH) n = MODE4_BLOCK_SCRATCH;
-
-        bool xover_run = false;
-        mode4_read_input_chunk(m, s_m4_in_l, s_m4_in_r, n, &xover_run);
-
-        if (sir_run) synth_njd_siren_process_block(&m->dsp->siren, s_m4_sir_dry, NULL, n);
-        if (syn_run) synth_synare3_process_block(&m->dsp->synare, s_m4_syn_dry, NULL, n);
-
-        if (hal_diag_pcm_is_recording(HAL_DIAG_PCM_TAP_USB_IN)) {
-            hal_diag_pcm_tap_stereo(HAL_DIAG_PCM_TAP_USB_IN,
-                                    xover_run ? s_m4_in_l : NULL,
-                                    xover_run ? s_m4_in_r : NULL, n);
-        }
-        if (hal_diag_pcm_is_recording(HAL_DIAG_PCM_TAP_SYNTH)) {
-            mode4_tap_synth_pcm(sir_run ? s_m4_sir_dry : NULL, syn_run ? s_m4_syn_dry : NULL, n);
-        }
-
-        const bool echo_has_in = fx_on && ((xover_run && any_band_send) || synth_echo);
-        if (xover_run) {
-            dsp_crossover_4way_process_block_monolow(&m->xover, s_m4_in_l, s_m4_in_r,
-                                                     s_m4_sub, s_m4_bass,
-                                                     s_m4_mid_l, s_m4_mid_r,
-                                                     s_m4_top_l, s_m4_top_r,
-                                                     n);
-            mode4_mix_dry_bands(m, target_gain, s_m4_dry_buf_l, s_m4_dry_buf_r, n);
-            if (echo_has_in) {
-                mode4_mix_echo_send(m, target_send, any_band_send,
-                                    (sir_run && m->synth_to_echo) ? s_m4_sir_dry : NULL,
-                                    (syn_run && m->synth_to_echo) ? s_m4_syn_dry : NULL,
-                                    s_m4_echo_in_l, s_m4_echo_in_r, n);
-            }
-        } else {
-            for (uint8_t b = 0U; b < 4U; b++) {
-                m->band_env[b] = (m->band_env[b] > 1e-4f) ? (m->band_env[b] * 0.85f) : 0.0f;
-                m->band_gain_cur[b] = target_gain[b];
-                m->band_send_cur[b] = target_send[b];
-            }
-            if (echo_has_in) {
-                mode4_mix_echo_send(m, target_send, false,
-                                    (sir_run && m->synth_to_echo) ? s_m4_sir_dry : NULL,
-                                    (syn_run && m->synth_to_echo) ? s_m4_syn_dry : NULL,
-                                    s_m4_echo_in_l, s_m4_echo_in_r, n);
-            }
-        }
-
-        bool echo_ran = false;
-        if (fx_on && (echo_has_in || !m->dsp->echo.asleep)) {
-            delay_varispeed_process_block(&m->dsp->echo,
-                                          echo_has_in ? s_m4_echo_in_l : NULL,
-                                          echo_has_in ? s_m4_echo_in_r : NULL,
-                                          s_m4_echo_out_l, s_m4_echo_out_r, n);
-            echo_ran = true;
-        }
-        if (hal_diag_pcm_is_recording(HAL_DIAG_PCM_TAP_ECHO_OUT)) {
-            hal_diag_pcm_tap_stereo(HAL_DIAG_PCM_TAP_ECHO_OUT,
-                                    echo_ran ? s_m4_echo_out_l : NULL,
-                                    echo_ran ? s_m4_echo_out_r : NULL, n);
-        }
-
-        const bool phs_active = phs_on && (xover_run || has_synth || echo_ran || !tpt_fx2_is_asleep(&m->dsp->fx2));
-        mode4_sum_master(m,
-                         xover_run ? s_m4_dry_buf_l : NULL,
-                         xover_run ? s_m4_dry_buf_r : NULL,
-                         sir_run ? s_m4_sir_dry : NULL,
-                         syn_run ? s_m4_syn_dry : NULL,
-                         echo_ran ? s_m4_echo_out_l : NULL,
-                         echo_ran ? s_m4_echo_out_r : NULL,
-                         ewet, pwet, phs_active,
-                         out_l + offset, out_r + offset, n);
+        mode4_process_chunk(m, target_gain, target_send, any_band_send,
+                            sir_run, syn_run, has_synth, synth_echo,
+                            fx_on, phs_on, ewet, pwet,
+                            out_l + offset, out_r + offset, n);
         offset += n;
     }
 }
@@ -1246,6 +1369,10 @@ void mode4_fill_led_view(const mode4_preamp_t *m,
     if (chg) {
         out_view->charger = *chg;
     }
+    if (m->dsp) {
+        out_view->wheel_up_phase = m->dsp->wheel_up.phase;
+        out_view->wheel_up_chase_pos = m->dsp->wheel_up.chase_pos;
+    }
 }
 
 void mode4_apply_ctrl_cmd(mode4_preamp_t *m,
@@ -1286,7 +1413,7 @@ void mode4_apply_ctrl_cmd(mode4_preamp_t *m,
             break;
         }
         case SP1_CTRL_SET_ECHO_WET_NORM:
-            m->echo_wet = dsp_clampf((float)cmd->val_u16 * 0.001f, 0.0f, 1.25f);
+            m->echo_wet = dsp_clampf((float)cmd->val_u16 * 0.001f, 0.0f, 1.40f);
             fx_dirty = true;
             break;
         case SP1_CTRL_SET_ECHO_SEND_NORM:
@@ -1349,8 +1476,8 @@ void mode4_apply_ctrl_cmd(mode4_preamp_t *m,
             m->echo_time_norm = dsp_clampf((MODE4_ECHO_TIMES_SEC[6] - 0.04f) / 0.62f, 0.0f, 1.0f);
             m->echo_style = 0U;
             mode4_sync_echo_style(m);
-            m->echo_fb = 0.55f;
-            m->echo_wet = 0.95f;
+            m->echo_fb = 0.50f;
+            m->echo_wet = 1.12f;
             m->phaser_enabled = false;
             m->phaser_wet = 0.62f;
             m->siren_preset = 0U;

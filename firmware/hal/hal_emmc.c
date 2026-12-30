@@ -1,7 +1,7 @@
 /*
  * dub+special SP-1 1-bit eMMC HAL
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #include "hal_emmc.h"
@@ -52,6 +52,20 @@ static inline void emmc_cfg_clk_high_drive(bool high) {
         NRF_P0->OUTCLR = EMMC_CLK_BIT;
     }
     NRF_P0->PIN_CNF[6] =
+        GPIO_PIN_CNF_DIR_Output |
+        GPIO_PIN_CNF_INPUT_Disconn |
+        GPIO_PIN_CNF_PULL_Disabled |
+        GPIO_PIN_CNF_DRIVE_H0H1 |
+        GPIO_PIN_CNF_SENSE_Disabled;
+}
+
+static inline void emmc_cfg_dat0_high_drive(bool high) {
+    if (high) {
+        NRF_P0->OUTSET = EMMC_DAT0_BIT;
+    } else {
+        NRF_P0->OUTCLR = EMMC_DAT0_BIT;
+    }
+    NRF_P0->PIN_CNF[7] =
         GPIO_PIN_CNF_DIR_Output |
         GPIO_PIN_CNF_INPUT_Disconn |
         GPIO_PIN_CNF_PULL_Disabled |
@@ -238,6 +252,7 @@ typedef enum {
 static volatile emmc_async_state_t s_async_state = EMMC_AS_IDLE;
 static uint8_t * volatile s_async_dst = NULL;
 static volatile uint8_t s_async_blk_idx = 0U;
+static volatile uint8_t s_async_blk_count = HAL_EMMC_BLOCKS_PER_8K;
 static volatile uint16_t s_async_blk0_crc = 0U;
 static volatile uint32_t s_async_block_start_cyc = 0U;
 static volatile uint32_t s_async_nac_clocks = 0U;
@@ -315,7 +330,7 @@ void SPIM3_IRQHandler(void) {
     idx++;
     s_async_blk_idx = idx;
 
-    if (idx >= HAL_EMMC_BLOCKS_PER_8K) {
+    if (idx >= s_async_blk_count) {
         __DSB();
         s_async_state = EMMC_AS_DONE;
         return;
@@ -514,15 +529,17 @@ void hal_emmc_stop_stream(void) {
     }
 }
 
-bool hal_emmc_read_sector8k_async_start(uint32_t sector_8k, void *dst_8192) {
-    if (!s_emmc_info.ready || dst_8192 == NULL || s_async_state != EMMC_AS_IDLE) {
+bool hal_emmc_read_blocks_async_start(uint32_t lba_512, uint8_t block_count, void *dst) {
+    if (!s_emmc_info.ready || dst == NULL || s_async_state != EMMC_AS_IDLE) {
         return false;
     }
-    if (((uintptr_t)dst_8192 & 3U) != 0U) {
+    if (block_count == 0U || block_count > HAL_EMMC_BLOCKS_PER_8K) {
+        return false;
+    }
+    if (((uintptr_t)dst & 3U) != 0U) {
         return false;
     }
 
-    uint32_t lba_512 = sector_8k * HAL_EMMC_BLOCKS_PER_8K;
     if (!s_stream_active || lba_512 != s_stream_next_lba) {
         hal_emmc_stop_stream();
         uint32_t addr = s_emmc_info.high_capacity ? lba_512 : (lba_512 * 512U);
@@ -534,8 +551,9 @@ bool hal_emmc_read_sector8k_async_start(uint32_t sector_8k, void *dst_8192) {
         s_stream_next_lba = lba_512;
     }
 
-    s_async_dst = (uint8_t *)dst_8192;
+    s_async_dst = (uint8_t *)dst;
     s_async_blk_idx = 0U;
+    s_async_blk_count = block_count;
     s_async_blk0_crc = 0U;
     s_async_nac_clocks = 0U;
 
@@ -549,7 +567,7 @@ bool hal_emmc_read_sector8k_async_start(uint32_t sector_8k, void *dst_8192) {
     return true;
 }
 
-hal_emmc_async_status_t hal_emmc_read_sector8k_async_poll(void) {
+hal_emmc_async_status_t hal_emmc_read_blocks_async_poll(void) {
     emmc_async_state_t st = s_async_state;
     if (st == EMMC_AS_IDLE) {
         return HAL_EMMC_ASYNC_IDLE;
@@ -583,20 +601,31 @@ hal_emmc_async_status_t hal_emmc_read_sector8k_async_poll(void) {
         __DSB();
         uint16_t rx_crc = s_async_blk0_crc;
         uint16_t calc_crc = emmc_crc16_ccitt(s_async_dst, HAL_EMMC_PHYS_BLOCK_SIZE);
+        uint8_t cnt = s_async_blk_count;
         s_async_state = EMMC_AS_IDLE;
         if (rx_crc != calc_crc) {
             hal_emmc_stop_stream();
             hal_diag_inc_emmc_stat(false, false, true);
             return HAL_EMMC_ASYNC_ERROR;
         }
-        s_stream_next_lba += HAL_EMMC_BLOCKS_PER_8K;
-        for (uint32_t k = 0U; k < HAL_EMMC_BLOCKS_PER_8K; k++) {
+        s_stream_next_lba += (uint32_t)cnt;
+        for (uint32_t k = 0U; k < (uint32_t)cnt; k++) {
             hal_diag_inc_emmc_stat(true, false, false);
         }
         return HAL_EMMC_ASYNC_DONE;
     }
     s_async_state = EMMC_AS_IDLE;
     return HAL_EMMC_ASYNC_ERROR;
+}
+
+bool hal_emmc_read_sector8k_async_start(uint32_t sector_8k, void *dst_8192) {
+    return hal_emmc_read_blocks_async_start(sector_8k * HAL_EMMC_BLOCKS_PER_8K,
+                                            HAL_EMMC_BLOCKS_PER_8K,
+                                            dst_8192);
+}
+
+hal_emmc_async_status_t hal_emmc_read_sector8k_async_poll(void) {
+    return hal_emmc_read_blocks_async_poll();
 }
 
 /* Persistent pipelined multi-block CMD18 read.
@@ -810,12 +839,230 @@ bool hal_emmc_init(void) {
     return true;
 }
 
+/* Wait DAT0 HIGH during eMMC write/cache-flush without calling hal_audio_service()
+ * (Transfer Mode runs strictly with NRF_I2S->ENABLE == 0). Up to ~5 s WDT-fed wait. */
+static bool emmc_wait_dat0_ready_write(uint32_t max_cycles) {
+    bsp_gpio_cfg_input(SP1_PIN_EMMC_DAT0, GPIO_PIN_CNF_PULL_Pullup);
+    for (uint32_t c = 0U; c < max_cycles; c++) {
+        NRF_P0->OUTSET = EMMC_CLK_BIT;
+        __NOP();
+        __NOP();
+        __NOP();
+        bool dat0 = (NRF_P0->IN & EMMC_DAT0_BIT) != 0UL;
+        NRF_P0->OUTCLR = EMMC_CLK_BIT;
+        if (dat0) {
+            return true;
+        }
+        if ((c & 0x3FFU) == 0x3FFU) {
+            bsp_wdt_feed();
+        }
+    }
+    return false;
+}
+
+static bool emmc_write_dat0_block(const uint8_t *src512) {
+    /* Reuses s_dat0_raw[0] (515 B): [0xFE lead-in][512 payload][CRC16 hi][CRC16 lo]
+     * Do NOT send an extra 0xFF byte over SPIM3 — JEDEC requires releasing DAT0
+     * immediately after the single End bit (1) so the card can drive its CRC status token. */
+    uint8_t *tx = s_dat0_raw[0];
+    uint16_t crc = emmc_crc16_ccitt(src512, HAL_EMMC_PHYS_BLOCK_SIZE);
+    tx[0] = 0xFEU; /* 7 idle 1s + 1 start bit 0 (JEDEC native 1-bit DAT0) */
+    memcpy(&tx[1], src512, HAL_EMMC_PHYS_BLOCK_SIZE);
+    tx[513] = (uint8_t)(crc >> 8);
+    tx[514] = (uint8_t)(crc & 0xFFU);
+
+    /* Ensure >= 2 clock turnaround gap before driving DAT0 */
+    bsp_gpio_cfg_input(SP1_PIN_EMMC_DAT0, GPIO_PIN_CNF_PULL_Pullup);
+    for (int i = 0; i < 4; i++) {
+        clk_pulse_cmd();
+    }
+
+    /* Drive DAT0 with SPIM3 MOSI (8 MHz conservative write clock, H0H1 drive) */
+    emmc_cfg_dat0_high_drive(true);
+    NRF_SPIM3->ENABLE     = 0UL;
+    NRF_SPIM3->PSEL.SCK   = SP1_PIN_EMMC_CLK;
+    NRF_SPIM3->PSEL.MOSI  = SP1_PIN_EMMC_DAT0;
+    NRF_SPIM3->PSEL.MISO  = 0xFFFFFFFFUL;
+    NRF_SPIM3->PSEL.CSN   = 0xFFFFFFFFUL;
+    NRF_SPIM3->FREQUENCY  = SPIM_FREQUENCY_M8;
+    NRF_SPIM3->CONFIG     = 0UL;
+    NRF_SPIM3->ORC        = 0xFFUL;
+    NRF_SPIM3->TXD.PTR    = (uint32_t)tx;
+    NRF_SPIM3->TXD.MAXCNT = 515UL;
+    NRF_SPIM3->RXD.PTR    = (uint32_t)&s_dummy_tx;
+    NRF_SPIM3->RXD.MAXCNT = 0UL;
+    NRF_SPIM3->EVENTS_END = 0UL;
+    NRF_SPIM3->EVENTS_STOPPED = 0UL;
+    NRF_SPIM3->INTENCLR   = 0xFFFFFFFFUL;
+    NRF_SPIM3->ENABLE     = 7UL;
+    NRF_SPIM3->TASKS_START = 1UL;
+
+    uint32_t t0 = DWT->CYCCNT;
+    bool tx_ok = false;
+    while ((uint32_t)(DWT->CYCCNT - t0) < 640000UL) {
+        if (NRF_SPIM3->EVENTS_END != 0UL) {
+            tx_ok = true;
+            break;
+        }
+    }
+    if (!tx_ok) {
+        NRF_SPIM3->TASKS_STOP = 1UL;
+        for (uint32_t g = 50000UL; NRF_SPIM3->EVENTS_STOPPED == 0UL && g > 0UL; g--) {}
+    }
+    NRF_SPIM3->ENABLE = 0UL;
+    emmc_cfg_clk_high_drive(false);
+    emmc_cfg_dat0_high_drive(true);
+    if (!tx_ok) {
+        bsp_gpio_cfg_input(SP1_PIN_EMMC_DAT0, GPIO_PIN_CNF_PULL_Pullup);
+        return false;
+    }
+
+    /* Bit-bang exactly 1 End bit (1) with DAT0 driven HIGH, then IMMEDIATELY release DAT0 */
+    NRF_P0->OUTSET = EMMC_CLK_BIT;
+    __NOP(); __NOP(); __NOP(); __NOP();
+    NRF_P0->OUTCLR = EMMC_CLK_BIT;
+    __NOP(); __NOP();
+    bsp_gpio_cfg_input(SP1_PIN_EMMC_DAT0, GPIO_PIN_CNF_PULL_Pullup);
+
+    /* Read 3-bit JEDEC CRC status token after start bit 0 (expect 0b010 = positive) */
+    bool start_seen = false;
+    for (uint32_t c = 0U; c < 64U; c++) {
+        NRF_P0->OUTSET = EMMC_CLK_BIT;
+        __NOP(); __NOP(); __NOP();
+        bool d = (NRF_P0->IN & EMMC_DAT0_BIT) != 0UL;
+        NRF_P0->OUTCLR = EMMC_CLK_BIT;
+        if (!d) {
+            start_seen = true;
+            break;
+        }
+    }
+    uint8_t status = 0U;
+    if (start_seen) {
+        for (int b = 0; b < 3; b++) {
+            NRF_P0->OUTSET = EMMC_CLK_BIT;
+            __NOP(); __NOP(); __NOP();
+            bool d = (NRF_P0->IN & EMMC_DAT0_BIT) != 0UL;
+            NRF_P0->OUTCLR = EMMC_CLK_BIT;
+            status = (uint8_t)((status << 1) | (d ? 1U : 0U));
+        }
+        /* Clock out status end bit (1) */
+        clk_pulse_cmd();
+    }
+
+    /* Wait up to ~5 s (WDT-fed) for NAND programming busy-low to release HIGH */
+    if (!emmc_wait_dat0_ready_write(20000000UL)) {
+        return false;
+    }
+    return start_seen && (status == 0x02U);
+}
+
+static bool emmc_cmd6_volatile_byte(uint8_t index, uint8_t value) {
+    /* HARD SILICON GUARD: never touch EXT_CSD[167] (WR_REL_SET — OTP-capable on eMMC). */
+    if (index == 167U) {
+        return false;
+    }
+    uint32_t arg = 0x03000000UL | ((uint32_t)index << 16) | ((uint32_t)value << 8);
+    uint32_t r1 = 0U;
+    if (!cmd_r1(6U, arg, &r1) || (r1 & 0xFDF98088UL) != 0UL) {
+        return false;
+    }
+    if (!emmc_wait_dat0_ready_write(20000000UL)) {
+        return false;
+    }
+    if (!cmd_r1(13U, ((uint32_t)s_emmc_info.rca << 16), &r1) || (r1 & 0x80UL) != 0UL) {
+        return false;
+    }
+    return true;
+}
+
+bool hal_emmc_set_write_cache(bool enable) {
+    hal_emmc_stop_stream();
+    if (!s_emmc_info.ready) {
+        return false;
+    }
+    /* EXT_CSD[33] = CACHE_CTRL (volatile; never touch EXT_CSD[167]!) */
+    return emmc_cmd6_volatile_byte(33U, enable ? 1U : 0U);
+}
+
+bool hal_emmc_flush_cache(void) {
+    hal_emmc_stop_stream();
+    if (!s_emmc_info.ready) {
+        return false;
+    }
+    /* EXT_CSD[32] = FLUSH_CACHE */
+    return emmc_cmd6_volatile_byte(32U, 1U);
+}
+
+bool hal_emmc_write_blocks(uint32_t lba_512, uint32_t count, const void *src) {
+    hal_emmc_stop_stream();
+    if (!s_emmc_info.ready || !src || count == 0U) {
+        return false;
+    }
+    if (lba_512 >= s_emmc_info.total_blocks_512 ||
+        count > (s_emmc_info.total_blocks_512 - lba_512)) {
+        return false;
+    }
+    const uint8_t *in = (const uint8_t *)src;
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint32_t addr = s_emmc_info.high_capacity ? lba_512 : (lba_512 * 512U);
+        uint32_t r1 = 0U;
+        uint8_t cmd = (count == 1U) ? 24U : 25U;
+        bool ok = cmd_r1(cmd, addr, &r1) && ((r1 & 0xFDF98008UL) == 0UL);
+        if (ok) {
+            for (uint32_t i = 0U; i < count; i++) {
+                if (!emmc_write_dat0_block(in + (i * HAL_EMMC_PHYS_BLOCK_SIZE))) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (count > 1U) {
+            /* Terminate CMD25 via CMD12 (STOP_TRANSMISSION) on CMD line (NOT SPI 0xFD) */
+            (void)cmd_r1(12U, 0UL, &r1);
+            (void)emmc_wait_dat0_ready_write(20000000UL);
+            for (int i = 0; i < 8; i++) {
+                clk_pulse_cmd();
+            }
+        }
+        if (!cmd_r1(13U, ((uint32_t)s_emmc_info.rca << 16), &r1) ||
+            (r1 & 0xFDF98008UL) != 0UL) {
+            ok = false;
+        }
+        if (ok) {
+            return true;
+        }
+        /* False-reject recovery: read back written blocks; if data already matches, accept */
+        bool rb_match = true;
+        uint8_t rb[HAL_EMMC_PHYS_BLOCK_SIZE];
+        for (uint32_t i = 0U; i < count; i++) {
+            if (!read_single_block_512(lba_512 + i, rb) ||
+                memcmp(rb, in + (i * HAL_EMMC_PHYS_BLOCK_SIZE), HAL_EMMC_PHYS_BLOCK_SIZE) != 0) {
+                rb_match = false;
+                break;
+            }
+        }
+        if (rb_match) {
+            return true;
+        }
+        hal_diag_inc_emmc_stat(false, false, true);
+    }
+    hal_diag_inc_emmc_stat(false, true, false);
+    return false;
+}
+
 void hal_emmc_deinit(void) {
     hal_emmc_async_abort();
     hal_emmc_stop_stream();
+    NRF_SPIM3->ENABLE = 0UL;
     s_emmc_info.ready = false;
     hal_diag_set_emmc_status(0U, 0U);
+    /* Contention-free ESD-safe pin-park: RST LOW tri-states card before driving bus LOW */
     bsp_gpio_write(SP1_PIN_EMMC_RST, false);
+    bsp_delay_us(50U);
+    bsp_gpio_cfg_output(SP1_PIN_EMMC_CLK, false);
+    bsp_gpio_cfg_output(SP1_PIN_EMMC_CMD, false);
+    bsp_gpio_cfg_output(SP1_PIN_EMMC_DAT0, false);
     bsp_gpio_write(SP1_PIN_EMMC_VCCQ_EN, false);
 }
 
@@ -841,11 +1088,15 @@ bool hal_emmc_read_blocks(uint32_t lba_512, uint32_t count, void *dst) {
 #else /* DUBSPECIAL_HOST_TEST */
 
 static const uint8_t *s_host_buf = NULL;
+static uint8_t *s_host_rw_buf = NULL;
 static size_t s_host_buf_size = 0U;
 static hal_emmc_host_read_fn s_host_cb = NULL;
 static void *s_host_cb_ctx = NULL;
 static bool s_host_async_done = false;
 static bool s_host_async_fail = false;
+static uint32_t s_host_write_count = 0U;
+static uint32_t s_host_flush_count = 0U;
+static bool s_host_write_cache = false;
 
 bool hal_emmc_init(void) {
     if (s_host_cb != NULL || s_host_buf != NULL) {
@@ -867,17 +1118,17 @@ void hal_emmc_stop_stream(void) {
     hal_emmc_async_abort();
 }
 
-bool hal_emmc_read_sector8k_async_start(uint32_t sector_8k, void *dst_8192) {
-    if (!s_emmc_info.ready || !dst_8192) {
+bool hal_emmc_read_blocks_async_start(uint32_t lba_512, uint8_t block_count, void *dst) {
+    if (!s_emmc_info.ready || !dst || block_count == 0U || block_count > HAL_EMMC_BLOCKS_PER_8K) {
         return false;
     }
-    bool ok = hal_emmc_read_sector8k(sector_8k, dst_8192);
+    bool ok = hal_emmc_read_blocks(lba_512, (uint32_t)block_count, dst);
     s_host_async_done = ok;
     s_host_async_fail = !ok;
     return ok;
 }
 
-hal_emmc_async_status_t hal_emmc_read_sector8k_async_poll(void) {
+hal_emmc_async_status_t hal_emmc_read_blocks_async_poll(void) {
     if (s_host_async_fail) {
         s_host_async_fail = false;
         return HAL_EMMC_ASYNC_ERROR;
@@ -887,6 +1138,47 @@ hal_emmc_async_status_t hal_emmc_read_sector8k_async_poll(void) {
         return HAL_EMMC_ASYNC_DONE;
     }
     return HAL_EMMC_ASYNC_IDLE;
+}
+
+bool hal_emmc_read_sector8k_async_start(uint32_t sector_8k, void *dst_8192) {
+    return hal_emmc_read_blocks_async_start(sector_8k * HAL_EMMC_BLOCKS_PER_8K,
+                                            HAL_EMMC_BLOCKS_PER_8K,
+                                            dst_8192);
+}
+
+hal_emmc_async_status_t hal_emmc_read_sector8k_async_poll(void) {
+    return hal_emmc_read_blocks_async_poll();
+}
+
+bool hal_emmc_set_write_cache(bool enable) {
+    if (!s_emmc_info.ready) {
+        return false;
+    }
+    s_host_write_cache = enable;
+    return true;
+}
+
+bool hal_emmc_flush_cache(void) {
+    if (!s_emmc_info.ready) {
+        return false;
+    }
+    s_host_flush_count++;
+    return true;
+}
+
+bool hal_emmc_write_blocks(uint32_t lba_512, uint32_t count, const void *src) {
+    hal_emmc_async_abort();
+    if (!s_emmc_info.ready || !src || count == 0U || !s_host_rw_buf) {
+        return false;
+    }
+    size_t byte_off = (size_t)lba_512 * HAL_EMMC_PHYS_BLOCK_SIZE;
+    size_t byte_len = (size_t)count * HAL_EMMC_PHYS_BLOCK_SIZE;
+    if (byte_off > s_host_buf_size || byte_len > (s_host_buf_size - byte_off)) {
+        return false;
+    }
+    memcpy(s_host_rw_buf + byte_off, src, byte_len);
+    s_host_write_count += count;
+    return true;
 }
 
 void hal_emmc_async_abort(void) {
@@ -917,13 +1209,42 @@ bool hal_emmc_read_blocks(uint32_t lba_512, uint32_t count, void *dst) {
 void hal_emmc_host_set_backing(const uint8_t *buf, size_t size_bytes) {
     s_host_cb = NULL;
     s_host_buf = buf;
+    s_host_rw_buf = NULL;
     s_host_buf_size = size_bytes;
     s_emmc_info.total_blocks_512 = (uint32_t)(size_bytes / HAL_EMMC_PHYS_BLOCK_SIZE);
     s_emmc_info.ready = (buf != NULL);
 }
 
+void hal_emmc_host_set_rw_backing(uint8_t *buf, size_t size_bytes) {
+    s_host_cb = NULL;
+    s_host_buf = buf;
+    s_host_rw_buf = buf;
+    s_host_buf_size = size_bytes;
+    s_emmc_info.total_blocks_512 = (uint32_t)(size_bytes / HAL_EMMC_PHYS_BLOCK_SIZE);
+    s_emmc_info.ready = (buf != NULL);
+}
+
+void hal_emmc_host_reset_write_stats(void) {
+    s_host_write_count = 0U;
+    s_host_flush_count = 0U;
+    s_host_write_cache = false;
+}
+
+uint32_t hal_emmc_host_write_count(void) {
+    return s_host_write_count;
+}
+
+uint32_t hal_emmc_host_flush_count(void) {
+    return s_host_flush_count;
+}
+
+bool hal_emmc_host_write_cache_enabled(void) {
+    return s_host_write_cache;
+}
+
 void hal_emmc_host_set_read_cb(hal_emmc_host_read_fn cb, void *ctx, uint32_t total_blocks_512) {
     s_host_buf = NULL;
+    s_host_rw_buf = NULL;
     s_host_buf_size = 0U;
     s_host_cb = cb;
     s_host_cb_ctx = ctx;

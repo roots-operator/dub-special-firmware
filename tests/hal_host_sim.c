@@ -1,7 +1,7 @@
 /*
  * (   (  ( dub+special )  )   ) — Host Hardware Simulation Harness
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #include "hal_host_sim.h"

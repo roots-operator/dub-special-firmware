@@ -14,7 +14,7 @@
  * NOTE: VID 0x1209 / PID 0x5352 is a local development ID (not registered on
  * pid.codes). Obtain an officially assigned PID before public release.
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef HAL_USBD_UAC1_H

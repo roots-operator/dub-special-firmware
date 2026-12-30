@@ -4,7 +4,7 @@
  * Uses GPIO CMD framing + SPIM3 (16-32 MHz) DAT0 bulk sector read with
  * start-bit alignment shifting.
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef HAL_EMMC_H
@@ -41,7 +41,16 @@ typedef enum {
 bool hal_emmc_read_blocks(uint32_t lba_512, uint32_t count, void *dst);
 bool hal_emmc_read_sector8k(uint32_t sector_8k, void *dst_8192);
 
-/* Non-blocking background CMD18 streaming via SPIM3_IRQHandler (Priority 3). */
+/* JEDEC native 1-bit eMMC write API (Transfer Mode only — never call during live audio).
+ * HARD RULE: EXT_CSD[167] (WR_REL_SET) is never modified. */
+bool hal_emmc_write_blocks(uint32_t lba_512, uint32_t count, const void *src);
+bool hal_emmc_set_write_cache(bool enable);
+bool hal_emmc_flush_cache(void);
+
+/* Non-blocking background CMD18 streaming via SPIM3_IRQHandler (Priority 3).
+ * block_count in [1..16]; dst must be 4-byte aligned. */
+bool hal_emmc_read_blocks_async_start(uint32_t lba_512, uint8_t block_count, void *dst);
+hal_emmc_async_status_t hal_emmc_read_blocks_async_poll(void);
 bool hal_emmc_read_sector8k_async_start(uint32_t sector_8k, void *dst_8192);
 hal_emmc_async_status_t hal_emmc_read_sector8k_async_poll(void);
 void hal_emmc_async_abort(void);
@@ -49,7 +58,12 @@ void hal_emmc_async_abort(void);
 #ifdef DUBSPECIAL_HOST_TEST
 typedef bool (*hal_emmc_host_read_fn)(uint32_t lba_512, uint32_t count, void *dst, void *ctx);
 void hal_emmc_host_set_backing(const uint8_t *buf, size_t size_bytes);
+void hal_emmc_host_set_rw_backing(uint8_t *buf, size_t size_bytes);
 void hal_emmc_host_set_read_cb(hal_emmc_host_read_fn cb, void *ctx, uint32_t total_blocks_512);
+void hal_emmc_host_reset_write_stats(void);
+uint32_t hal_emmc_host_write_count(void);
+uint32_t hal_emmc_host_flush_count(void);
+bool hal_emmc_host_write_cache_enabled(void);
 #endif
 
 #endif /* HAL_EMMC_H */

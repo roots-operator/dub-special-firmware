@@ -3,7 +3,7 @@
  * PWM2 -> Track LEDs (P0.29, P0.26, P1.15, P1.14)
  * PWM3 -> Play LEDs  (P1.13, P0.00, P1.12, P0.01)
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef HAL_LEDS_H

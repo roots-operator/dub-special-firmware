@@ -1,7 +1,7 @@
 /*
  * dub+special SP-1 3.5mm TRS Type-A MIDI TX HAL
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #include "hal_trs_midi.h"

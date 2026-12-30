@@ -1,7 +1,7 @@
 /*
  * (   (  ( dub+special )  )   ) — Class-Compliant USB Audio Class 1.0 (UAC1) HAL
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #include "hal_usbd_uac1.h"
@@ -956,7 +956,7 @@ static void handle_uac1_ep0_setup(void) {
                 uint8_t rtype = (uint8_t)(wVal >> 8);
                 uint8_t pkt[HAL_USBD_UAC1_HID_PKT_BYTES];
                 if (rtype == 0x03U) {
-                    sp1_live_state_get_fx(pkt);
+                    sp1_live_state_get_feature(pkt);
                 } else {
                     sp1_live_state_get_live(pkt);
                 }

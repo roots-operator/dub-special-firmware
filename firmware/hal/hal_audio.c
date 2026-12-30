@@ -1,7 +1,7 @@
 /*
  * dub+special SP-1 Audio HAL (CS42L42 + TAS2505 + I2S + TWIM0)
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #include "hal_audio.h"

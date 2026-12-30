@@ -1,14 +1,72 @@
 /*
  * (   (  ( dub+special )  )   ) — All-Modes Live USB Telemetry & .noinit Crash Log HAL
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #include "hal_diag.h"
+#include "sp1_build_info.h"
 #include "sp1_live_state.h"
 #include "../bsp/bsp_sp1.h"
 
 #include <string.h>
+
+static inline uint8_t build_flags_const(void) {
+    uint8_t f = 0U;
+#if SP1_GIT_DIRTY
+    f |= SP1_BUILD_FLAG_DIRTY;
+#endif
+#ifdef CONFIG_DUBSPECIAL_ENABLE_SPRING_REVERB
+    f |= SP1_BUILD_FLAG_SPRING;
+#endif
+#ifdef CONFIG_DUBSPECIAL_CYBT_BLE_MIDI
+    f |= SP1_BUILD_FLAG_BLEMIDI;
+#endif
+#ifdef DUBSPECIAL_SMOKE
+    f |= SP1_BUILD_FLAG_SMOKE;
+#endif
+    return f;
+}
+
+/* Stored in Flash .rodata (0 B SRAM) */
+static const sp1_build_info_t s_build_info = {
+    .magic       = SP1_BUILD_INFO_MAGIC,
+    .ver_major   = (uint8_t)(SP1_FW_VER_MAJOR),
+    .ver_minor   = (uint8_t)(SP1_FW_VER_MINOR),
+    .ver_patch   = (uint8_t)(SP1_FW_VER_PATCH),
+    .build_flags =
+        (uint8_t)(
+#if SP1_GIT_DIRTY
+            SP1_BUILD_FLAG_DIRTY |
+#endif
+#ifdef CONFIG_DUBSPECIAL_ENABLE_SPRING_REVERB
+            SP1_BUILD_FLAG_SPRING |
+#endif
+#ifdef CONFIG_DUBSPECIAL_CYBT_BLE_MIDI
+            SP1_BUILD_FLAG_BLEMIDI |
+#endif
+#ifdef DUBSPECIAL_SMOKE
+            SP1_BUILD_FLAG_SMOKE |
+#endif
+            0U
+        ),
+    .git_sha     = {
+        SP1_GIT_SHA_STR[0],
+        (sizeof(SP1_GIT_SHA_STR) > 2U) ? SP1_GIT_SHA_STR[1] : '0',
+        (sizeof(SP1_GIT_SHA_STR) > 3U) ? SP1_GIT_SHA_STR[2] : '0',
+        (sizeof(SP1_GIT_SHA_STR) > 4U) ? SP1_GIT_SHA_STR[3] : '0',
+        (sizeof(SP1_GIT_SHA_STR) > 5U) ? SP1_GIT_SHA_STR[4] : '0',
+        (sizeof(SP1_GIT_SHA_STR) > 6U) ? SP1_GIT_SHA_STR[5] : '0',
+        (sizeof(SP1_GIT_SHA_STR) > 7U) ? SP1_GIT_SHA_STR[6] : '0',
+        (sizeof(SP1_GIT_SHA_STR) > 8U) ? SP1_GIT_SHA_STR[7] : '0',
+    },
+    .build_epoch = (uint32_t)(SP1_BUILD_EPOCH),
+    .reserved    = { 0UL, 0UL, 0UL },
+};
+
+const sp1_build_info_t *sp1_build_info_get(void) {
+    return &s_build_info;
+}
 
 typedef struct {
     uint32_t magic;
@@ -148,6 +206,21 @@ void hal_diag_early_boot(uint32_t resetreas) {
     log_append_u32(s_persist.boot_count);
     log_append_str(" rr=");
     log_append_hex32(resetreas);
+    log_append_char('\n');
+
+    log_append_str("FW ");
+    log_append_u32(s_build_info.ver_major);
+    log_append_char('.');
+    log_append_u32(s_build_info.ver_minor);
+    log_append_char('.');
+    log_append_u32(s_build_info.ver_patch);
+    log_append_char(' ');
+    for (size_t i = 0U; i < 8U && s_build_info.git_sha[i] != '\0'; i++) {
+        log_append_char(s_build_info.git_sha[i]);
+    }
+    if ((build_flags_const() & SP1_BUILD_FLAG_DIRTY) != 0U) {
+        log_append_char('*');
+    }
     log_append_char('\n');
 }
 
@@ -388,6 +461,77 @@ size_t hal_diag_read_log(uint16_t offset, uint8_t *dst, size_t max_len) {
     return count;
 }
 
+void hal_diag_clear(bool clear_log) {
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    s_live.i2s_cyc_peak = 0U;
+    s_live.i2s_underruns = 0U;
+    s_live.emmc_read_ok = 0U;
+    s_live.emmc_read_err = 0U;
+    s_live.emmc_crc_retry = 0U;
+    s_live.i2c_err_count = 0U;
+    if (clear_log) {
+        s_persist.log_head = 0U;
+        s_persist.log_used = 0U;
+        s_persist.fault_count = 0U;
+        s_persist.fault_ipsr = 0U;
+        s_persist.fault_pc = 0U;
+        s_persist.fault_lr = 0U;
+        s_persist.fault_cfsr = 0U;
+        s_persist.fault_hfsr = 0U;
+    }
+    __set_PRIMASK(primask);
+}
+
+void hal_diag_fill_feature_page(uint8_t page, uint16_t offset, uint8_t out32[32]) {
+    if (!out32) {
+        return;
+    }
+    memset(out32, 0, SP1_LIVE_PACKET_BYTES);
+    if (page == SP1_FEATURE_PAGE_BUILD) {
+        sp1_diag_build_pkt_t p;
+        memset(&p, 0, sizeof(p));
+        p.magic_ver      = SP1_DIAG_BUILD_MAGIC_VER;
+        p.fw_major       = s_build_info.ver_major;
+        p.fw_minor       = s_build_info.ver_minor;
+        p.fw_patch       = s_build_info.ver_patch;
+        p.build_flags    = s_build_info.build_flags;
+        memcpy(p.git_sha, s_build_info.git_sha, 8U);
+        p.build_epoch    = s_build_info.build_epoch;
+        p.uptime_s       = bsp_millis() / 1000U;
+        p.boot_count     = (s_persist.boot_count > 0xFFFFU) ? 0xFFFFU : (uint16_t)s_persist.boot_count;
+        p.fault_count    = (s_persist.fault_count > 0xFFFFU) ? 0xFFFFU : (uint16_t)s_persist.fault_count;
+        p.i2s_underruns  = s_live.i2s_underruns;
+        p.i2c_err_count  = (s_live.i2c_err_count > 0xFFU) ? 0xFFU : (uint8_t)s_live.i2c_err_count;
+        p.emmc_err_count = (s_live.emmc_read_err > 0xFFU) ? 0xFFU : (uint8_t)s_live.emmc_read_err;
+        p.log_used       = s_persist.log_used;
+        memcpy(out32, &p, sizeof(p));
+    } else if (page == SP1_FEATURE_PAGE_FAULT) {
+        sp1_diag_fault_pkt_t p;
+        memset(&p, 0, sizeof(p));
+        p.magic_ver   = SP1_DIAG_FAULT_MAGIC_VER;
+        p.boot_mode   = s_live.boot_mode;
+        p.fault_count = (s_persist.fault_count > 0xFFFFU) ? 0xFFFFU : (uint16_t)s_persist.fault_count;
+        p.resetreas   = s_live.resetreas;
+        p.fault_ipsr  = s_persist.fault_ipsr;
+        p.fault_pc    = s_persist.fault_pc;
+        p.fault_lr    = s_persist.fault_lr;
+        p.fault_cfsr  = s_persist.fault_cfsr;
+        p.fault_hfsr  = s_persist.fault_hfsr;
+        p.boot_l1_raw = s_live.boot_l1_raw;
+        p.boot_l2_raw = s_live.boot_l2_raw;
+        memcpy(out32, &p, sizeof(p));
+    } else if (page == SP1_FEATURE_PAGE_LOG) {
+        sp1_diag_log_pkt_t p;
+        memset(&p, 0, sizeof(p));
+        p.magic_ver  = SP1_DIAG_LOG_MAGIC_VER;
+        p.offset     = offset;
+        p.total_used = s_persist.log_used;
+        p.chunk_len  = (uint8_t)hal_diag_read_log(offset, p.data, SP1_DIAG_LOG_CHUNK_MAX);
+        memcpy(out32, &p, sizeof(p));
+    }
+}
+
 bool hal_diag_handle_usb_vendor(uint8_t bmReqType,
                                 uint8_t bRequest,
                                 uint16_t wValue,
@@ -433,22 +577,7 @@ bool hal_diag_handle_usb_vendor(uint8_t bmReqType,
 
     /* CLEAR_STATS: host-to-device vendor request (0x40 / 0xD2, wLength == 0) */
     if (bmReqType == 0x40U && bRequest == HAL_DIAG_USB_REQ_CLEAR_STATS && wLength == 0U) {
-        s_live.i2s_cyc_peak = 0U;
-        s_live.i2s_underruns = 0U;
-        s_live.emmc_read_ok = 0U;
-        s_live.emmc_read_err = 0U;
-        s_live.emmc_crc_retry = 0U;
-        s_live.i2c_err_count = 0U;
-        if (wValue == 1U) {
-            s_persist.log_head = 0U;
-            s_persist.log_used = 0U;
-            s_persist.fault_count = 0U;
-            s_persist.fault_ipsr = 0U;
-            s_persist.fault_pc = 0U;
-            s_persist.fault_lr = 0U;
-            s_persist.fault_cfsr = 0U;
-            s_persist.fault_hfsr = 0U;
-        }
+        hal_diag_clear(wValue == 1U);
         *out_len = 0U;
         *is_in_out = false;
         return true;
@@ -573,6 +702,19 @@ bool hal_diag_handle_usb_vendor(uint8_t bmReqType,
         (void)sp1_ctrl_queue_push((const uint8_t *)&cmd);
         *out_len = 0U;
         *is_in_out = false;
+        return true;
+    }
+
+    /* GET_BUILD_INFO: device-to-host (0xC0 / 0xD9, returns 32 B sp1_build_info_t) */
+    if (bmReqType == 0xC0U && bRequest == HAL_DIAG_USB_REQ_GET_BUILD_INFO) {
+        if (!out_buf || max_out < sizeof(sp1_build_info_t)) {
+            return false;
+        }
+        size_t n = sizeof(s_build_info);
+        if (wLength < n) n = wLength;
+        memcpy(out_buf, &s_build_info, n);
+        *out_len = n;
+        *is_in_out = true;
         return true;
     }
 

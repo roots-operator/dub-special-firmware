@@ -2,7 +2,7 @@
  * Clean-room Cortex-M4F startup & vector table for nRF52840 (dub+special SP-1).
  * Vector table is placed at 0x00020000 (.isr_vector).
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #include <stdint.h>

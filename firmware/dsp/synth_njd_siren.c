@@ -1,7 +1,7 @@
 /*
  * (   (  ( dub+special )  )   ) — Engine A: NJD SE-1 Dub Siren Implementation
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #include "synth_njd_siren.h"

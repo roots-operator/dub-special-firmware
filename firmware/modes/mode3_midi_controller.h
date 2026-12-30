@@ -1,5 +1,5 @@
 /*
- * (   (  ( dub+special )  )   ) — Mode 3: dubstudio_r4 USB-MIDI 1.0 & TRS Controller
+ * (   (  ( dub+special )  )   ) — Mode 3: USB-MIDI 1.0 & TRS Type-A Controller
  *
  * - Class-compliant USB-MIDI 1.0 + simultaneous 3.5mm TRS Type-A MIDI Out
  * - Single & dual simultaneous SP-1 support:
@@ -8,17 +8,17 @@
  * - Unit 1 vs Unit 2 selected strictly by boot chords (no runtime ••+T4 toggle):
  *     •• + T3 -> Unit A (Ch 1, PID 0x5350)
  *     •• + T4 -> Unit B (Ch 2, PID 0x5351)
- * - 4 banks per unit (cycled via •• + Vol+ / Vol-) mapped 1:1 to dubstudio_r4
+ * - 4 banks per unit (cycled via •• + Vol+ / Vol-) mapped 1:1 to dubrecord.com / kibo-midi-v2
  * - On-device momentary hold + double-tap latch for Echo/FX2 sends & Siren fire
  * - Tracked absolute 0..127 stepped CCs on Vol± / Rocker (no PitchBend 0xE0)
  * - MIDI Universal Device Inquiry (F0 7E 7F 06 01 F7) SysEx reply
  * - Bidirectional bound-CC & Note LED feedback (latch-safe, zero echo loop)
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
-#ifndef SP1_MODES_MODE3_DUBSTUDIO_MIDI_H
-#define SP1_MODES_MODE3_DUBSTUDIO_MIDI_H
+#ifndef SP1_MODES_MODE3_MIDI_CONTROLLER_H
+#define SP1_MODES_MODE3_MIDI_CONTROLLER_H
 
 #include "../hal/hal_usbd_midi1.h"
 #include "../hal/sp1_live_state.h"
@@ -109,31 +109,31 @@ typedef struct {
     uint8_t         sysex_buf[32];
     uint8_t         sysex_len;
     bool            in_sysex;
-} mode3_dubstudio_midi_t;
+} mode3_midi_controller_t;
 
-void mode3_init(mode3_dubstudio_midi_t *m, bool boot_override, hal_usbd_unit_t boot_unit);
-void mode3_set_bank(mode3_dubstudio_midi_t *m, uint8_t bank);
-void mode3_set_unit(mode3_dubstudio_midi_t *m, hal_usbd_unit_t unit, bool persist_nvs);
+void mode3_init(mode3_midi_controller_t *m, bool boot_override, hal_usbd_unit_t boot_unit);
+void mode3_set_bank(mode3_midi_controller_t *m, uint8_t bank);
+void mode3_set_unit(mode3_midi_controller_t *m, hal_usbd_unit_t unit, bool persist_nvs);
 
-const mode3_bank_map_t *mode3_get_active_bank_map(const mode3_dubstudio_midi_t *m);
+const mode3_bank_map_t *mode3_get_active_bank_map(const mode3_midi_controller_t *m);
 
-void mode3_handle_controls(mode3_dubstudio_midi_t *m,
+void mode3_handle_controls(mode3_midi_controller_t *m,
                            const button_ladder_events_t *ev,
                            const float faders_norm[4],
                            uint32_t now_ms);
 
 /* Processes an incoming unpacked 1..3 byte MIDI packet (bound CC, Note LED, SysEx Inquiry) */
-void mode3_process_rx_msg(mode3_dubstudio_midi_t *m, const uint8_t *msg, size_t len);
+void mode3_process_rx_msg(mode3_midi_controller_t *m, const uint8_t *msg, size_t len);
 
-void mode3_fill_led_view(const mode3_dubstudio_midi_t *m,
+void mode3_fill_led_view(const mode3_midi_controller_t *m,
                          const button_ladder_events_t *ev,
                          const hal_charger_status_t *chg,
                          led_mode3_view_t *out_view);
 
-void mode3_apply_ctrl_cmd(mode3_dubstudio_midi_t *m, const sp1_ctrl_cmd_t *cmd);
+void mode3_apply_ctrl_cmd(mode3_midi_controller_t *m, const sp1_ctrl_cmd_t *cmd);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* SP1_MODES_MODE3_DUBSTUDIO_MIDI_H */
+#endif /* SP1_MODES_MODE3_MIDI_CONTROLLER_H */

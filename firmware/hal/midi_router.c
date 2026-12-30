@@ -1,7 +1,7 @@
 /*
  * dub+special SP-1 Pluggable MIDI Router
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #include "midi_router.h"

@@ -1,7 +1,7 @@
 /*
- * (   (  ( dub+special )  )   ) — Shared eMMC SPSC Streaming Deck
+ * (   (  ( dub+special )  )   ) — Shared Multi-Format eMMC SPSC Streaming Deck
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #include "emmc_stream_deck.h"
@@ -14,28 +14,78 @@ void emmc_stream_deck_init(emmc_stream_deck_t *d) {
     memset(d, 0, sizeof(*d));
 }
 
-static void emmc_stream_deck_commit_slot(emmc_stream_deck_t *d, uint8_t slot) {
-    const emmc_song_info_t *song = &d->album.songs[d->song_idx];
-    emmc_stock_parse_sector_meta(d->sector_ring[slot], &d->sector_meta[slot]);
+void emmc_stream_deck_set_stem_only(emmc_stream_deck_t *d, bool stem_only) {
+    if (!d) return;
+    d->stem_only_mode = stem_only;
+}
+
+static bool song_allowed(const emmc_stream_deck_t *d, uint32_t idx) {
+    if (!d || idx >= d->album.num_songs) return false;
+    if (!d->stem_only_mode) return true;
+    return emmc_unified_song_is_4stem(&d->album.songs[idx]);
+}
+
+static uint32_t stock_song_sectors(const emmc_unified_song_t *song) {
+    return (song->stream_bytes[0] + EMMC_STOCK_SECTOR_SIZE - 1U) / EMMC_STOCK_SECTOR_SIZE;
+}
+
+static void deck_commit_stock_slot(emmc_stream_deck_t *d, uint8_t slot) {
+    const emmc_unified_song_t *song = &d->album.songs[d->song_idx];
+    uint32_t len_sec = stock_song_sectors(song);
+    emmc_stock_parse_sector_meta(d->arena.sector_ring[slot], &d->sector_meta[slot]);
     __DSB();
     d->ring_head++;
     d->next_sector_rel++;
-    if (d->next_sector_rel >= song->length_sectors) {
+    if (d->next_sector_rel >= len_sec) {
         d->next_sector_rel = 0U; /* Seamless track loop */
     }
 }
 
-static void emmc_stream_deck_read_one_sync(emmc_stream_deck_t *d) {
-    if (!d || !d->album.valid || d->album.num_songs == 0U || !hal_emmc_is_ready()) {
-        return;
+static void deck_commit_sp1f_slot(emmc_stream_deck_t *d) {
+    const emmc_unified_song_t *song = &d->album.songs[d->song_idx];
+    uint32_t total_blks = song->stream_bytes[0] / R1_SP1F_BLOCK_BYTES;
+    __DSB();
+    d->ring_head++;
+    d->next_sector_rel += EMMC_DECK_SP1F_BLOCKS_PER_SLOT;
+    if (total_blks > 0U && d->next_sector_rel >= total_blks) {
+        d->next_sector_rel = 0U;
     }
-    const emmc_song_info_t *song = &d->album.songs[d->song_idx];
-    if (song->length_sectors == 0U) return;
+}
+
+static void deck_read_one_stock_sync(emmc_stream_deck_t *d) {
+    if (!d || !d->album.valid || !d->has_playable_song || !hal_emmc_is_ready()) return;
+    const emmc_unified_song_t *song = &d->album.songs[d->song_idx];
+    uint32_t len_sec = stock_song_sectors(song);
+    if (len_sec == 0U) return;
     if ((uint32_t)(d->ring_head - d->ring_tail) < EMMC_DECK_RING_SLOTS) {
-        uint32_t lba_8k = song->offset_sector + d->next_sector_rel;
+        uint32_t base_8k = song->stream_lba512[0] / HAL_EMMC_BLOCKS_PER_8K;
+        uint32_t lba_8k = base_8k + d->next_sector_rel;
         uint8_t slot = (uint8_t)(d->ring_head & (EMMC_DECK_RING_SLOTS - 1U));
-        if (hal_emmc_read_sector8k(lba_8k, d->sector_ring[slot])) {
-            emmc_stream_deck_commit_slot(d, slot);
+        if (hal_emmc_read_sector8k(lba_8k, d->arena.sector_ring[slot])) {
+            deck_commit_stock_slot(d, slot);
+        }
+    }
+}
+
+static void deck_read_one_sp1f_sync(emmc_stream_deck_t *d) {
+    if (!d || !d->album.valid || !d->has_playable_song || !hal_emmc_is_ready()) return;
+    const emmc_unified_song_t *song = &d->album.songs[d->song_idx];
+    uint32_t total_blks = song->stream_bytes[0] / R1_SP1F_BLOCK_BYTES;
+    if (total_blks == 0U) return;
+    if ((uint32_t)(d->ring_head - d->ring_tail) < EMMC_DECK_SP1F_RING_SLOTS) {
+        uint32_t rem = total_blks - d->next_sector_rel;
+        uint32_t nblk = (rem < EMMC_DECK_SP1F_BLOCKS_PER_SLOT) ? rem : EMMC_DECK_SP1F_BLOCKS_PER_SLOT;
+        uint32_t lba = song->stream_lba512[0] + d->next_sector_rel;
+        uint8_t slot = (uint8_t)(d->ring_head % EMMC_DECK_SP1F_RING_SLOTS);
+        if (hal_emmc_read_blocks(lba, nblk, d->arena.sp1f.raw[slot])) {
+            /* Zero-pad tail blocks if final slot is shorter than 16 blocks */
+            if (nblk < EMMC_DECK_SP1F_BLOCKS_PER_SLOT) {
+                memset(d->arena.sp1f.raw[slot] + nblk * R1_SP1F_BLOCK_BYTES, 0,
+                       (EMMC_DECK_SP1F_BLOCKS_PER_SLOT - nblk) * R1_SP1F_BLOCK_BYTES);
+            }
+            d->sector_meta[slot].has_clock = false;
+            d->sector_meta[slot].tempo_raw = (uint16_t)nblk; /* track valid blocks in this slot */
+            deck_commit_sp1f_slot(d);
         }
     }
 }
@@ -50,46 +100,285 @@ void emmc_stream_deck_reset_ring(emmc_stream_deck_t *d) {
     d->ring_head = 0U;
     d->ring_tail = 0U;
     d->cur_frame = 0U;
+    d->sp1f_blk_in_slot = 0U;
     d->next_sector_rel = 0U;
+    d->played_frames = 0U;
+    d->r1_clk_acc = 0U;
+    for (uint8_t s = 0U; s < 4U; s++) {
+        uint32_t start = d->r1_str[s].audio_start;
+        d->r1_str[s].byte_pos = start;
+        d->r1_str[s].read_off = 0U;
+        d->r1_str[s].read_len = 0U;
+        d->r1_str[s].qoa_frame_rem = 0U;
+        d->r1_str[s].pcm_len = 0U;
+        d->r1_str[s].pcm_pos = 0U;
+        d->r1_str[s].qoa_slice_pos = 0U;
+        d->r1_str[s].qoa_slice_len = 0U;
+    }
     d->repriming = false;
+    memset(&d->codec_st, 0, sizeof(d->codec_st));
     memset(d->cur_stem_env, 0, sizeof(d->cur_stem_env));
     __DSB();
     __set_PRIMASK(primask);
 }
 
+void emmc_stream_deck_prepare_start_paused(emmc_stream_deck_t *d) {
+    if (!d) return;
+    d->playing = false;
+    __DSB();
+    emmc_stream_deck_reset_ring(d);
+}
+
+static void deck_load_active_meta(emmc_stream_deck_t *d, uint32_t song_idx) {
+    memset(&d->album.active_meta, 0, sizeof(d->album.active_meta));
+    if (song_idx >= d->album.num_songs) return;
+    const emmc_unified_song_t *s = &d->album.songs[song_idx];
+    uint8_t *scratch = d->arena.sector_ring[0];
+    if (s->origin == R1_SONG_ORIGIN_R1) {
+        (void)emmc_r1_index_read_song_meta(&d->album, s->origin_idx, scratch, &d->album.active_meta);
+        return;
+    }
+    if (s->origin == R1_SONG_ORIGIN_SP1F) {
+        (void)emmc_sp1f_read_song_meta(s->origin_idx, scratch, &d->album.active_meta);
+        return;
+    }
+    /* Stock Sector 0 */
+    d->album.active_meta.valid = true;
+    d->album.active_meta.codec = R1_CODEC_STOCK;
+    d->album.active_meta.stream_count = 4U;
+    d->album.active_meta.channels_per_str = 2U;
+    d->album.active_meta.bits_per_sample = 24U;
+    d->album.active_meta.sample_rate = 48000U;
+    d->album.active_meta.total_frames = s->total_frames;
+    d->album.active_meta.duration_ms = (uint32_t)(((uint64_t)s->total_frames * 1000ULL) / 48000ULL);
+    (void)emmc_stock_read_song_meta(s->origin_idx, scratch,
+                                    d->album.active_meta.artist,
+                                    d->album.active_meta.title);
+}
+
 bool emmc_stream_deck_reload_album(emmc_stream_deck_t *d) {
     if (!d) return false;
+    bool keep_stem_only = d->stem_only_mode;
     emmc_stream_deck_reset_ring(d);
     d->playing = false;
-    emmc_album_err_t err = EMMC_ALBUM_OK;
-    bool ok = emmc_stock_load_album(&d->album, d->sector_ring[0], &err);
-    emmc_stream_deck_reset_ring(d);
-    if (ok && d->album.num_songs > 0U) {
-        emmc_stream_deck_select_song(d, 0U, false);
+    d->stem_only_mode = keep_stem_only;
+    d->has_playable_song = false;
+    memset(&d->album, 0, sizeof(d->album));
+
+    uint8_t *scratch = d->arena.sector_ring[0];
+
+    /* Priority 1: Read-only community SP1F (v1..v3) auto-mount */
+    if (emmc_sp1f_probe_and_mount(&d->album, scratch)) {
+        emmc_stream_deck_reset_ring(d);
+        if (d->album.valid && d->album.num_songs > 0U) {
+            emmc_stream_deck_select_song(d, 0U, false);
+            return true;
+        }
+        return false;
     }
-    return ok;
+
+    /* Priority 2: Optional Stock Sector 0 ("ALBUM_PRESENT") */
+    uint8_t stk_n = 0U;
+    uint32_t stk_len = 0U;
+    uint32_t stk_offs[EMMC_STOCK_MAX_SONGS];
+    uint32_t stk_lens[EMMC_STOCK_MAX_SONGS];
+    emmc_album_err_t err = EMMC_ALBUM_OK;
+    if (emmc_stock_load_album_compact(&stk_n, &stk_len, stk_offs, stk_lens, scratch, &err)) {
+        d->album.has_stock_sector0 = true;
+        d->album.stock_album_len_sectors = stk_len;
+        d->album.stock_count = stk_n;
+        for (uint8_t i = 0U; i < stk_n && d->album.num_songs < EMMC_UNIFIED_MAX_SONGS; i++) {
+            emmc_unified_song_t *dst = &d->album.songs[d->album.num_songs];
+            memset(dst, 0, sizeof(*dst));
+            dst->stream_lba512[0] = stk_offs[i] * HAL_EMMC_BLOCKS_PER_8K;
+            dst->stream_bytes[0] = stk_lens[i] * EMMC_STOCK_SECTOR_SIZE;
+            dst->total_frames = stk_lens[i] * EMMC_STOCK_FRAMES_PER_SECTOR;
+            dst->sample_rate = 48000U;
+            dst->block_param = EMMC_STOCK_SECTOR_SIZE;
+            dst->codec = R1_CODEC_STOCK;
+            dst->stream_count = 4U;
+            dst->channels_per_str = 2U;
+            dst->bits_per_sample = 24U;
+            dst->origin = R1_SONG_ORIGIN_STOCK;
+            dst->origin_idx = i;
+            d->album.has_stem_songs = true;
+            d->album.num_songs++;
+        }
+        d->album.valid = (d->album.num_songs > 0U);
+    }
+
+    /* Priority 3: Append R1 16 KiB A/B superblock ("SP1R1IDX") up to 128 total songs */
+    (void)emmc_r1_index_mount_append(&d->album, scratch);
+
+    emmc_stream_deck_reset_ring(d);
+    if (d->album.valid && d->album.num_songs > 0U) {
+        /* Select first allowed track (respects Mode 2 Option B stem-only filter) */
+        for (uint32_t i = 0U; i < d->album.num_songs; i++) {
+            if (song_allowed(d, i)) {
+                emmc_stream_deck_select_song(d, i, false);
+                return true;
+            }
+        }
+        d->has_playable_song = false;
+        return true; /* album mounted, just 0 stem tracks in Mode 2 */
+    }
+    return false;
+}
+
+static bool deck_r1_read_bytes_s(emmc_stream_deck_t *d, uint8_t s, uint32_t offset, uint8_t *dst, size_t len) {
+    const emmc_unified_song_t *song = &d->album.songs[d->song_idx];
+    uint32_t base_lba = song->stream_lba512[s];
+    uint32_t start_blk = offset / 512U;
+    uint32_t in_blk = offset % 512U;
+    uint32_t rem = (uint32_t)len;
+    size_t done = 0U;
+    uint8_t tmp512[512];
+    while (rem > 0U) {
+        if (!hal_emmc_read_blocks(base_lba + start_blk, 1U, tmp512)) {
+            return false;
+        }
+        uint32_t avail = 512U - in_blk;
+        uint32_t take = (rem < avail) ? rem : avail;
+        memcpy(dst + done, tmp512 + in_blk, take);
+        done += take;
+        rem -= take;
+        start_blk++;
+        in_blk = 0U;
+    }
+    return true;
+}
+
+static bool deck_r1_init_stream(emmc_stream_deck_t *d) {
+    const emmc_unified_song_t *song = &d->album.songs[d->song_idx];
+    uint8_t nstr = (song->stream_count == 4U) ? 4U : 1U;
+    d->active_codec = song->codec;
+    d->active_stream_count = nstr;
+    d->song_frames = song->total_frames;
+    memset(d->r1_str, 0, sizeof(d->r1_str));
+
+    for (uint8_t s = 0U; s < nstr; s++) {
+        emmc_r1_str_st_t *st = &d->r1_str[s];
+        st->channels = song->channels_per_str;
+        st->bps = song->bits_per_sample;
+        st->total_bytes = song->stream_bytes[s];
+        st->blk_align = song->block_param;
+        if (st->total_bytes == 0U || song->stream_lba512[s] == 0U) {
+            return false;
+        }
+
+        if (song->codec == R1_CODEC_WAV || song->codec == R1_CODEC_IMA) {
+            uint8_t hdr[256];
+            size_t take = (st->total_bytes < sizeof(hdr)) ? st->total_bytes : sizeof(hdr);
+            if (!deck_r1_read_bytes_s(d, s, 0U, hdr, take)) return false;
+            r1_wav_info_t wi;
+            if (r1_wav_parse_header(hdr, take, &wi)) {
+                st->audio_start = wi.data_offset;
+                st->byte_pos = wi.data_offset;
+                st->channels = (uint8_t)wi.channels;
+                st->bps = (uint8_t)wi.bits_per_sample;
+                if (wi.block_align > 0U) st->blk_align = wi.block_align;
+                if (s == 0U && wi.total_frames > 0U) d->song_frames = wi.total_frames;
+            }
+            if (song->codec == R1_CODEC_IMA && (st->blk_align == 0U || st->blk_align > 2048U)) {
+                return false;
+            }
+        } else if (song->codec == R1_CODEC_QOA) {
+            uint8_t hdr8[8];
+            if (!deck_r1_read_bytes_s(d, s, 0U, hdr8, 8U)) return false;
+            r1_qoa_file_hdr_t fh;
+            if (!r1_qoa_parse_header(hdr8, &fh)) return false;
+            st->audio_start = 8U;
+            st->byte_pos = 8U;
+            if (s == 0U && fh.total_samples > 0U) d->song_frames = fh.total_samples;
+        } else if (song->codec == R1_CODEC_FLAC) {
+            size_t take = (st->total_bytes < 512U) ? st->total_bytes : 512U;
+            if (!deck_r1_read_bytes_s(d, s, 0U, d->arena.flac.bs_buf[s], take)) return false;
+            r1_flac_streaminfo_t si;
+            if (!r1_flac_parse_streaminfo(d->arena.flac.bs_buf[s], take, &si)) return false;
+            uint16_t max_bs = (nstr == 4U) ? R1_FLAC_PROFILE_A_BS : R1_FLAC_PROFILE_B_BS;
+            if (si.max_blocksize > max_bs) return false;
+            st->audio_start = si.audio_offset;
+            st->byte_pos = si.audio_offset;
+            if (s == 0U && si.total_samples > 0U) d->song_frames = si.total_samples;
+            st->channels = si.channels;
+            st->bps = si.bits_per_sample;
+            int32_t *p0 = (nstr == 4U) ? d->arena.flac.pcm4[s][0] : d->arena.flac.pcm1[0];
+            int32_t *p1 = (nstr == 4U) ? d->arena.flac.pcm4[s][1] : d->arena.flac.pcm1[1];
+            r1_flac_dec_init(&d->codec_st.flac_dec[s], &si, max_bs, 12U, p0, p1);
+        } else {
+            return false;
+        }
+    }
+    return true;
 }
 
 void emmc_stream_deck_select_song(emmc_stream_deck_t *d, uint32_t song_idx, bool auto_play) {
     if (!d || !d->album.valid || d->album.num_songs == 0U) return;
+    uint32_t idx = song_idx % d->album.num_songs;
+    if (!song_allowed(d, idx)) {
+        d->has_playable_song = false;
+        d->playing = false;
+        return;
+    }
     d->playing = false;
     __DSB();
-    d->song_idx = song_idx % d->album.num_songs;
+    d->song_idx = idx;
+    d->has_playable_song = true;
+    const emmc_unified_song_t *song = &d->album.songs[idx];
+    d->active_codec = song->codec;
+    d->active_stream_count = (song->stream_count == 4U) ? 4U : 1U;
+    d->song_frames = song->total_frames;
+    memset(d->r1_str, 0, sizeof(d->r1_str));
+
+    deck_load_active_meta(d, idx);
     emmc_stream_deck_reset_ring(d);
-    emmc_stream_deck_read_one_sync(d);
-    if (auto_play) {
-        /* Prebuffer up to 4 sectors (~28 ms) synchronously before enabling playback */
-        for (uint32_t p = 0U; p < 4U && (uint32_t)(d->ring_head - d->ring_tail) < 4U; p++) {
-            emmc_stream_deck_read_one_sync(d);
+
+    if (song->codec == R1_CODEC_STOCK) {
+        deck_read_one_stock_sync(d);
+        if (auto_play) {
+            for (uint32_t p = 0U; p < 4U && (uint32_t)(d->ring_head - d->ring_tail) < 4U; p++) {
+                deck_read_one_stock_sync(d);
+            }
+            d->playing = true;
+            __DSB();
         }
-        d->playing = true;
-        __DSB();
+    } else if (song->codec == R1_CODEC_SP1F) {
+        deck_read_one_sp1f_sync(d);
+        if (auto_play) {
+            for (uint32_t p = 0U; p < 2U && (uint32_t)(d->ring_head - d->ring_tail) < 2U; p++) {
+                deck_read_one_sp1f_sync(d);
+            }
+            d->playing = true;
+            __DSB();
+        }
+    } else {
+        if (deck_r1_init_stream(d)) {
+            d->playing = auto_play;
+            __DSB();
+        } else {
+            d->has_playable_song = false;
+        }
     }
+}
+
+bool emmc_stream_deck_step_song(emmc_stream_deck_t *d, int dir, bool auto_play) {
+    if (!d || !d->album.valid || d->album.num_songs == 0U) return false;
+    uint32_t n = d->album.num_songs;
+    for (uint32_t step = 1U; step <= n; step++) {
+        uint32_t cand = (dir >= 0)
+                            ? (d->song_idx + step) % n
+                            : (d->song_idx + n - (step % n)) % n;
+        if (song_allowed(d, cand)) {
+            emmc_stream_deck_select_song(d, cand, auto_play);
+            return true;
+        }
+    }
+    return false;
 }
 
 bool emmc_stream_deck_set_playing(emmc_stream_deck_t *d, bool play) {
     if (!d) return false;
-    if (!d->album.valid) {
+    if (!d->album.valid || !d->has_playable_song) {
         bool changed = d->playing;
         d->playing = false;
         return changed;
@@ -100,9 +389,14 @@ bool emmc_stream_deck_set_playing(emmc_stream_deck_t *d, bool play) {
             hal_emmc_async_abort();
             d->io_in_flight = false;
         }
-        /* Prebuffer up to 4 sectors (~28 ms) synchronously before starting playback */
-        for (uint32_t p = 0U; p < 4U && (uint32_t)(d->ring_head - d->ring_tail) < 4U; p++) {
-            emmc_stream_deck_read_one_sync(d);
+        if (d->active_codec == R1_CODEC_STOCK) {
+            for (uint32_t p = 0U; p < 4U && (uint32_t)(d->ring_head - d->ring_tail) < 4U; p++) {
+                deck_read_one_stock_sync(d);
+            }
+        } else if (d->active_codec == R1_CODEC_SP1F) {
+            for (uint32_t p = 0U; p < 2U && (uint32_t)(d->ring_head - d->ring_tail) < 2U; p++) {
+                deck_read_one_sp1f_sync(d);
+            }
         }
     } else {
         hal_emmc_async_abort();
@@ -115,45 +409,404 @@ bool emmc_stream_deck_set_playing(emmc_stream_deck_t *d, bool play) {
 }
 
 void emmc_stream_deck_service_io(emmc_stream_deck_t *d) {
-    if (!d || !d->album.valid || d->album.num_songs == 0U || !hal_emmc_is_ready()) {
+    if (!d || !d->album.valid || !d->has_playable_song || !hal_emmc_is_ready()) {
         return;
     }
-    const emmc_song_info_t *song = &d->album.songs[d->song_idx];
-    if (song->length_sectors == 0U) return;
+    const emmc_unified_song_t *song = &d->album.songs[d->song_idx];
 
-    if (d->io_in_flight) {
-        hal_emmc_async_status_t st = hal_emmc_read_sector8k_async_poll();
-        if (st == HAL_EMMC_ASYNC_BUSY) {
-            return;
-        }
-        d->io_in_flight = false;
-        if (st == HAL_EMMC_ASYNC_DONE) {
-            emmc_stream_deck_commit_slot(d, d->io_slot);
-        } else {
-            /* Error recovery: synchronous CMD17/CMD18 fallback */
-            if (hal_emmc_read_sector8k(d->io_lba_8k, d->sector_ring[d->io_slot])) {
-                emmc_stream_deck_commit_slot(d, d->io_slot);
+    if (song->codec == R1_CODEC_STOCK) {
+        uint32_t len_sec = stock_song_sectors(song);
+        if (len_sec == 0U) return;
+        if (d->io_in_flight) {
+            hal_emmc_async_status_t st = hal_emmc_read_sector8k_async_poll();
+            if (st == HAL_EMMC_ASYNC_BUSY) return;
+            d->io_in_flight = false;
+            if (st == HAL_EMMC_ASYNC_DONE) {
+                deck_commit_stock_slot(d, d->io_slot);
+            } else if (hal_emmc_read_sector8k(d->io_lba_8k, d->arena.sector_ring[d->io_slot])) {
+                deck_commit_stock_slot(d, d->io_slot);
             }
         }
+        if (!d->io_in_flight && (uint32_t)(d->ring_head - d->ring_tail) < EMMC_DECK_RING_SLOTS) {
+            uint32_t base_8k = song->stream_lba512[0] / HAL_EMMC_BLOCKS_PER_8K;
+            uint32_t lba_8k = base_8k + d->next_sector_rel;
+            uint8_t slot = (uint8_t)(d->ring_head & (EMMC_DECK_RING_SLOTS - 1U));
+            if (hal_emmc_read_sector8k_async_start(lba_8k, d->arena.sector_ring[slot])) {
+                d->io_in_flight = true;
+                d->io_slot = slot;
+                d->io_lba_8k = lba_8k;
+                if (hal_emmc_read_sector8k_async_poll() == HAL_EMMC_ASYNC_DONE) {
+                    d->io_in_flight = false;
+                    deck_commit_stock_slot(d, slot);
+                }
+            } else {
+                deck_read_one_stock_sync(d);
+            }
+        }
+        return;
     }
 
-    /* Lock-free SPSC producer: only main() advances ring_head.
-     * Launch at most 1 background SPIM3 async sector read per poll. */
-    if (!d->io_in_flight && (uint32_t)(d->ring_head - d->ring_tail) < EMMC_DECK_RING_SLOTS) {
-        uint32_t lba_8k = song->offset_sector + d->next_sector_rel;
-        uint8_t slot = (uint8_t)(d->ring_head & (EMMC_DECK_RING_SLOTS - 1U));
-        if (hal_emmc_read_sector8k_async_start(lba_8k, d->sector_ring[slot])) {
-            d->io_in_flight = true;
-            d->io_slot = slot;
-            d->io_lba_8k = lba_8k;
-            if (hal_emmc_read_sector8k_async_poll() == HAL_EMMC_ASYNC_DONE) {
-                d->io_in_flight = false;
-                emmc_stream_deck_commit_slot(d, slot);
-            }
-        } else {
-            emmc_stream_deck_read_one_sync(d);
+    if (song->codec == R1_CODEC_SP1F) {
+        /* SP1F: stall/retry on error — NEVER skip a block (would permanently desync pred[8]). */
+        if ((uint32_t)(d->ring_head - d->ring_tail) < EMMC_DECK_SP1F_RING_SLOTS) {
+            deck_read_one_sp1f_sync(d);
+        }
+        return;
+    }
+}
+
+static bool deck_refill_r1_bytes_s(emmc_stream_deck_t *d, uint8_t s, uint8_t *buf, size_t cap, size_t min_need) {
+    emmc_r1_str_st_t *st = &d->r1_str[s];
+    size_t avail = (size_t)st->read_len - (size_t)st->read_off;
+    if (avail >= min_need) return true;
+    if (avail > 0U && st->read_off > 0U) {
+        memmove(buf, buf + st->read_off, avail);
+    }
+    st->read_off = 0U;
+    st->read_len = (uint16_t)avail;
+    if (st->byte_pos >= st->total_bytes) {
+        /* Seamless EOF loop: reset stream position & predictors cleanly */
+        st->byte_pos = st->audio_start;
+        if (s == 0U) d->played_frames = 0U;
+        if (d->active_codec == R1_CODEC_FLAC) {
+            r1_flac_dec_reset(&d->codec_st.flac_dec[s]);
+        } else if (d->active_codec == R1_CODEC_QOA) {
+            st->qoa_frame_rem = 0U;
+            st->qoa_slice_pos = 0U;
+            st->qoa_slice_len = 0U;
+        } else if (d->active_codec == R1_CODEC_IMA) {
+            st->pcm_pos = 0U;
+            st->pcm_len = 0U;
         }
     }
+    uint32_t rem_file = st->total_bytes - st->byte_pos;
+    size_t space = cap - avail;
+    size_t take = (rem_file < space) ? rem_file : space;
+    take &= ~511U;
+    if (take == 0U && rem_file > 0U) {
+        take = (rem_file < space) ? rem_file : space;
+    }
+    if (take > 0U && deck_r1_read_bytes_s(d, s, st->byte_pos, buf + avail, take)) {
+        st->byte_pos += (uint32_t)take;
+        st->read_len = (uint16_t)(st->read_len + take);
+    }
+    return ((size_t)st->read_len - (size_t)st->read_off) > 0U;
+}
+
+static __attribute__((noinline)) bool deck_r1_read_wav_s(emmc_stream_deck_t *d, uint8_t s,
+                                                         float *out_l, float *out_r, size_t n) {
+    emmc_r1_str_st_t *st = &d->r1_str[s];
+    size_t pos = 0U;
+    while (pos < n) {
+        if (!deck_refill_r1_bytes_s(d, s, d->arena.r1_pcm.in_buf[s], 2048U, 64U)) return true;
+        size_t used = 0U;
+        size_t got = r1_wav_unpack_stereo_f32(
+            d->arena.r1_pcm.in_buf[s] + st->read_off,
+            (size_t)st->read_len - (size_t)st->read_off,
+            st->channels,
+            st->bps,
+            &out_l[pos], &out_r[pos], n - pos, &used);
+        if (got == 0U) return true;
+        st->read_off = (uint16_t)(st->read_off + used);
+        pos += got;
+    }
+    return false;
+}
+
+static __attribute__((noinline)) bool deck_r1_read_ima_s(emmc_stream_deck_t *d, uint8_t s,
+                                                         float *out_l, float *out_r, size_t n) {
+    emmc_r1_str_st_t *st = &d->r1_str[s];
+    const float inv = 1.0f / 32768.0f;
+    size_t blk_align = (st->blk_align > 0U) ? st->blk_align : 512U;
+    uint16_t ch = (st->channels == 1U) ? 1U : 2U;
+    for (size_t i = 0U; i < n; i++) {
+        if (st->pcm_pos >= st->pcm_len) {
+            if (!deck_refill_r1_bytes_s(d, s, d->arena.r1_pcm.in_buf[s], 2048U, blk_align)) return true;
+            if ((size_t)st->read_len - (size_t)st->read_off < blk_align) return true;
+            size_t got = r1_ima_decode_wav_block_i16(
+                d->arena.r1_pcm.in_buf[s] + st->read_off,
+                blk_align, ch, d->arena.r1_pcm.pcm[s], 1024U);
+            if (got == 0U) return true;
+            st->read_off = (uint16_t)(st->read_off + blk_align);
+            st->pcm_pos = 0U;
+            st->pcm_len = (uint16_t)got;
+        }
+        uint16_t p = st->pcm_pos++;
+        out_l[i] = (float)d->arena.r1_pcm.pcm[s][p * 2U + 0U] * inv;
+        out_r[i] = (float)d->arena.r1_pcm.pcm[s][p * 2U + 1U] * inv;
+    }
+    return false;
+}
+
+static __attribute__((noinline)) bool deck_r1_read_qoa_s(emmc_stream_deck_t *d, uint8_t s,
+                                                         float *out_l, float *out_r, size_t n) {
+    emmc_r1_str_st_t *st = &d->r1_str[s];
+    const float inv = 1.0f / 32768.0f;
+    uint8_t ch = (st->channels == 0U) ? 2U : st->channels;
+    uint8_t lms_base = (d->active_stream_count == 4U) ? (uint8_t)(s * 2U) : 0U;
+    uint8_t max_ch = (d->active_stream_count == 4U) ? 2U : R1_QOA_MAX_CHANNELS;
+    if (ch > max_ch) ch = max_ch;
+    for (size_t i = 0U; i < n; i++) {
+        if (st->qoa_slice_pos >= st->qoa_slice_len) {
+            if (st->qoa_frame_rem == 0U) {
+                size_t hdr_need = 8U + (size_t)ch * 16U;
+                if (!deck_refill_r1_bytes_s(d, s, d->arena.qoa.in_buf[s], 2048U, hdr_need)) return true;
+                r1_qoa_frame_hdr_t fh;
+                if (!r1_qoa_parse_frame_hdr(d->arena.qoa.in_buf[s] + st->read_off, &fh)) return true;
+                ch = (fh.channels > max_ch) ? max_ch : fh.channels;
+                st->channels = ch;
+                st->read_off = (uint16_t)(st->read_off + 8U);
+                for (uint8_t c = 0U; c < ch; c++) {
+                    r1_qoa_read_lms_state(d->arena.qoa.in_buf[s] + st->read_off,
+                                          &d->codec_st.qoa_lms[lms_base + c]);
+                    st->read_off = (uint16_t)(st->read_off + 16U);
+                }
+                st->qoa_frame_rem = fh.frame_samples;
+            }
+            size_t sl_need = (size_t)ch * 8U;
+            if (!deck_refill_r1_bytes_s(d, s, d->arena.qoa.in_buf[s], 2048U, sl_need)) return true;
+            uint16_t take = (st->qoa_frame_rem < R1_QOA_SLICE_LEN) ? st->qoa_frame_rem : R1_QOA_SLICE_LEN;
+            for (uint8_t c = 0U; c < ch; c++) {
+                r1_qoa_decode_slice(&d->codec_st.qoa_lms[lms_base + c],
+                                    d->arena.qoa.in_buf[s] + st->read_off,
+                                    take, d->arena.qoa.slice_buf[lms_base + c]);
+                st->read_off = (uint16_t)(st->read_off + 8U);
+            }
+            st->qoa_slice_pos = 0U;
+            st->qoa_slice_len = (uint8_t)take;
+            st->qoa_frame_rem = (uint16_t)(st->qoa_frame_rem - take);
+        }
+        uint8_t sp = st->qoa_slice_pos++;
+        if (ch == 1U) {
+            float v = (float)d->arena.qoa.slice_buf[lms_base][sp] * inv;
+            out_l[i] = v;
+            out_r[i] = v;
+        } else {
+            int32_t sl = 0, sr = 0;
+            for (uint8_t c = 0U; c + 1U < ch; c += 2U) {
+                sl += d->arena.qoa.slice_buf[lms_base + c][sp];
+                sr += d->arena.qoa.slice_buf[lms_base + c + 1U][sp];
+            }
+            out_l[i] = (float)sl * inv;
+            out_r[i] = (float)sr * inv;
+        }
+    }
+    return false;
+}
+
+static __attribute__((noinline)) bool deck_r1_read_flac_s(emmc_stream_deck_t *d, uint8_t s,
+                                                          float *out_l, float *out_r, size_t n) {
+    emmc_r1_str_st_t *st = &d->r1_str[s];
+    r1_flac_dec_t *fd = &d->codec_st.flac_dec[s];
+    const float inv = (st->bps == 24U) ? (1.0f / 8388608.0f) : (1.0f / 32768.0f);
+    for (size_t i = 0U; i < n; i++) {
+        if (st->pcm_pos >= st->pcm_len) {
+            if (!deck_refill_r1_bytes_s(d, s, d->arena.flac.bs_buf[s], 4096U, 1024U)) return true;
+            r1_flac_dec_set_input(fd, d->arena.flac.bs_buf[s] + st->read_off,
+                                  (size_t)st->read_len - (size_t)st->read_off);
+            r1_flac_status_t fst = r1_flac_decode_frame_sync(fd);
+            if (fst != R1_FLAC_OK) return true;
+            st->read_off = (uint16_t)(st->read_off + r1_flac_dec_bytes_consumed(fd));
+            st->pcm_pos = 0U;
+            st->pcm_len = fd->frame_frames;
+        }
+        uint16_t p = st->pcm_pos++;
+        out_l[i] = (float)fd->out_ch[0][p] * inv;
+        out_r[i] = (float)((fd->channels == 1U) ? fd->out_ch[0][p] : fd->out_ch[1][p]) * inv;
+    }
+    return false;
+}
+
+static __attribute__((noinline)) bool deck_r1_read_stream(emmc_stream_deck_t *d, uint8_t s,
+                                                          float *out_l, float *out_r, size_t n) {
+    switch (d->active_codec) {
+        case R1_CODEC_WAV:  return deck_r1_read_wav_s(d, s, out_l, out_r, n);
+        case R1_CODEC_IMA:  return deck_r1_read_ima_s(d, s, out_l, out_r, n);
+        case R1_CODEC_QOA:  return deck_r1_read_qoa_s(d, s, out_l, out_r, n);
+        case R1_CODEC_FLAC: return deck_r1_read_flac_s(d, s, out_l, out_r, n);
+        default:            return true;
+    }
+}
+
+static __attribute__((noinline)) bool deck_read_r1_unity_chunk(emmc_stream_deck_t *d, float *out_l, float *out_r, size_t n) {
+    if (d->active_stream_count != 4U) {
+        bool st = deck_r1_read_stream(d, 0U, out_l, out_r, n);
+        if (!st) {
+            d->played_frames += (uint32_t)n;
+            if (d->song_frames > 0U && d->played_frames >= d->song_frames) d->played_frames = 0U;
+        }
+        return st;
+    }
+    float tmp_l[64], tmp_r[64];
+    size_t pos = 0U;
+    while (pos < n) {
+        size_t chunk = (n - pos < 64U) ? (n - pos) : 64U;
+        dsp_zero_words(&out_l[pos], chunk * sizeof(float));
+        dsp_zero_words(&out_r[pos], chunk * sizeof(float));
+        for (uint8_t s = 0U; s < 4U; s++) {
+            if (deck_r1_read_stream(d, s, tmp_l, tmp_r, chunk)) return true;
+            float peak = 0.0f;
+            for (size_t i = 0U; i < chunk; i++) {
+                out_l[pos + i] += tmp_l[i];
+                out_r[pos + i] += tmp_r[i];
+                float al = (tmp_l[i] < 0.0f) ? -tmp_l[i] : tmp_l[i];
+                float ar = (tmp_r[i] < 0.0f) ? -tmp_r[i] : tmp_r[i];
+                if (al > peak) peak = al;
+                if (ar > peak) peak = ar;
+            }
+            int32_t env = (int32_t)(peak * 255.0f);
+            if (env > 255) env = 255;
+            d->cur_stem_env[s] = (uint8_t)env;
+        }
+        pos += chunk;
+        d->played_frames += (uint32_t)chunk;
+        if (d->song_frames > 0U && d->played_frames >= d->song_frames) d->played_frames = 0U;
+    }
+    return false;
+}
+
+static __attribute__((noinline)) bool deck_read_r1_stems_mix(
+    emmc_stream_deck_t *d,
+    size_t n,
+    float cur_vol[4],
+    const float tgt_vol[4],
+    float cur_echo_send[4],
+    const float tgt_echo_send[4],
+    float gain_alpha,
+    bool emit_clock,
+    float *dry_l, float *dry_r,
+    float *echo_l, float *echo_r,
+    bool *any_echo_out,
+    bool *out_clock_tick) {
+    const emmc_unified_song_t *song = &d->album.songs[d->song_idx];
+    bool need_e = (echo_l != NULL && echo_r != NULL);
+    bool clk_hit = false;
+    bool starved = false;
+    float tmp_l[64], tmp_r[64];
+    size_t pos = 0U;
+    while (pos < n) {
+        size_t chunk = (n - pos < 64U) ? (n - pos) : 64U;
+        for (uint8_t s = 0U; s < 4U; s++) {
+            if (deck_r1_read_stream(d, s, tmp_l, tmp_r, chunk)) {
+                starved = true;
+                goto done;
+            }
+            float peak = 0.0f;
+            float cv = cur_vol[s];
+            float tv = tgt_vol[s];
+            float ce = cur_echo_send[s];
+            float te = tgt_echo_send[s];
+            for (size_t i = 0U; i < chunk; i++) {
+                float sl = tmp_l[i];
+                float sr = tmp_r[i];
+                cv += (tv - cv) * gain_alpha;
+                dry_l[pos + i] += sl * cv;
+                dry_r[pos + i] += sr * cv;
+                if (need_e) {
+                    ce += (te - ce) * gain_alpha;
+                    echo_l[pos + i] += sl * ce;
+                    echo_r[pos + i] += sr * ce;
+                    if (ce > 1e-5f && any_echo_out) *any_echo_out = true;
+                }
+                float al = (sl < 0.0f) ? -sl : sl;
+                float ar = (sr < 0.0f) ? -sr : sr;
+                if (al > peak) peak = al;
+                if (ar > peak) peak = ar;
+            }
+            cur_vol[s] = cv;
+            if (need_e) cur_echo_send[s] = ce;
+            int32_t env = (int32_t)(peak * 255.0f);
+            if (env > 255) env = 255;
+            d->cur_stem_env[s] = (uint8_t)env;
+        }
+        if (emit_clock && song->bpm_x100 > 0U) {
+            d->r1_clk_acc += (uint32_t)song->bpm_x100 * (uint32_t)chunk;
+            while (d->r1_clk_acc >= 12000000U) {
+                d->r1_clk_acc -= 12000000U;
+                clk_hit = true;
+            }
+        }
+        pos += chunk;
+        d->played_frames += (uint32_t)chunk;
+        if (d->song_frames > 0U && d->played_frames >= d->song_frames) d->played_frames = 0U;
+    }
+done:
+    if (out_clock_tick) *out_clock_tick = clk_hit;
+    return starved;
+}
+
+static bool deck_sp1f_ensure_block(emmc_stream_deck_t *d) {
+    if (d->cur_frame != 0U) return true;
+    const emmc_unified_song_t *song = &d->album.songs[d->song_idx];
+    uint32_t total_blks = song->stream_bytes[0] / R1_SP1F_BLOCK_BYTES;
+    if ((uint32_t)(d->ring_head - d->ring_tail) == 0U) {
+#ifdef DUBSPECIAL_HOST_TEST
+        emmc_stream_deck_service_io(d);
+#endif
+    }
+    if ((uint32_t)(d->ring_head - d->ring_tail) == 0U) {
+        d->ring_starve_count++;
+        d->repriming = true;
+        return false;
+    }
+    uint8_t slot = (uint8_t)(d->ring_tail % EMMC_DECK_SP1F_RING_SLOTS);
+    const uint8_t *blk512 = d->arena.sp1f.raw[slot] + (uint32_t)d->sp1f_blk_in_slot * R1_SP1F_BLOCK_BYTES;
+    r1_ima_decode_sp1f_block_planar(blk512, d->codec_st.sp1f_st, d->arena.sp1f.pcm, d->cur_stem_env);
+    (void)total_blks;
+    return true;
+}
+
+static void deck_sp1f_advance(emmc_stream_deck_t *d, uint16_t chunk) {
+    uint8_t slot = (uint8_t)(d->ring_tail % EMMC_DECK_SP1F_RING_SLOTS);
+    uint16_t valid_blks = d->sector_meta[slot].tempo_raw;
+    if (valid_blks == 0U) valid_blks = EMMC_DECK_SP1F_BLOCKS_PER_SLOT;
+    d->cur_frame = (uint16_t)(d->cur_frame + chunk);
+    d->played_frames += chunk;
+    if (d->song_frames > 0U && d->played_frames >= d->song_frames) {
+        /* Loop boundary: reset IMA-ADPCM predictors cleanly so drop has zero DC offset */
+        d->played_frames = 0U;
+        memset(d->codec_st.sp1f_st, 0, sizeof(d->codec_st.sp1f_st));
+    }
+    if (d->cur_frame >= R1_SP1F_BLOCK_FRAMES) {
+        d->cur_frame = 0U;
+        d->sp1f_blk_in_slot++;
+        if (d->sp1f_blk_in_slot >= valid_blks) {
+            d->sp1f_blk_in_slot = 0U;
+            __DSB();
+            d->ring_tail++;
+        }
+    }
+}
+
+static __attribute__((noinline)) bool deck_read_sp1f_unity_chunk(emmc_stream_deck_t *d,
+                                                                 float *out_l,
+                                                                 float *out_r,
+                                                                 size_t n) {
+    const float inv = 1.0f / 32768.0f;
+    size_t pos = 0U;
+    bool starved = false;
+    while (pos < n) {
+        if (!deck_sp1f_ensure_block(d)) { starved = true; break; }
+        uint16_t rem = (uint16_t)(R1_SP1F_BLOCK_FRAMES - d->cur_frame);
+        uint16_t chunk = (uint16_t)((n - pos < rem) ? (n - pos) : rem);
+        for (uint16_t i = 0U; i < chunk; i++) {
+            uint16_t f = (uint16_t)(d->cur_frame + i);
+            int32_t sl = (int32_t)d->arena.sp1f.pcm[0][f] + d->arena.sp1f.pcm[2][f] +
+                         d->arena.sp1f.pcm[4][f] + d->arena.sp1f.pcm[6][f];
+            int32_t sr = (int32_t)d->arena.sp1f.pcm[1][f] + d->arena.sp1f.pcm[3][f] +
+                         d->arena.sp1f.pcm[5][f] + d->arena.sp1f.pcm[7][f];
+            out_l[pos + i] = (float)sl * inv;
+            out_r[pos + i] = (float)sr * inv;
+        }
+        deck_sp1f_advance(d, chunk);
+        pos += chunk;
+    }
+    if (pos < n) {
+        size_t rem_b = (n - pos) * sizeof(float);
+        dsp_zero_words(&out_l[pos], rem_b);
+        dsp_zero_words(&out_r[pos], rem_b);
+    }
+    return starved;
 }
 
 __attribute__((noinline)) bool emmc_stream_deck_read_unity(emmc_stream_deck_t *d,
@@ -161,6 +814,19 @@ __attribute__((noinline)) bool emmc_stream_deck_read_unity(emmc_stream_deck_t *d
                                                            float *out_r,
                                                            size_t n) {
     if (!d || !out_l || !out_r || n == 0U) return true;
+
+    if (d->active_codec == R1_CODEC_SP1F) {
+        return deck_read_sp1f_unity_chunk(d, out_l, out_r, n);
+    }
+
+    if (d->active_codec != R1_CODEC_STOCK) {
+        bool starved = deck_read_r1_unity_chunk(d, out_l, out_r, n);
+        if (starved) {
+            dsp_zero_words(out_l, n * sizeof(float));
+            dsp_zero_words(out_r, n * sizeof(float));
+        }
+        return starved;
+    }
 
     bool starved = false;
     size_t pos = 0U;
@@ -192,7 +858,7 @@ __attribute__((noinline)) bool emmc_stream_deck_read_unity(emmc_stream_deck_t *d
         uint16_t rem_sec = (uint16_t)(EMMC_STOCK_FRAMES_PER_SECTOR - d->cur_frame);
         uint16_t chunk = (uint16_t)((n - pos < rem_sec) ? (n - pos) : rem_sec);
 
-        emmc_stock_unpack_unity_mix(d->sector_ring[slot],
+        emmc_stock_unpack_unity_mix(d->arena.sector_ring[slot],
                                     d->cur_frame,
                                     chunk,
                                     &out_l[pos],
@@ -200,6 +866,10 @@ __attribute__((noinline)) bool emmc_stream_deck_read_unity(emmc_stream_deck_t *d
 
         d->cur_frame = (uint16_t)(d->cur_frame + chunk);
         pos += chunk;
+        if (d->song_frames > 0U) {
+            uint32_t next_pf = d->played_frames + chunk;
+            d->played_frames = (next_pf >= d->song_frames) ? 0U : next_pf;
+        }
         if (d->cur_frame >= EMMC_STOCK_FRAMES_PER_SECTOR) {
             d->cur_frame = 0U;
             __DSB();
@@ -212,5 +882,136 @@ __attribute__((noinline)) bool emmc_stream_deck_read_unity(emmc_stream_deck_t *d
         dsp_zero_words(&out_l[pos], rem);
         dsp_zero_words(&out_r[pos], rem);
     }
+    return starved;
+}
+
+__attribute__((noinline)) bool emmc_stream_deck_read_stems_mix(emmc_stream_deck_t *d,
+                                                               size_t n,
+                                                               float cur_vol[4],
+                                                               const float tgt_vol[4],
+                                                               float cur_echo_send[4],
+                                                               const float tgt_echo_send[4],
+                                                               float cur_rev_send[4],
+                                                               const float tgt_rev_send[4],
+                                                               float gain_alpha,
+                                                               bool emit_clock,
+                                                               float *dry_l, float *dry_r,
+                                                               float *echo_l, float *echo_r,
+                                                               bool *any_echo_out,
+                                                               bool *out_clock_tick) {
+    if (!d || !dry_l || !dry_r || n == 0U) return true;
+    bool starved = false;
+    bool clk_hit = false;
+    size_t pos = 0U;
+
+    if (d->active_codec == R1_CODEC_SP1F) {
+        const float inv = 1.0f / 32768.0f;
+        bool need_e = (echo_l != NULL && echo_r != NULL);
+        while (pos < n) {
+            if (!deck_sp1f_ensure_block(d)) { starved = true; break; }
+            uint16_t rem = (uint16_t)(R1_SP1F_BLOCK_FRAMES - d->cur_frame);
+            uint16_t chunk = (uint16_t)((n - pos < rem) ? (n - pos) : rem);
+            for (uint16_t i = 0U; i < chunk; i++) {
+                uint16_t f = (uint16_t)(d->cur_frame + i);
+                float dl = 0.0f, dr = 0.0f, el = 0.0f, er = 0.0f;
+                for (uint8_t s = 0U; s < 4U; s++) {
+                    cur_vol[s] += (tgt_vol[s] - cur_vol[s]) * gain_alpha;
+                    float sl = (float)d->arena.sp1f.pcm[s * 2U][f] * inv;
+                    float sr = (float)d->arena.sp1f.pcm[s * 2U + 1U][f] * inv;
+                    dl += sl * cur_vol[s];
+                    dr += sr * cur_vol[s];
+                    if (need_e) {
+                        cur_echo_send[s] += (tgt_echo_send[s] - cur_echo_send[s]) * gain_alpha;
+                        el += sl * cur_echo_send[s];
+                        er += sr * cur_echo_send[s];
+                        if (cur_echo_send[s] > 1e-5f) {
+                            if (any_echo_out) *any_echo_out = true;
+                        }
+                    }
+                }
+                dry_l[pos + i] += dl;
+                dry_r[pos + i] += dr;
+                if (need_e) {
+                    echo_l[pos + i] += el;
+                    echo_r[pos + i] += er;
+                }
+            }
+            deck_sp1f_advance(d, chunk);
+            pos += chunk;
+        }
+        if (out_clock_tick) *out_clock_tick = false;
+        return starved;
+    }
+
+    if (d->active_codec != R1_CODEC_STOCK) {
+        if (d->active_stream_count != 4U) {
+            if (out_clock_tick) *out_clock_tick = false;
+            return true;
+        }
+        return deck_read_r1_stems_mix(d, n, cur_vol, tgt_vol, cur_echo_send, tgt_echo_send,
+                                      gain_alpha, emit_clock, dry_l, dry_r, echo_l, echo_r,
+                                      any_echo_out, out_clock_tick);
+    }
+
+    while (pos < n) {
+#ifdef DUBSPECIAL_HOST_TEST
+        if ((uint32_t)(d->ring_head - d->ring_tail) == 0U) {
+            emmc_stream_deck_service_io(d);
+        }
+#endif
+        uint32_t avail = (uint32_t)(d->ring_head - d->ring_tail);
+        if (avail == 0U) {
+            d->ring_starve_count++;
+            d->repriming = true;
+            starved = true;
+            break;
+        }
+        if (d->repriming && avail < 2U) {
+#ifndef DUBSPECIAL_HOST_TEST
+            starved = true;
+            break;
+#endif
+        }
+        d->repriming = false;
+
+        uint8_t slot = (uint8_t)(d->ring_tail & (EMMC_DECK_RING_SLOTS - 1U));
+        const emmc_sector_meta_t *meta = &d->sector_meta[slot];
+        if (d->cur_frame == 0U) {
+            memcpy(d->cur_stem_env, meta->led_env, 4U);
+        }
+        uint16_t rem_sec = (uint16_t)(EMMC_STOCK_FRAMES_PER_SECTOR - d->cur_frame);
+        uint16_t chunk = (uint16_t)((n - pos < rem_sec) ? (n - pos) : rem_sec);
+        if (emit_clock && meta->has_clock &&
+            meta->clock_frame_offset >= d->cur_frame &&
+            meta->clock_frame_offset < (uint16_t)(d->cur_frame + chunk)) {
+            clk_hit = true;
+        }
+
+        emmc_stock_unpack_mix_block(d->arena.sector_ring[slot],
+                                    d->cur_frame,
+                                    chunk,
+                                    cur_vol, tgt_vol,
+                                    cur_echo_send, tgt_echo_send,
+                                    cur_rev_send, tgt_rev_send,
+                                    gain_alpha,
+                                    &dry_l[pos], &dry_r[pos],
+                                    echo_l ? &echo_l[pos] : NULL,
+                                    echo_r ? &echo_r[pos] : NULL,
+                                    NULL, NULL,
+                                    any_echo_out, NULL);
+
+        d->cur_frame = (uint16_t)(d->cur_frame + chunk);
+        pos += chunk;
+        if (d->song_frames > 0U) {
+            uint32_t next_pf = d->played_frames + chunk;
+            d->played_frames = (next_pf >= d->song_frames) ? 0U : next_pf;
+        }
+        if (d->cur_frame >= EMMC_STOCK_FRAMES_PER_SECTOR) {
+            d->cur_frame = 0U;
+            __DSB();
+            d->ring_tail++;
+        }
+    }
+    if (out_clock_tick) *out_clock_tick = clk_hit;
     return starved;
 }

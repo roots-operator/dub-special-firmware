@@ -2,7 +2,7 @@
  * dub+special SP-1 Board Support Package (BSP)
  * Clean-room bare-metal nRF52840 initialization & power management.
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #include "bsp_sp1.h"
@@ -215,7 +215,12 @@ void bsp_system_off(void) {
     bsp_gpio_write(SP1_PIN_CS42_RESET, false);
     bsp_gpio_write(SP1_PIN_TAS2505_RESET, false);
     bsp_gpio_write(SP1_PIN_BT_RESET, false);
+    /* Contention-free eMMC ESD-safe pin-park: RST LOW tri-states card before parking bus LOW */
     bsp_gpio_write(SP1_PIN_EMMC_RST, false);
+    bsp_delay_us(50U);
+    bsp_gpio_cfg_output(SP1_PIN_EMMC_CLK, false);
+    bsp_gpio_cfg_output(SP1_PIN_EMMC_CMD, false);
+    bsp_gpio_cfg_output(SP1_PIN_EMMC_DAT0, false);
     bsp_gpio_write(SP1_PIN_EMMC_VCCQ_EN, false);
     bsp_gpio_write(SP1_PIN_TRS_MIDI_RING, true);
     bsp_gpio_write(SP1_PIN_CHG_NCE, false);

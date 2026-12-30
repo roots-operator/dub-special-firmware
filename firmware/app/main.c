@@ -4,11 +4,11 @@
  * Boot-time mode selection (preserving native T1+T4 bootloader at 0x00000000):
  * - None / T1 / •• -> Mode 1: Dub Stem Deck + Varispeed Echo + Modal Spring + Gated Synth
  * - T2             -> Mode 2: Standalone FX & Sound Generator (Siren/Synare/Pads/Lickshot)
- * - T3             -> Mode 3: dubstudio_r4 USB-MIDI 1.0 & TRS Controller (Unit A, Ch 1)
- * - T4             -> Mode 3: dubstudio_r4 USB-MIDI 1.0 & TRS Controller (Unit B, Ch 2)
+ * - T3             -> Mode 3: USB-MIDI 1.0 & TRS Type-A Controller (Unit A, Ch 1)
+ * - T4             -> Mode 3: USB-MIDI 1.0 & TRS Type-A Controller (Unit B, Ch 2)
  * - Play           -> Mode 4: Mini 4-Way Reggae Sound-System Preamp
  *
- * Copyright (c) 2026 dub+special contributors — MPL-2.0
+ * Copyright (c) 2026 dub+special contributors — MIT
  */
 
 #include <stdbool.h>
@@ -26,6 +26,7 @@
 #include "../hal/hal_saadc.h"
 #include "../hal/hal_trs_midi.h"
 #include "../hal/hal_usbd_midi1.h"
+#include "../hal/hal_usbd_transfer.h"
 #include "../hal/hal_usbd_uac1.h"
 #include "../hal/midi_router.h"
 #include "../hal/sp1_live_state.h"
@@ -33,17 +34,18 @@
 #include "../modes/mode_dsp_rack.h"
 #include "../modes/mode1_stem_deck.h"
 #include "../modes/mode2_fx_synth.h"
-#include "../modes/mode3_dubstudio_midi.h"
+#include "../modes/mode3_midi_controller.h"
 #include "../modes/mode4_preamp.h"
 
 #include "../ui/button_ladder.h"
 #include "../ui/led_views.h"
 
 typedef union {
-    mode1_stem_deck_t      m1;
-    mode2_fx_synth_t       m2;
-    mode3_dubstudio_midi_t m3;
-    mode4_preamp_t         m4;
+    mode1_stem_deck_t       m1;
+    mode2_fx_synth_t        m2;
+    mode3_midi_controller_t m3;
+    mode4_preamp_t          m4;
+    uint8_t                 xfer[16384];
 } app_mode_arena_t;
 
 static sp1_dsp_rack_t    s_dsp;
@@ -281,11 +283,22 @@ static void app_build_live_packets(const hal_saadc_sample_t *sa,
         siren_p = m->siren_preset;
         synare_p = m->synare_preset;
         subpage = m->fx_page ? 1U : 0U;
-        live->song_idx = (m->deck.album.valid) ? (uint8_t)(m->deck.song_idx & 0xFFU) : 0xFFU;
+        live->song_idx = (m->deck.album.valid && m->deck.has_playable_song) ? (uint8_t)(m->deck.song_idx & 0xFFU) : 0xFFU;
         fxp->song_idx = live->song_idx;
+        if (m->deck.album.valid && m->deck.has_playable_song) {
+            uint32_t el = emmc_stream_deck_elapsed_seconds(&m->deck);
+            uint32_t du = emmc_stream_deck_duration_seconds(&m->deck);
+            fxp->track_elapsed_s = (el > 0xFFFFU) ? 0xFFFFU : (uint16_t)el;
+            fxp->track_duration_s = (du > 0xFFFFU) ? 0xFFFFU : (uint16_t)du;
+            fxp->track_codec_str = (uint8_t)((m->deck.active_codec & 0x0FU) |
+                                             ((m->deck.album.active_meta.stream_count & 0x0FU) << 4));
+            if (m->deck.album.has_stem_songs) fxp->track_flags |= SP1_TRACK_FLAG_HAS_STEMS;
+            if (m->deck.album.active_meta.flags & R1_SONG_FLAG_READONLY) fxp->track_flags |= SP1_TRACK_FLAG_READONLY;
+            if (m->deck.album.is_sp1f) fxp->track_flags |= SP1_TRACK_FLAG_IS_SP1F;
+        }
         fxp->echo_time_u16 = norm_to_u16(m->echo_time_norm, 1.0f);
         fxp->echo_fb_u16 = norm_to_u16((m->echo_fb - 0.15f) / (0.92f - 0.15f), 1.0f);
-        fxp->echo_wet_u16 = norm_to_u16(m->echo_wet, 1.25f);
+        fxp->echo_wet_u16 = norm_to_u16(m->echo_wet, 1.40f);
         fxp->echo_send_u16 = 1000U;
         fxp->phaser_wet_u16 = norm_to_u16(m->phaser_wet, 1.0f);
         fxp->echo_time_idx = m->echo_time_idx;
@@ -314,11 +327,26 @@ static void app_build_live_packets(const hal_saadc_sample_t *sa,
         siren_p = m->siren_preset;
         synare_p = m->synare_preset;
         subpage = m->fx_page ? 1U : 0U;
-        live->song_idx = (m->deck.album.valid) ? (uint8_t)(m->deck.song_idx & 0xFFU) : 0xFFU;
+        live->song_idx = (m->deck.album.valid && m->deck.has_playable_song) ? (uint8_t)(m->deck.song_idx & 0xFFU) : 0xFFU;
         fxp->song_idx = live->song_idx;
+        if (m->deck.album.has_stem_songs) {
+            fxp->track_flags |= SP1_TRACK_FLAG_HAS_STEMS;
+        } else {
+            fxp->track_flags |= SP1_TRACK_FLAG_NO_STEMS;
+        }
+        if (m->deck.album.valid && m->deck.has_playable_song) {
+            uint32_t el = emmc_stream_deck_elapsed_seconds(&m->deck);
+            uint32_t du = emmc_stream_deck_duration_seconds(&m->deck);
+            fxp->track_elapsed_s = (el > 0xFFFFU) ? 0xFFFFU : (uint16_t)el;
+            fxp->track_duration_s = (du > 0xFFFFU) ? 0xFFFFU : (uint16_t)du;
+            fxp->track_codec_str = (uint8_t)((m->deck.active_codec & 0x0FU) |
+                                             ((m->deck.album.active_meta.stream_count & 0x0FU) << 4));
+            if (m->deck.album.active_meta.flags & R1_SONG_FLAG_READONLY) fxp->track_flags |= SP1_TRACK_FLAG_READONLY;
+            if (m->deck.album.is_sp1f) fxp->track_flags |= SP1_TRACK_FLAG_IS_SP1F;
+        }
         fxp->echo_time_u16 = norm_to_u16(m->echo_time_norm, 1.0f);
         fxp->echo_fb_u16 = norm_to_u16(m->echo_fb_norm, 1.0f);
-        fxp->echo_wet_u16 = norm_to_u16(m->echo_wet, 1.25f);
+        fxp->echo_wet_u16 = norm_to_u16(m->echo_wet, 1.40f);
         fxp->echo_send_u16 = norm_to_u16(m->siren_echo_wet, 1.0f);
         fxp->phaser_wet_u16 = norm_to_u16(m->spring_wet, 1.0f);
         fxp->echo_time_idx = m->echo_time_idx;
@@ -345,7 +373,7 @@ static void app_build_live_packets(const hal_saadc_sample_t *sa,
         fxp->phaser_wet_u16 = norm_to_u16(m->phaser_wet, 1.0f);
         fxp->echo_style = m->echo_style & 0x03U;
     } else {
-        const mode3_dubstudio_midi_t *m = &s_mode.m3;
+        const mode3_midi_controller_t *m = &s_mode.m3;
         fx_flags |= SP1_LIVE_FX_TRS_MIDI_ON;
         fxp_flags |= SP1_FXP_FLAG_TRS_ON;
         subpage = (uint8_t)(m->bank & 0x03U);
@@ -389,6 +417,53 @@ static void enforce_power_on_hold_3s(void) {
 }
 #endif
 
+static void app_enter_transfer_mode(void) {
+    hal_cybt_a2dp_power_off();
+    hal_audio_stop();
+    hal_trs_midi_set_enabled(false);
+    if (!hal_emmc_is_ready()) {
+        (void)hal_emmc_init();
+    }
+    hal_usbd_transfer_run(s_mode.xfer, sizeof(s_mode.xfer));
+}
+
+static void app_fill_track_info_pkt(uint16_t sub_page, uint8_t out32[SP1_LIVE_PACKET_BYTES]) {
+    sp1_track_info_pkt_t pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.magic_ver = SP1_TRACK_INFO_MAGIC_VER;
+    pkt.sub_page = (uint8_t)(sub_page & 0xFFU);
+    pkt.song_idx = 0xFFU;
+
+    const emmc_stream_deck_t *d = NULL;
+    if (s_boot_choice == SP1_BOOT_MODE4) {
+        d = &s_mode.m4.deck;
+    } else if (s_boot_choice == SP1_BOOT_MODE1) {
+        d = &s_mode.m1.deck;
+    }
+    if (d && d->album.valid) {
+        pkt.song_count = d->album.num_songs;
+        if (d->has_playable_song) {
+            pkt.song_idx = (uint8_t)(d->song_idx & 0xFFU);
+            const emmc_active_track_meta_t *am = &d->album.active_meta;
+            if (sub_page == 0U) {
+                pkt.payload.meta.codec = am->codec;
+                pkt.payload.meta.stream_count = am->stream_count;
+                pkt.payload.meta.channels_per_str = am->channels_per_str;
+                pkt.payload.meta.bits_per_sample = am->bits_per_sample;
+                pkt.payload.meta.sample_rate = am->sample_rate;
+                pkt.payload.meta.duration_ms = am->duration_ms;
+                pkt.payload.meta.bpm_x100 = am->bpm_x100;
+                pkt.payload.meta.flags = am->flags;
+            } else if (sub_page == 1U) {
+                memcpy(pkt.payload.text, am->title, sizeof(pkt.payload.text));
+            } else if (sub_page == 2U) {
+                memcpy(pkt.payload.text, am->artist, sizeof(pkt.payload.text));
+            }
+        }
+    }
+    memcpy(out32, &pkt, SP1_LIVE_PACKET_BYTES);
+}
+
 int main(void) {
     /* Enable BQ24232 charging (/CE LOW) immediately before drawing peripheral current */
     hal_charger_init();
@@ -402,6 +477,9 @@ int main(void) {
     s_boot_choice = sp1_boot_select_mode();
     if (s_boot_choice == SP1_BOOT_BOOTLOADER_RESERVED) {
         s_boot_choice = SP1_BOOT_MODE4;
+    }
+    if (s_boot_choice == SP1_BOOT_TRANSFER) {
+        app_enter_transfer_mode();
     }
 
     led_views_show_boot_blocking(s_boot_choice);
@@ -659,6 +737,37 @@ int main(void) {
         {
             sp1_ctrl_cmd_t cmd;
             while (sp1_ctrl_queue_pop(&cmd)) {
+                if (cmd.cmd_id == SP1_CTRL_ENTER_TRANSFER) {
+                    if (cmd.val_u16 == SP1_TRANSFER_ENTER_MAGIC) {
+                        app_enter_transfer_mode();
+                    }
+                    continue;
+                }
+                if (cmd.cmd_id == SP1_CTRL_SELECT_FEATURE_PAGE) {
+                    if (cmd.arg0 == SP1_FEATURE_PAGE_FX) {
+                        sp1_live_state_set_feature_page(SP1_FEATURE_PAGE_FX, NULL);
+                    } else if (cmd.arg0 == SP1_FEATURE_PAGE_TRACK) {
+                        uint8_t dpkt[SP1_LIVE_PACKET_BYTES];
+                        app_fill_track_info_pkt(cmd.val_u16, dpkt);
+                        sp1_live_state_set_feature_page(SP1_FEATURE_PAGE_TRACK, dpkt);
+                    } else {
+                        uint8_t dpkt[SP1_LIVE_PACKET_BYTES];
+                        hal_diag_fill_feature_page(cmd.arg0, cmd.val_u16, dpkt);
+                        sp1_live_state_set_feature_page(cmd.arg0, dpkt);
+                    }
+                    continue;
+                }
+                if (cmd.cmd_id == SP1_CTRL_CLEAR_DIAG) {
+                    hal_diag_clear(cmd.arg0 == 1U);
+                    uint8_t cur_page = sp1_live_state_get_feature_page();
+                    if (cur_page != SP1_FEATURE_PAGE_FX) {
+                        uint8_t dpkt[SP1_LIVE_PACKET_BYTES];
+                        hal_diag_fill_feature_page(cur_page, 0U, dpkt);
+                        sp1_live_state_set_feature_page(cur_page, dpkt);
+                    }
+                    live_force_tx = true;
+                    continue;
+                }
                 if (cmd.cmd_id == SP1_CTRL_SET_MASTER_VOL) {
                     if (s_boot_choice != SP1_BOOT_MODE3_UNIT_A &&
                         s_boot_choice != SP1_BOOT_MODE3_UNIT_B) {

@@ -5,7 +5,7 @@
  * - I2S 48 kHz stereo DMA (SCK P0.12, LRCK P0.11 master from CS42L42, SDOUT P1.09)
  * - Explicit TRS-MIDI / Headphone electrical guard: hal_audio_set_hp_midi_guard(bool)
  *
- * SPDX-License-Identifier: MPL-2.0
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef HAL_AUDIO_H
