@@ -299,6 +299,7 @@ typedef struct {
     uint8_t  emmc_resp_lead_clks;
     uint8_t  emmc_data_mode; /* 0=idle 1=CMD17 2=CMD18 3=CMD8_EXT_CSD 4=CMD24 5=CMD25 */
     uint32_t emmc_cur_lba;
+    uint32_t emmc_blk_cnt;
     uint8_t  emmc_dat0_nac;
     uint8_t  emmc_dat0_start_sent;
     uint8_t  emmc_extcsd_buf[514]; /* 512 B EXT_CSD + CRC16 for bit-bang DAT0 readout */

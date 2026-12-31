@@ -45,6 +45,7 @@ static uint8_t emmc_crc7(const uint8_t *data, size_t len) {
 
 static bool s_fast_cmd_clk = false;
 static uint32_t s_spim3_freq = SPIM_FREQUENCY_M16;
+static uint32_t s_spim3_wr_freq = SPIM_FREQUENCY_M16;
 static bool s_stream_active = false;
 static uint32_t s_stream_next_lba = 0U;
 
@@ -937,6 +938,7 @@ bool hal_emmc_init(void) {
     s_emmc_info.ready = false;
     s_fast_cmd_clk = false;
     s_spim3_freq = SPIM_FREQUENCY_M16;
+    s_spim3_wr_freq = SPIM_FREQUENCY_M16;
     s_stream_active = false;
     s_strict_read_crc = false;
 
@@ -1034,6 +1036,7 @@ bool hal_emmc_init(void) {
     if (!hs_32m_ok) {
         s_spim3_freq = SPIM_FREQUENCY_M16;
     }
+    s_spim3_wr_freq = hs_32m_ok ? SPIM_FREQUENCY_M32 : SPIM_FREQUENCY_M16;
 
     hal_diag_set_emmc_status((uint8_t)(HAL_DIAG_EMMC_READY |
                                        (s_emmc_info.high_capacity ? HAL_DIAG_EMMC_HIGH_CAP : 0U)),
@@ -1064,12 +1067,16 @@ static bool emmc_wait_dat0_ready_write(uint32_t max_cycles) {
     return false;
 }
 
-static bool emmc_write_dat0_block(const uint8_t *src512) {
-    /* Reuses s_dat0_raw[0] (515 B): [0xFE lead-in][512 payload][CRC16 hi][CRC16 lo]
+static bool emmc_write_dat0_block(const uint8_t *src512,
+                                  uint16_t crc,
+                                  const uint8_t *next_src512,
+                                  uint16_t *next_crc_out) {
+    /* Reuses s_dat0_raw[0] (RAM2, 515 B): [0xFE lead-in][512 payload][CRC16 hi][CRC16 lo]
      * Do NOT send an extra 0xFF byte over SPIM3 — JEDEC requires releasing DAT0
-     * immediately after the single End bit (1) so the card can drive its CRC status token. */
+     * immediately after the single End bit (1) so the card can drive its CRC status token.
+     * Errata 198 safety: s_dat0_raw resides in RAM2 (0x20005xxx); during SPIM3 TX DMA we
+     * never touch RAM2 — only optional CRC-16 pre-calc on next_src512 (RAM8) + LUT (Flash). */
     uint8_t *tx = s_dat0_raw[0];
-    uint16_t crc = emmc_crc16_ccitt(src512, HAL_EMMC_PHYS_BLOCK_SIZE);
     tx[0] = 0xFEU; /* 7 idle 1s + 1 start bit 0 (JEDEC native 1-bit DAT0) */
     memcpy(&tx[1], src512, HAL_EMMC_PHYS_BLOCK_SIZE);
     tx[513] = (uint8_t)(crc >> 8);
@@ -1081,14 +1088,14 @@ static bool emmc_write_dat0_block(const uint8_t *src512) {
         clk_pulse_cmd();
     }
 
-    /* Drive DAT0 with SPIM3 MOSI (8 MHz conservative write clock, H0H1 drive) */
+    /* Drive DAT0 with SPIM3 MOSI (adaptive 32/16/8 MHz write clock, H0H1 drive) */
     emmc_cfg_dat0_high_drive(true);
     NRF_SPIM3->ENABLE     = 0UL;
     NRF_SPIM3->PSEL.SCK   = SP1_PIN_EMMC_CLK;
     NRF_SPIM3->PSEL.MOSI  = SP1_PIN_EMMC_DAT0;
     NRF_SPIM3->PSEL.MISO  = 0xFFFFFFFFUL;
     NRF_SPIM3->PSEL.CSN   = 0xFFFFFFFFUL;
-    NRF_SPIM3->FREQUENCY  = SPIM_FREQUENCY_M8;
+    NRF_SPIM3->FREQUENCY  = s_spim3_wr_freq;
     NRF_SPIM3->CONFIG     = 0UL;
     NRF_SPIM3->ORC        = 0xFFUL;
     NRF_SPIM3->TXD.PTR    = (uint32_t)tx;
@@ -1099,15 +1106,23 @@ static bool emmc_write_dat0_block(const uint8_t *src512) {
     NRF_SPIM3->EVENTS_STOPPED = 0UL;
     NRF_SPIM3->INTENCLR   = 0xFFFFFFFFUL;
     NRF_SPIM3->ENABLE     = 7UL;
+    __DSB();
     NRF_SPIM3->TASKS_START = 1UL;
 
     uint32_t t0 = DWT->CYCCNT;
+    /* Overlap next block's CRC-16 computation (RAM8 src + Flash LUT) with SPIM3 TX (RAM2) */
+    if (next_src512 && next_crc_out) {
+        *next_crc_out = emmc_crc16_ccitt(next_src512, HAL_EMMC_PHYS_BLOCK_SIZE);
+    }
     bool tx_ok = false;
     while ((uint32_t)(DWT->CYCCNT - t0) < 640000UL) {
         if (NRF_SPIM3->EVENTS_END != 0UL) {
             tx_ok = true;
             break;
         }
+    }
+    if (!tx_ok && NRF_SPIM3->EVENTS_END != 0UL) {
+        tx_ok = true;
     }
     if (!tx_ok) {
         NRF_SPIM3->TASKS_STOP = 1UL;
@@ -1211,20 +1226,36 @@ bool hal_emmc_write_blocks(uint32_t lba_512, uint32_t count, const void *src) {
     for (int attempt = 0; attempt < 3; attempt++) {
         uint32_t addr = s_emmc_info.high_capacity ? lba_512 : (lba_512 * 512U);
         uint32_t r1 = 0U;
+        bool used_cmd23 = false;
+        if (count > 1U && count <= 65535U && attempt == 0) {
+            uint32_t r23 = 0U;
+            if (cmd_r1(23U, count & 0xFFFFUL, &r23) && ((r23 & 0xFDF98008UL) == 0UL)) {
+                used_cmd23 = true;
+            }
+        }
         uint8_t cmd = (count == 1U) ? 24U : 25U;
         bool ok = cmd_r1(cmd, addr, &r1) && ((r1 & 0xFDF98008UL) == 0UL);
         if (ok) {
+            uint16_t cur_crc = emmc_crc16_ccitt(in, HAL_EMMC_PHYS_BLOCK_SIZE);
             for (uint32_t i = 0U; i < count; i++) {
-                if (!emmc_write_dat0_block(in + (i * HAL_EMMC_PHYS_BLOCK_SIZE))) {
+                const uint8_t *next_blk = ((i + 1U) < count)
+                                              ? (in + ((i + 1U) * HAL_EMMC_PHYS_BLOCK_SIZE))
+                                              : NULL;
+                uint16_t next_crc = 0U;
+                if (!emmc_write_dat0_block(in + (i * HAL_EMMC_PHYS_BLOCK_SIZE),
+                                           cur_crc, next_blk, &next_crc)) {
                     ok = false;
                     break;
                 }
+                cur_crc = next_crc;
             }
         }
         if (count > 1U) {
-            /* Terminate CMD25 via CMD12 (STOP_TRANSMISSION) on CMD line (NOT SPI 0xFD) */
-            (void)cmd_r1(12U, 0UL, &r1);
-            (void)emmc_wait_dat0_ready_write(20000000UL);
+            if (!used_cmd23 || !ok) {
+                /* Open-ended CMD25 (or aborted CMD23 burst): terminate via CMD12 on CMD line */
+                (void)cmd_r1(12U, 0UL, &r1);
+                (void)emmc_wait_dat0_ready_write(20000000UL);
+            }
             for (int i = 0; i < 8; i++) {
                 clk_pulse_cmd();
             }
@@ -1248,6 +1279,14 @@ bool hal_emmc_write_blocks(uint32_t lba_512, uint32_t count, const void *src) {
         }
         if (rb_match) {
             return true;
+        }
+        /* Adaptive write-clock downshift on CRC/write retry: 32 MHz -> 16 MHz -> 8 MHz */
+        if (s_spim3_wr_freq == SPIM_FREQUENCY_M32) {
+            s_spim3_wr_freq = SPIM_FREQUENCY_M16;
+            hal_diag_log("EMMC WR 16M");
+        } else if (s_spim3_wr_freq == SPIM_FREQUENCY_M16) {
+            s_spim3_wr_freq = SPIM_FREQUENCY_M8;
+            hal_diag_log("EMMC WR 8M");
         }
         hal_diag_inc_emmc_stat(false, false, true);
     }

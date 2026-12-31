@@ -45,7 +45,7 @@ typedef union {
     mode2_fx_synth_t        m2;
     mode3_midi_controller_t m3;
     mode4_preamp_t          m4;
-    uint8_t                 xfer[16384];
+    uint8_t                 xfer[65536];
 } app_mode_arena_t;
 
 static sp1_dsp_rack_t    s_dsp;

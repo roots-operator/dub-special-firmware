@@ -41,8 +41,44 @@ extern "C" {
 #define MSC_CSW_PHASE_ERROR          0x02U
 
 #define MSC_VIRTUAL_TOTAL_BLOCKS     32768U /* 16 MiB FAT16 Virtual RO drive */
-#define MSC_WRITE_COALESCE_MAX_BLKS  32U    /* 16,384 B in staging_16k */
+#define MSC_WRITE_COALESCE_MAX_BLKS  128U   /* Up to 65,536 B in s_mode.xfer (capped by staging_cap) */
 #define MSC_WRITE_IDLE_FLUSH_MS      250U
+#define MSC_PP_SLOT_BLKS             64U
+#define MSC_PP_SLOT_BYTES            (MSC_PP_SLOT_BLKS * 512U) /* 32,768 B per ping-pong slot */
+
+typedef enum {
+    MSC_PP_FREE = 0,
+    MSC_PP_FILLING,
+    MSC_PP_READY,
+    MSC_PP_WRITING
+} msc_pp_slot_state_t;
+
+typedef struct {
+    uint8_t          *buf[2];
+    volatile uint8_t  state[2];
+    uint32_t          lba[2];
+    volatile uint32_t bytes[2];
+    volatile bool     active;
+    volatile bool     paused;
+    volatile bool     fallback;
+    volatile uint8_t  fill_slot;
+    volatile uint8_t  flush_head;
+    volatile uint32_t cur_lba;
+    volatile uint32_t rem_bytes;
+    volatile uint32_t done_bytes;
+    uint32_t          last_rx_ms;
+    bool              deferred_err;
+} msc_pp_wr_t;
+
+typedef struct {
+    volatile bool               active;
+    const uint8_t * volatile    cur_ptr;
+    volatile uint32_t           cur_off;
+    volatile uint32_t           cur_len;
+    volatile bool               next_ready;
+    const uint8_t * volatile    next_ptr;
+    volatile uint32_t           next_len;
+} msc_pp_rd_t;
 
 typedef enum {
     MSC_PHASE_CBW = 0,
@@ -153,6 +189,15 @@ void msc_scsi_on_bus_reset(msc_scsi_t *st);
 bool msc_scsi_clear_halt(msc_scsi_t *st, uint8_t ep_addr);
 bool msc_scsi_set_halt(msc_scsi_t *st, uint8_t ep_addr);
 bool msc_scsi_is_halted(const msc_scsi_t *st, uint8_t ep_addr);
+
+/* Phase 2: 2 x 32 KB Ping-Pong Overlap & ISR Bulk Streaming helpers (exported for Host C tests) */
+void msc_pp_wr_init(msc_pp_wr_t *pp, uint8_t *staging_64k);
+bool msc_pp_wr_isr_rx(msc_pp_wr_t *pp, const uint8_t *pkt, uint16_t amt);
+void msc_pp_wr_finish_slot(msc_pp_wr_t *pp, uint8_t wr_slot, bool write_ok);
+bool msc_pp_wr_flush_all(msc_pp_wr_t *pp);
+
+void msc_pp_rd_init(msc_pp_rd_t *rd);
+uint16_t msc_pp_rd_isr_next(msc_pp_rd_t *rd, uint8_t dst64[64]);
 
 #ifdef __cplusplus
 }

@@ -232,16 +232,28 @@ static void msc_write_lfn_entry(uint8_t *dst,
     }
 }
 
-static bool msc_write_zero_blocks(uint8_t *zero16k, uint32_t lba_start, uint32_t count) {
-    memset(zero16k, 0, 16384U);
+static inline uint32_t msc_max_coalesce_blks(size_t staging_cap) {
+    uint32_t max_b = (uint32_t)(staging_cap / 512U);
+    if (max_b > MSC_WRITE_COALESCE_MAX_BLKS) {
+        max_b = MSC_WRITE_COALESCE_MAX_BLKS;
+    }
+    return max_b;
+}
+
+static bool msc_write_zero_blocks(uint8_t *zero_buf, size_t zero_cap, uint32_t lba_start, uint32_t count) {
+    uint32_t max_blks = msc_max_coalesce_blks(zero_cap);
+    if (max_blks == 0U) {
+        return false;
+    }
+    memset(zero_buf, 0, (size_t)max_blks * 512U);
     uint32_t done = 0U;
     while (done < count) {
         bsp_wdt_feed();
         uint32_t chunk = count - done;
-        if (chunk > MSC_WRITE_COALESCE_MAX_BLKS) {
-            chunk = MSC_WRITE_COALESCE_MAX_BLKS;
+        if (chunk > max_blks) {
+            chunk = max_blks;
         }
-        if (!hal_emmc_write_blocks(lba_start + done, chunk, zero16k)) {
+        if (!hal_emmc_write_blocks(lba_start + done, chunk, zero_buf)) {
             return false;
         }
         done += chunk;
@@ -319,7 +331,7 @@ bool msc_mkfs_fat32(uint8_t *staging_16k,
     }
 
     /* 2. Zero all 32 reserved sectors [part_lba .. part_lba + 31] */
-    if (!msc_write_zero_blocks(staging_16k, part_lba, rsvd_secs)) {
+    if (!msc_write_zero_blocks(staging_16k, staging_cap, part_lba, rsvd_secs)) {
         goto done;
     }
 
@@ -368,16 +380,17 @@ bool msc_mkfs_fat32(uint8_t *staging_16k,
         goto done;
     }
 
-    /* 4. Zero FAT1 + FAT2 in 16 KB (32-block) CMD25 bursts */
+    /* 4. Zero FAT1 + FAT2 in up-to-64 KB (128-block) CMD25 bursts */
     const uint32_t fat1_lba = part_lba + rsvd_secs;
     const uint32_t fat2_lba = fat1_lba + fat_sz32;
     const uint32_t total_fat_secs = fat_sz32 * num_fats;
-    memset(staging_16k, 0, 16384U);
+    const uint32_t fat_max_blks = msc_max_coalesce_blks(staging_cap);
+    memset(staging_16k, 0, (size_t)fat_max_blks * 512U);
     for (uint32_t done_secs = 0U; done_secs < total_fat_secs; ) {
         bsp_wdt_feed();
         uint32_t chunk = total_fat_secs - done_secs;
-        if (chunk > MSC_WRITE_COALESCE_MAX_BLKS) {
-            chunk = MSC_WRITE_COALESCE_MAX_BLKS;
+        if (chunk > fat_max_blks) {
+            chunk = fat_max_blks;
         }
         if (!hal_emmc_write_blocks(fat1_lba + done_secs, chunk, staging_16k)) {
             goto done;
@@ -406,7 +419,7 @@ bool msc_mkfs_fat32(uint8_t *staging_16k,
     const uint32_t clus2_lba = data_lba;
     const uint32_t clus3_lba = data_lba + (uint32_t)spc;
     const uint32_t clus4_lba = data_lba + (2U * (uint32_t)spc);
-    if (!msc_write_zero_blocks(staging_16k, clus2_lba, 3U * (uint32_t)spc)) {
+    if (!msc_write_zero_blocks(staging_16k, staging_cap, clus2_lba, 3U * (uint32_t)spc)) {
         goto done;
     }
 
@@ -711,6 +724,9 @@ void msc_scsi_tick_idle(msc_scsi_t *st, uint32_t now_ms) {
     if ((uint32_t)(now_ms - st->wr_last_ms) >= MSC_WRITE_IDLE_FLUSH_MS) {
         if (!msc_scsi_flush_write_cache(st)) {
             msc_set_sense(st, 0x03U, 0x0CU, 0x00U);
+        } else if (!st->virtual_ro) {
+            /* Commit eMMC volatile write cache (EXT_CSD[33]) before LED 1 turns calm solid */
+            (void)hal_emmc_flush_cache();
         }
     }
 }
@@ -1136,10 +1152,11 @@ void msc_scsi_handle_cbw(msc_scsi_t *st,
                 st->phase = MSC_PHASE_STALL_OUT;
                 break;
             }
-            /* Coalesce sequential blocks in staging_16k; flush if non-contiguous or full */
+            /* Coalesce sequential blocks in staging (up to 64 KB); flush if non-contiguous or full */
+            uint32_t wr_max_blks = msc_max_coalesce_blks(st->staging_cap);
             if (st->wr_dirty &&
                 ((st->wr_start_lba + st->wr_blk_cnt) != lba ||
-                 st->wr_blk_cnt >= MSC_WRITE_COALESCE_MAX_BLKS)) {
+                 st->wr_blk_cnt >= wr_max_blks)) {
                 if (!msc_scsi_flush_write_cache(st)) {
                     msc_set_sense(st, 0x03U, 0x0CU, 0x00U);
                     msc_prepare_csw_data(st, MSC_CSW_FAILED, dL);
@@ -1183,15 +1200,16 @@ bool msc_scsi_feed_data_out(msc_scsi_t *st,
         return false;
     }
     size_t off = 0U;
+    uint32_t wr_max_blks = msc_max_coalesce_blks(st->staging_cap);
     while (off < pkt_len && st->xfer_bytes_done < st->xfer_dev_len) {
-        if (!st->staging || st->staging_cap < 16384U) {
+        if (!st->staging || wr_max_blks < 32U) {
             msc_set_sense(st, 0x03U, 0x0CU, 0x00U);
             msc_prepare_csw_data(st, MSC_CSW_FAILED, st->cbw_data_len - st->xfer_bytes_done);
             st->ep_out_halted = true;
             st->phase = MSC_PHASE_STALL_OUT;
             return true;
         }
-        if (st->wr_blk_cnt >= MSC_WRITE_COALESCE_MAX_BLKS) {
+        if (st->wr_blk_cnt >= wr_max_blks) {
             if (!msc_scsi_flush_write_cache(st)) {
                 msc_set_sense(st, 0x03U, 0x0CU, 0x00U);
                 msc_prepare_csw_data(st, MSC_CSW_FAILED, st->cbw_data_len - st->xfer_bytes_done);
@@ -1227,7 +1245,7 @@ bool msc_scsi_feed_data_out(msc_scsi_t *st,
             if (st->xfer_blocks_rem > 0U) {
                 st->xfer_blocks_rem--;
             }
-            if (st->wr_blk_cnt >= MSC_WRITE_COALESCE_MAX_BLKS) {
+            if (st->wr_blk_cnt >= wr_max_blks) {
                 if (!msc_scsi_flush_write_cache(st)) {
                     msc_set_sense(st, 0x03U, 0x0CU, 0x00U);
                     msc_prepare_csw_data(st, MSC_CSW_FAILED, st->cbw_data_len - st->xfer_bytes_done);
@@ -1334,6 +1352,140 @@ bool msc_scsi_build_csw(msc_scsi_t *st, uint8_t out13[MSC_CSW_LEN]) {
 }
 
 /* =========================================================================
+ * Phase 2: 2 x 32 KB Ping-Pong Write/Read Overlap Helpers
+ * ========================================================================= */
+void msc_pp_wr_init(msc_pp_wr_t *pp, uint8_t *staging_64k) {
+    if (!pp) return;
+    memset(pp, 0, sizeof(*pp));
+    if (staging_64k) {
+        pp->buf[0] = staging_64k;
+        pp->buf[1] = staging_64k + MSC_PP_SLOT_BYTES;
+    }
+}
+
+bool msc_pp_wr_isr_rx(msc_pp_wr_t *pp, const uint8_t *pkt, uint16_t amt) {
+    if (!pp || !pp->active || !pkt) {
+        return false;
+    }
+    uint8_t fs = pp->fill_slot & 1U;
+    uint32_t pos = pp->bytes[fs];
+    if (pp->state[fs] != MSC_PP_FILLING ||
+        !pp->buf[fs] ||
+        amt == 0U ||
+        amt > pp->rem_bytes ||
+        (uint32_t)amt > (MSC_PP_SLOT_BYTES - pos)) {
+        pp->active = false;
+        pp->fallback = true;
+        return false;
+    }
+    memcpy(pp->buf[fs] + pos, pkt, amt);
+    pos += (uint32_t)amt;
+    pp->bytes[fs] = pos;
+    pp->rem_bytes -= (uint32_t)amt;
+    pp->done_bytes += (uint32_t)amt;
+
+    if (pp->rem_bytes == 0U) {
+        if (pos == MSC_PP_SLOT_BYTES) {
+            pp->state[fs] = MSC_PP_READY;
+        }
+        pp->active = false;
+        pp->paused = true; /* Hold next CBW in USBD FIFO until main() emits CSW */
+    } else if (pos == MSC_PP_SLOT_BYTES) {
+        pp->state[fs] = MSC_PP_READY;
+        uint8_t ns = (uint8_t)(fs ^ 1U);
+        pp->cur_lba += MSC_PP_SLOT_BLKS;
+        pp->fill_slot = ns;
+        if (pp->state[ns] == MSC_PP_FREE) {
+            pp->lba[ns] = pp->cur_lba;
+            pp->bytes[ns] = 0U;
+            pp->state[ns] = MSC_PP_FILLING;
+        } else {
+            pp->paused = true; /* Both slots busy; hardware NAKs until finish_slot(ns) */
+        }
+    }
+    return true;
+}
+
+void msc_pp_wr_finish_slot(msc_pp_wr_t *pp, uint8_t wr_slot, bool write_ok) {
+    if (!pp) return;
+    wr_slot &= 1U;
+    if (!write_ok) {
+        pp->deferred_err = true;
+    }
+    pp->state[wr_slot] = MSC_PP_FREE;
+    pp->bytes[wr_slot] = 0U;
+    pp->flush_head = (uint8_t)(wr_slot ^ 1U);
+
+    if (pp->active && pp->paused && pp->fill_slot == wr_slot) {
+        pp->lba[wr_slot] = pp->cur_lba;
+        pp->bytes[wr_slot] = 0U;
+        pp->state[wr_slot] = MSC_PP_FILLING;
+        pp->paused = false;
+    }
+}
+
+bool msc_pp_wr_flush_all(msc_pp_wr_t *pp) {
+    if (!pp) return true;
+    for (uint8_t i = 0U; i < 2U; i++) {
+        if (pp->state[i] == MSC_PP_FILLING) {
+            if (pp->bytes[i] > 0U) {
+                pp->state[i] = MSC_PP_READY;
+            } else {
+                pp->state[i] = MSC_PP_FREE;
+            }
+        }
+    }
+    for (uint8_t iter = 0U; iter < 2U; iter++) {
+        uint8_t h = pp->flush_head & 1U;
+        if (pp->state[h] != MSC_PP_READY) {
+            uint8_t alt = (uint8_t)(h ^ 1U);
+            if (pp->state[alt] == MSC_PP_READY) {
+                h = alt;
+                pp->flush_head = h;
+            } else {
+                break;
+            }
+        }
+        uint32_t nb = pp->bytes[h];
+        uint32_t nblk = nb / 512U;
+        bool wok = true;
+        if (nblk > 0U && pp->buf[h] != NULL && (nb % 512U) == 0U) {
+            pp->state[h] = MSC_PP_WRITING;
+            wok = hal_emmc_write_blocks(pp->lba[h], nblk, pp->buf[h]);
+        }
+        msc_pp_wr_finish_slot(pp, h, wok);
+    }
+    return !pp->deferred_err;
+}
+
+void msc_pp_rd_init(msc_pp_rd_t *rd) {
+    if (!rd) return;
+    memset(rd, 0, sizeof(*rd));
+}
+
+uint16_t msc_pp_rd_isr_next(msc_pp_rd_t *rd, uint8_t dst64[64]) {
+    if (!rd || !dst64 || !rd->active) {
+        return 0U;
+    }
+    if (rd->cur_off >= rd->cur_len) {
+        if (rd->next_ready && rd->next_ptr != NULL && rd->next_len > 0U) {
+            rd->cur_ptr = rd->next_ptr;
+            rd->cur_len = rd->next_len;
+            rd->cur_off = 0U;
+            rd->next_ready = false;
+        } else {
+            rd->active = false;
+            return 0U;
+        }
+    }
+    uint32_t rem = rd->cur_len - rd->cur_off;
+    uint16_t chunk = (rem > 64U) ? 64U : (uint16_t)rem;
+    memcpy(dst64, rd->cur_ptr + rd->cur_off, chunk);
+    rd->cur_off += (uint32_t)chunk;
+    return chunk;
+}
+
+/* =========================================================================
  * nRF52840 USBD EasyDMA & Hardware Lifecycle
  * ========================================================================= */
 static volatile bool s_msc_active = false;
@@ -1382,6 +1534,10 @@ static volatile bool     s_msc_bot_reset_pending = false;
 static volatile bool     s_msc_ep3_in_halted = false;
 static volatile bool     s_msc_ep3_out_halted = false;
 static volatile uint8_t  s_msc_clear_halt_mask = 0U;
+
+/* Phase 2 ping-pong ISR state (in RAM3 .bss, isolated from RAM2 s_dat0_raw for Errata 198) */
+static msc_pp_wr_t       s_pp_wr;
+static msc_pp_rd_t       s_pp_rd;
 
 static inline void msc_errata_171_187_pre(void) {
     *(volatile uint32_t *)0x4006EC00UL = 0x00009375UL;
@@ -1438,7 +1594,7 @@ static void msc_pump_dma(void) {
     if (s_msc_dma_mask != 0UL) {
         return;
     }
-    if (s_msc_ep3_out_pending && s_msc_configured && !s_msc_rx_ready) {
+    if (s_msc_ep3_out_pending && s_msc_configured && !s_msc_rx_ready && !s_pp_wr.paused) {
         uint16_t sz = s_msc_ep3_out_sz;
         s_msc_ep3_out_pending = false;
         if (sz == 0U) {
@@ -1515,6 +1671,11 @@ static void msc_handle_ep0_setup(void) {
             s_msc_ep3_out_pending = false;
             s_msc_rx_ready = false;
             s_msc_rx_need_rearm = false;
+            s_pp_wr.active = false;
+            s_pp_wr.paused = false;
+            s_pp_wr.fallback = false;
+            s_pp_rd.active = false;
+            s_pp_rd.next_ready = false;
             s_msc_dma_mask &= ~(MSC_DMA_EP3IN | MSC_DMA_EP3OUT);
             if (s_msc_dma_mask == 0UL) {
                 *(volatile uint32_t *)0x40027C1CUL = 0x00000000UL;
@@ -1576,6 +1737,9 @@ static void msc_handle_ep0_setup(void) {
                             s_msc_ep3_out_pending = false;
                             s_msc_rx_ready = false;
                             s_msc_rx_need_rearm = false;
+                            s_pp_wr.active = false;
+                            s_pp_wr.paused = false;
+                            s_pp_wr.fallback = false;
                             NRF_USBD->SIZE_EPOUT[MSC_EP_BULK_IDX] = 0UL;
                             s_msc_clear_halt_mask |= 0x01U;
                         } else {
@@ -1583,6 +1747,8 @@ static void msc_handle_ep0_setup(void) {
                             s_msc_ep3_in_halted = false;
                             s_msc_ep3_in_busy = false;
                             s_msc_ep3_in_pending = false;
+                            s_pp_rd.active = false;
+                            s_pp_rd.next_ready = false;
                             s_msc_clear_halt_mask |= 0x02U;
                         }
                     }
@@ -1650,6 +1816,11 @@ static void msc_handle_ep0_setup(void) {
                 s_msc_ep3_out_pending = false;
                 s_msc_rx_ready = false;
                 s_msc_rx_need_rearm = false;
+                s_pp_wr.active = false;
+                s_pp_wr.paused = false;
+                s_pp_wr.fallback = false;
+                s_pp_rd.active = false;
+                s_pp_rd.next_ready = false;
                 s_msc_clear_halt_mask = 0U;
                 s_msc_configured = true;
                 NRF_USBD->SIZE_EPOUT[MSC_EP_BULK_IDX] = 0UL;
@@ -1660,6 +1831,11 @@ static void msc_handle_ep0_setup(void) {
                 s_msc_ep3_out_pending = false;
                 s_msc_rx_ready = false;
                 s_msc_rx_need_rearm = false;
+                s_pp_wr.active = false;
+                s_pp_wr.paused = false;
+                s_pp_wr.fallback = false;
+                s_pp_rd.active = false;
+                s_pp_rd.next_ready = false;
                 s_msc_dma_mask = 0UL;
                 *(volatile uint32_t *)0x40027C1CUL = 0x00000000UL;
                 NRF_USBD->EPINEN  = (1UL << 0);
@@ -1699,6 +1875,11 @@ void hal_usbd_msc_irq_handler(void) {
         s_msc_ep3_out_pending = false;
         s_msc_rx_ready = false;
         s_msc_rx_need_rearm = false;
+        s_pp_wr.active = false;
+        s_pp_wr.paused = false;
+        s_pp_wr.fallback = false;
+        s_pp_rd.active = false;
+        s_pp_rd.next_ready = false;
         s_msc_bot_need_reset_recovery = false;
         s_msc_bot_reset_pending = false;
         s_msc_ep3_in_halted = false;
@@ -1761,14 +1942,19 @@ void hal_usbd_msc_irq_handler(void) {
         msc_dma_end(MSC_DMA_EP3OUT);
         uint32_t amt = NRF_USBD->EPOUT[MSC_EP_BULK_IDX].AMOUNT;
         if (amt > sizeof(s_msc_ep3_rx_dma)) amt = sizeof(s_msc_ep3_rx_dma);
-        s_msc_rx_len = (uint16_t)amt;
-        s_msc_rx_ready = true;
         /* Per nRF52840 PS §6.35.7, ENDEPOUT[3] automatically re-arms EP3 OUT
          * to accept at most one next packet into the USBD hardware FIFO while
          * NAKing any further OUT packets until the next STARTEPOUT[3] finishes.
          * Never write SIZE_EPOUT[3] = 0 after a non-zero DMA packet, or the
          * incoming packet N+2 overwrites bytes 0..2 of packet N+1 in the FIFO! */
-        msc_pump_dma();
+        if (s_pp_wr.active && s_msc_configured &&
+            msc_pp_wr_isr_rx(&s_pp_wr, s_msc_ep3_rx_dma, (uint16_t)amt)) {
+            msc_pump_dma();
+        } else {
+            s_msc_rx_len = (uint16_t)amt;
+            s_msc_rx_ready = true;
+            msc_pump_dma();
+        }
     }
 
     if (NRF_USBD->EVENTS_EPDATA != 0UL) {
@@ -1777,6 +1963,13 @@ void hal_usbd_msc_irq_handler(void) {
         NRF_USBD->EPDATASTATUS = st;
         if ((st & (1UL << MSC_EP_BULK_IDX)) != 0UL) {
             s_msc_ep3_in_busy = false;
+            if (s_pp_rd.active && s_msc_configured && !s_msc_ep3_in_halted) {
+                uint16_t n = msc_pp_rd_isr_next(&s_pp_rd, s_msc_ep3_tx_dma);
+                if (n > 0U) {
+                    s_msc_ep3_in_len = n;
+                    s_msc_ep3_in_pending = true;
+                }
+            }
         }
         if ((st & (1UL << (16U + MSC_EP_BULK_IDX))) != 0UL) {
             uint32_t sz = NRF_USBD->SIZE_EPOUT[MSC_EP_BULK_IDX];
@@ -2010,10 +2203,20 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
     hal_emmc_set_strict_read_crc(true);
 
     bool is_fat32 = (staging_16k && staging_cap >= 512U) ? msc_probe_fat32_volume(staging_16k) : false;
+    /* Phase 1B: Enable volatile eMMC write cache (EXT_CSD[33] = 1) for RW FAT32 speed;
+     * flushed on 250 ms idle, SYNCHRONIZE CACHE, START STOP UNIT, 3s ••, DFU, & battery VBUS unplug.
+     * NEVER touches OTP EXT_CSD[167]. */
+    bool msc_wr_cache_on = is_fat32 ? hal_emmc_set_write_cache(true) : false;
 
     msc_format_serial();
     msc_scsi_t scsi;
     msc_scsi_init(&scsi, staging_16k, staging_cap, !is_fat32, s_msc_serial);
+
+    const bool use_pp = (staging_16k != NULL && staging_cap >= (2U * MSC_PP_SLOT_BYTES));
+    if (use_pp) {
+        msc_pp_wr_init(&s_pp_wr, staging_16k);
+        msc_pp_rd_init(&s_pp_rd);
+    }
 
     s_msc_usbd_enabled = false;
     s_msc_configured = false;
@@ -2040,6 +2243,7 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
     uint32_t last_saadc_ms = 0U;
     uint32_t last_led_ms = 0U;
     uint32_t last_write_ms = 0U;
+    uint32_t last_usb_ms = bsp_millis();
     bool pwr_off_requested = false;
     bool unplug_exit = false;
 
@@ -2113,8 +2317,15 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
                         dfu_holding = true;
                         dfu_press_ms = now;
                     } else if ((uint32_t)(now - dfu_press_ms) >= 1200U) {
+                        if (use_pp) {
+                            (void)msc_pp_wr_flush_all(&s_pp_wr);
+                        }
                         (void)msc_scsi_flush_write_cache(&scsi);
                         (void)hal_emmc_flush_cache();
+                        if (msc_wr_cache_on) {
+                            (void)hal_emmc_set_write_cache(false);
+                            msc_wr_cache_on = false;
+                        }
                         hal_emmc_set_strict_read_crc(false);
                         hal_emmc_deinit();
                         NRF_USBD->USBPULLUP = 0UL;
@@ -2142,11 +2353,17 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
                             fmt_err_until = now + 800U;
                         } else {
                             /* Disconnect gently while formatting so host doesn't time out CBWs */
+                            if (use_pp) {
+                                (void)msc_pp_wr_flush_all(&s_pp_wr);
+                                msc_pp_wr_init(&s_pp_wr, staging_16k);
+                                msc_pp_rd_init(&s_pp_rd);
+                            }
                             if (s_msc_usbd_enabled) {
                                 NRF_USBD->USBPULLUP = 0UL;
                             }
                             bool fmt_ok = msc_mkfs_fat32(staging_16k, staging_cap, msc_fmt_progress_cb, NULL);
                             if (fmt_ok) {
+                                msc_wr_cache_on = hal_emmc_set_write_cache(true);
                                 msc_scsi_set_rw_fat32(&scsi, hal_emmc_info()->total_blocks_512, true);
                                 /* Hold USBPULLUP=0 >= 500 ms SE0 before re-enumerating as DUBSPECIAL */
                                 msc_usbd_disconnect_dwell(500U);
@@ -2159,6 +2376,11 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
                                     s_msc_ep3_out_pending = false;
                                     s_msc_rx_ready = false;
                                     s_msc_rx_need_rearm = false;
+                                    s_pp_wr.active = false;
+                                    s_pp_wr.paused = false;
+                                    s_pp_wr.fallback = false;
+                                    s_pp_rd.active = false;
+                                    s_pp_rd.next_ready = false;
                                     s_msc_bot_need_reset_recovery = false;
                                     s_msc_ep3_in_halted = false;
                                     s_msc_ep3_out_halted = false;
@@ -2183,11 +2405,36 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
             fmt_held_ms = (uint32_t)(now - fmt_press_ms);
         }
 
-        /* 250 ms idle write-coalescing flush */
+        /* Idle write-coalescing flush (ping-pong fast-flush at >= 2 ms, full cache commit at >= 250 ms) */
+        if (use_pp && !s_pp_wr.active) {
+            uint8_t fh = s_pp_wr.flush_head & 1U;
+            if (s_pp_wr.state[fh] == MSC_PP_READY &&
+                (uint32_t)(now - s_pp_wr.last_rx_ms) >= 2U) {
+                uint32_t nb = s_pp_wr.bytes[fh];
+                uint32_t nblk = nb / 512U;
+                bool wok = true;
+                if (nblk > 0U && s_pp_wr.buf[fh] != NULL && (nb % 512U) == 0U) {
+                    s_pp_wr.state[fh] = MSC_PP_WRITING;
+                    wok = hal_emmc_write_blocks(s_pp_wr.lba[fh], nblk, s_pp_wr.buf[fh]);
+                }
+                uint32_t pm_f = __get_PRIMASK();
+                __disable_irq();
+                msc_pp_wr_finish_slot(&s_pp_wr, fh, wok);
+                __set_PRIMASK(pm_f);
+            } else if ((s_pp_wr.state[0] != MSC_PP_FREE || s_pp_wr.state[1] != MSC_PP_FREE) &&
+                       (uint32_t)(now - s_pp_wr.last_rx_ms) >= MSC_WRITE_IDLE_FLUSH_MS) {
+                if (msc_pp_wr_flush_all(&s_pp_wr) && !scsi.virtual_ro) {
+                    (void)hal_emmc_flush_cache();
+                } else if (s_pp_wr.deferred_err) {
+                    msc_set_sense(&scsi, 0x03U, 0x0CU, 0x00U);
+                }
+            }
+        }
         msc_scsi_tick_idle(&scsi, now);
 
         /* Handle incoming EP3 OUT packet (CBW or DATA_OUT) */
         if (s_msc_rx_ready && s_msc_configured) {
+            last_usb_ms = now;
             uint8_t local_pkt[64];
             uint16_t pkt_len = s_msc_rx_len;
             if (pkt_len > sizeof(local_pkt)) pkt_len = sizeof(local_pkt);
@@ -2196,10 +2443,34 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
             }
             uint32_t gen_snap = s_msc_reset_gen;
 
+            bool pp_failed_cbw = false;
             if (scsi.phase == MSC_PHASE_CBW) {
-                msc_scsi_handle_cbw(&scsi, local_pkt, pkt_len, now);
-                if (scsi.phase == MSC_PHASE_DATA_OUT) {
-                    last_write_ms = now;
+                if (use_pp &&
+                    (pkt_len != MSC_CBW_LEN || local_pkt[15] != 0x2AU || scsi.virtual_ro) &&
+                    (s_pp_wr.state[0] != MSC_PP_FREE || s_pp_wr.state[1] != MSC_PP_FREE || s_pp_wr.deferred_err)) {
+                    bool fok = msc_pp_wr_flush_all(&s_pp_wr);
+                    if (!fok) {
+                        s_pp_wr.deferred_err = false;
+                        if (pkt_len == MSC_CBW_LEN &&
+                            rd_le32(&local_pkt[0]) == MSC_CBW_SIGNATURE &&
+                            (local_pkt[15] == 0x28U || local_pkt[15] == 0x35U ||
+                             local_pkt[15] == 0x1BU || local_pkt[15] == 0x2FU ||
+                             local_pkt[15] == 0x00U)) {
+                            scsi.cbw_tag = rd_le32(&local_pkt[4]);
+                            scsi.cbw_data_len = rd_le32(&local_pkt[8]);
+                            scsi.cbw_flags = local_pkt[12];
+                            scsi.active_opcode = local_pkt[15];
+                            msc_set_sense(&scsi, 0x03U, 0x0CU, 0x00U);
+                            msc_finish_no_data_cmd(&scsi, MSC_CSW_FAILED);
+                            pp_failed_cbw = true;
+                        }
+                    }
+                }
+                if (!pp_failed_cbw) {
+                    msc_scsi_handle_cbw(&scsi, local_pkt, pkt_len, now);
+                    if (scsi.phase == MSC_PHASE_DATA_OUT) {
+                        last_write_ms = now;
+                    }
                 }
             } else if (scsi.phase == MSC_PHASE_DATA_OUT) {
                 (void)msc_scsi_feed_data_out(&scsi, local_pkt, pkt_len, now);
@@ -2219,11 +2490,453 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
             if (rearm_zlp) {
                 NRF_USBD->SIZE_EPOUT[MSC_EP_BULK_IDX] = 0UL;
             }
-            msc_pump_dma();
+            if (!(scsi.phase == MSC_PHASE_DATA_OUT && use_pp && !scsi.virtual_ro &&
+                  scsi.cbw_data_len == scsi.xfer_dev_len && scsi.xfer_dev_len > 0U)) {
+                msc_pump_dma();
+            }
             __set_PRIMASK(pm);
         }
 
-        /* Stream EP3 IN packets (DATA_IN) */
+        /* Phase 2 Ping-Pong Overlapped WRITE(10): ISR fills 32 KB slot while main() writes the other */
+        if (scsi.phase == MSC_PHASE_DATA_OUT && use_pp && !scsi.virtual_ro &&
+            scsi.cbw_data_len == scsi.xfer_dev_len && scsi.xfer_dev_len > 0U &&
+            s_msc_configured && !pwr_off_requested && !unplug_exit) {
+            uint32_t gen_snap = s_msc_reset_gen;
+            uint8_t fs = s_pp_wr.fill_slot & 1U;
+            bool cont = (s_pp_wr.state[fs] == MSC_PP_FILLING &&
+                         (s_pp_wr.lba[fs] + (s_pp_wr.bytes[fs] / 512U)) == scsi.xfer_lba &&
+                         s_pp_wr.bytes[fs] < MSC_PP_SLOT_BYTES);
+            if (!cont) {
+                if (s_pp_wr.state[fs] == MSC_PP_FILLING) {
+                    if (s_pp_wr.bytes[fs] > 0U) {
+                        s_pp_wr.state[fs] = MSC_PP_READY;
+                    } else {
+                        s_pp_wr.state[fs] = MSC_PP_FREE;
+                    }
+                }
+                /* Ensure at least one slot is FREE (keep any single READY slot queued to overlap!) */
+                uint8_t ns = (uint8_t)(fs ^ 1U);
+                if (s_pp_wr.state[ns] != MSC_PP_FREE) {
+                    if (s_pp_wr.state[fs] == MSC_PP_FREE) {
+                        ns = fs;
+                    } else {
+                        uint8_t h = s_pp_wr.flush_head & 1U;
+                        uint32_t nb = s_pp_wr.bytes[h];
+                        bool wok = true;
+                        if (nb > 0U && (nb % 512U) == 0U) {
+                            s_pp_wr.state[h] = MSC_PP_WRITING;
+                            wok = hal_emmc_write_blocks(s_pp_wr.lba[h], nb / 512U, s_pp_wr.buf[h]);
+                        }
+                        msc_pp_wr_finish_slot(&s_pp_wr, h, wok);
+                        ns = h;
+                    }
+                }
+                if (s_pp_wr.state[(uint8_t)(ns ^ 1U)] == MSC_PP_FREE) {
+                    s_pp_wr.flush_head = ns;
+                } else {
+                    s_pp_wr.flush_head = (uint8_t)(ns ^ 1U);
+                }
+                s_pp_wr.lba[ns] = scsi.xfer_lba;
+                s_pp_wr.bytes[ns] = 0U;
+                s_pp_wr.state[ns] = MSC_PP_FILLING;
+                s_pp_wr.fill_slot = ns;
+                s_pp_wr.cur_lba = scsi.xfer_lba;
+            } else {
+                s_pp_wr.cur_lba = s_pp_wr.lba[fs];
+            }
+
+            uint32_t pm_arm = __get_PRIMASK();
+            __disable_irq();
+            s_pp_wr.rem_bytes = scsi.xfer_dev_len;
+            s_pp_wr.done_bytes = 0U;
+            s_pp_wr.fallback = false;
+            s_pp_wr.paused = false;
+            s_pp_wr.active = true;
+            s_msc_rx_ready = false;
+            msc_pump_dma();
+            __set_PRIMASK(pm_arm);
+
+            uint32_t last_done = 0U;
+            uint32_t t_prog = bsp_millis();
+            bool aborted = false;
+
+            while (s_pp_wr.active && s_msc_configured && !pwr_off_requested && !unplug_exit) {
+                bsp_wdt_feed();
+                if (s_msc_reset_gen != gen_snap || s_msc_ep3_out_halted) {
+                    aborted = true;
+                    break;
+                }
+                if (was_vbus_present &&
+                    (NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) == 0UL) {
+                    unplug_exit = true;
+                    aborted = true;
+                    break;
+                }
+                uint32_t now_w = bsp_millis();
+                bool fn_down = !bsp_gpio_read(SP1_PIN_BTN_FN);
+                if (!fn_down) {
+                    fn_seen_released = true;
+                    fn_holding = false;
+                } else if (fn_seen_released) {
+                    if (!fn_holding) {
+                        fn_holding = true;
+                        fn_press_ms = now_w;
+                    } else {
+                        uint32_t held_w = (uint32_t)(now_w - fn_press_ms);
+                        if (held_w >= 350U) {
+                            uint8_t leds_w[SP1_LED_COUNT];
+                            memset(leds_w, 0, sizeof(leds_w));
+                            msc_apply_power_chase(leds_w, held_w);
+                            hal_leds_set_all(leds_w);
+                        }
+                        if (held_w >= 3000U) {
+                            pwr_off_requested = true;
+                            aborted = true;
+                            break;
+                        }
+                    }
+                }
+
+                /* Drain ready 32 KB slot concurrently while ISR fills the other */
+                uint8_t fh = s_pp_wr.flush_head & 1U;
+                if (s_pp_wr.state[fh] == MSC_PP_READY) {
+                    uint32_t nb = s_pp_wr.bytes[fh];
+                    bool wok = true;
+                    if (nb > 0U && (nb % 512U) == 0U) {
+                        s_pp_wr.state[fh] = MSC_PP_WRITING;
+                        wok = hal_emmc_write_blocks(s_pp_wr.lba[fh], nb / 512U, s_pp_wr.buf[fh]);
+                    }
+                    uint32_t pm_fin = __get_PRIMASK();
+                    __disable_irq();
+                    msc_pp_wr_finish_slot(&s_pp_wr, fh, wok);
+                    if (!s_pp_wr.paused) {
+                        msc_pump_dma();
+                    }
+                    __set_PRIMASK(pm_fin);
+                    now_w = bsp_millis();
+                    last_usb_ms = now_w;
+                    last_write_ms = now_w;
+                    t_prog = now_w;
+                }
+
+                uint32_t cur_done = s_pp_wr.done_bytes;
+                if (cur_done != last_done) {
+                    last_done = cur_done;
+                    t_prog = now_w;
+                } else if (!s_pp_wr.paused && (uint32_t)(now_w - t_prog) >= 2000U) {
+                    aborted = true;
+                    break;
+                }
+
+                if ((uint32_t)(now_w - last_led_ms) >= 16U) {
+                    last_led_ms = now_w;
+                    uint8_t leds_w[SP1_LED_COUNT];
+                    memset(leds_w, 0, sizeof(leds_w));
+                    uint8_t slot = (uint8_t)((now_w / 30U) & 3U);
+                    leds_w[SP1_LED_TRACK_1 + slot] = 255U;
+                    leds_w[SP1_LED_TRACK_1 + ((slot + 2U) & 3U)] = 60U;
+                    leds_w[SP1_LED_PLAY_1] = 120U;
+                    if (fn_holding && (uint32_t)(now_w - fn_press_ms) >= 350U) {
+                        msc_apply_power_chase(leds_w, (uint32_t)(now_w - fn_press_ms));
+                    }
+                    hal_leds_set_all(leds_w);
+                }
+            }
+
+            uint32_t pm_end = __get_PRIMASK();
+            __disable_irq();
+            bool was_fallback = s_pp_wr.fallback;
+            uint32_t done_snap = s_pp_wr.done_bytes;
+            s_pp_wr.active = false;
+            s_pp_wr.fallback = false;
+            if (!aborted && !was_fallback) {
+                s_pp_wr.paused = false; /* Allow next CBW after CSW */
+                msc_pump_dma();
+            } else {
+                s_pp_wr.paused = false;
+            }
+            __set_PRIMASK(pm_end);
+
+            uint32_t done_ms = bsp_millis();
+            s_pp_wr.last_rx_ms = done_ms;
+            last_usb_ms = done_ms;
+            last_write_ms = done_ms;
+
+            if (s_msc_reset_gen != gen_snap || pwr_off_requested || unplug_exit) {
+                if (s_msc_reset_gen == gen_snap && !pwr_off_requested && !unplug_exit) {
+                    continue;
+                }
+            } else if (was_fallback) {
+                (void)msc_pp_wr_flush_all(&s_pp_wr);
+                s_pp_wr.deferred_err = false;
+                msc_enter_reset_recovery(&scsi, scsi.cbw_tag, scsi.cbw_data_len - done_snap);
+                msc_sync_hw_stalls(&scsi);
+            } else if (aborted) {
+                (void)msc_pp_wr_flush_all(&s_pp_wr);
+                s_pp_wr.deferred_err = false;
+                scsi.phase = MSC_PHASE_CBW;
+            } else if (s_pp_wr.deferred_err) {
+                s_pp_wr.deferred_err = false;
+                msc_set_sense(&scsi, 0x03U, 0x0CU, 0x00U);
+                msc_prepare_csw_data(&scsi, MSC_CSW_FAILED, 0U);
+                scsi.phase = MSC_PHASE_CSW;
+            } else {
+                scsi.xfer_bytes_done = scsi.xfer_dev_len;
+                msc_prepare_csw_data(&scsi, MSC_CSW_PASSED, 0U);
+                scsi.phase = MSC_PHASE_CSW;
+            }
+        }
+
+        /* Phase 2 Ping-Pong Overlapped READ(10): main() prefetches 32 KB while ISR streams the other */
+        if (scsi.phase == MSC_PHASE_DATA_IN && scsi.in_from_staging && use_pp &&
+            s_msc_configured && !pwr_off_requested && !unplug_exit) {
+            uint32_t gen_snap = s_msc_reset_gen;
+            uint8_t *rd_slot[2] = { staging_16k, staging_16k + MSC_PP_SLOT_BYTES };
+            uint8_t cur_slot = 0U;
+            bool rd_err = false;
+            bool rd_abort = false;
+
+            /* Wait for any prior EP3 IN packet (e.g. previous CSW) to leave the wire */
+            uint32_t t_pre = bsp_millis();
+            while ((s_msc_ep3_in_busy || s_msc_ep3_in_pending) &&
+                   !pwr_off_requested && !unplug_exit) {
+                bsp_wdt_feed();
+                if (s_msc_reset_gen != gen_snap || !s_msc_configured || s_msc_ep3_in_halted) {
+                    rd_abort = true;
+                    break;
+                }
+                if (was_vbus_present &&
+                    (NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) == 0UL) {
+                    unplug_exit = true;
+                    rd_abort = true;
+                    break;
+                }
+                if ((uint32_t)(bsp_millis() - t_pre) >= 2000U) {
+                    rd_abort = true;
+                    break;
+                }
+            }
+
+            if (!rd_abort && scsi.in_blocks_left > 0U) {
+                uint32_t n0 = (scsi.in_blocks_left < MSC_PP_SLOT_BLKS)
+                                  ? scsi.in_blocks_left
+                                  : MSC_PP_SLOT_BLKS;
+                bool ok0 = true;
+                if (scsi.virtual_ro) {
+                    for (uint32_t b = 0U; b < n0; b++) {
+                        msc_synth_virtual_sector(scsi.in_next_lba + b, rd_slot[0] + (b * 512U));
+                    }
+                } else {
+                    ok0 = hal_emmc_read_blocks(scsi.in_next_lba, n0, rd_slot[0]);
+                }
+                if (!ok0) {
+                    rd_err = true;
+                } else {
+                    scsi.in_next_lba += n0;
+                    scsi.in_blocks_left -= n0;
+                    uint32_t sent_bytes = n0 * 512U;
+
+                    uint32_t pm_k = __get_PRIMASK();
+                    __disable_irq();
+                    s_pp_rd.cur_ptr = rd_slot[0];
+                    s_pp_rd.cur_len = n0 * 512U;
+                    s_pp_rd.cur_off = 0U;
+                    s_pp_rd.next_ready = false;
+                    s_pp_rd.active = true;
+                    uint16_t first = msc_pp_rd_isr_next(&s_pp_rd, s_msc_ep3_tx_dma);
+                    if (first > 0U) {
+                        s_msc_ep3_in_len = first;
+                        s_msc_ep3_in_pending = true;
+                        msc_pump_dma();
+                    }
+                    __set_PRIMASK(pm_k);
+
+                    uint8_t next_slot = 1U;
+                    while (scsi.in_blocks_left > 0U && !rd_err && !rd_abort &&
+                           s_msc_configured && !pwr_off_requested && !unplug_exit) {
+                        bsp_wdt_feed();
+                        uint32_t n = (scsi.in_blocks_left < MSC_PP_SLOT_BLKS)
+                                         ? scsi.in_blocks_left
+                                         : MSC_PP_SLOT_BLKS;
+                        bool okn = true;
+                        if (scsi.virtual_ro) {
+                            for (uint32_t b = 0U; b < n; b++) {
+                                msc_synth_virtual_sector(scsi.in_next_lba + b, rd_slot[next_slot] + (b * 512U));
+                            }
+                        } else {
+                            okn = hal_emmc_read_blocks(scsi.in_next_lba, n, rd_slot[next_slot]);
+                        }
+                        if (!okn) {
+                            rd_err = true;
+                            break;
+                        }
+
+                        /* Wait until ISR consumes any previously queued next slot */
+                        uint32_t t_w = bsp_millis();
+                        while (s_pp_rd.next_ready && !pwr_off_requested && !unplug_exit) {
+                            bsp_wdt_feed();
+                            if (s_msc_reset_gen != gen_snap || !s_msc_configured || s_msc_ep3_in_halted) {
+                                rd_abort = true;
+                                break;
+                            }
+                            if (was_vbus_present &&
+                                (NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) == 0UL) {
+                                unplug_exit = true;
+                                rd_abort = true;
+                                break;
+                            }
+                            if ((uint32_t)(bsp_millis() - t_w) >= 2000U) {
+                                rd_abort = true;
+                                break;
+                            }
+                        }
+                        if (rd_abort) break;
+
+                        bool kicked = false;
+                        uint32_t pm_p = __get_PRIMASK();
+                        __disable_irq();
+                        if (s_pp_rd.active) {
+                            s_pp_rd.next_ptr = rd_slot[next_slot];
+                            s_pp_rd.next_len = n * 512U;
+                            s_pp_rd.next_ready = true;
+                            kicked = true;
+                        }
+                        __set_PRIMASK(pm_p);
+
+                        if (!kicked) {
+                            uint32_t t_k = bsp_millis();
+                            while ((s_msc_ep3_in_busy || s_msc_ep3_in_pending) &&
+                                   !pwr_off_requested && !unplug_exit) {
+                                bsp_wdt_feed();
+                                if (s_msc_reset_gen != gen_snap || !s_msc_configured || s_msc_ep3_in_halted) {
+                                    rd_abort = true;
+                                    break;
+                                }
+                                if (was_vbus_present &&
+                                    (NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) == 0UL) {
+                                    unplug_exit = true;
+                                    rd_abort = true;
+                                    break;
+                                }
+                                if ((uint32_t)(bsp_millis() - t_k) >= 2000U) {
+                                    rd_abort = true;
+                                    break;
+                                }
+                            }
+                            if (rd_abort) break;
+                            pm_p = __get_PRIMASK();
+                            __disable_irq();
+                            s_pp_rd.cur_ptr = rd_slot[next_slot];
+                            s_pp_rd.cur_len = n * 512U;
+                            s_pp_rd.cur_off = 0U;
+                            s_pp_rd.next_ready = false;
+                            s_pp_rd.active = true;
+                            uint16_t nk = msc_pp_rd_isr_next(&s_pp_rd, s_msc_ep3_tx_dma);
+                            if (nk > 0U) {
+                                s_msc_ep3_in_len = nk;
+                                s_msc_ep3_in_pending = true;
+                                msc_pump_dma();
+                            }
+                            __set_PRIMASK(pm_p);
+                        }
+
+                        scsi.in_next_lba += n;
+                        scsi.in_blocks_left -= n;
+                        sent_bytes += n * 512U;
+                        cur_slot = next_slot;
+                        next_slot ^= 1U;
+                        last_usb_ms = bsp_millis();
+                    }
+
+                    /* Drain final queued packet(s) before CSW or error stall */
+                    uint32_t t_d = bsp_millis();
+                    while ((s_pp_rd.active || s_pp_rd.next_ready ||
+                            s_msc_ep3_in_busy || s_msc_ep3_in_pending) &&
+                           !pwr_off_requested && !unplug_exit) {
+                        bsp_wdt_feed();
+                        if (s_msc_reset_gen != gen_snap || !s_msc_configured || s_msc_ep3_in_halted) {
+                            rd_abort = true;
+                            break;
+                        }
+                        if (was_vbus_present &&
+                            (NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) == 0UL) {
+                            unplug_exit = true;
+                            rd_abort = true;
+                            break;
+                        }
+                        bool fn_down = !bsp_gpio_read(SP1_PIN_BTN_FN);
+                        if (!fn_down) {
+                            fn_seen_released = true;
+                            fn_holding = false;
+                        } else if (fn_seen_released) {
+                            uint32_t now_r = bsp_millis();
+                            if (!fn_holding) {
+                                fn_holding = true;
+                                fn_press_ms = now_r;
+                            } else {
+                                uint32_t held_r = (uint32_t)(now_r - fn_press_ms);
+                                if (held_r >= 350U) {
+                                    uint8_t leds_r[SP1_LED_COUNT];
+                                    memset(leds_r, 0, sizeof(leds_r));
+                                    msc_apply_power_chase(leds_r, held_r);
+                                    hal_leds_set_all(leds_r);
+                                }
+                                if (held_r >= 3000U) {
+                                    pwr_off_requested = true;
+                                    rd_abort = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if ((uint32_t)(bsp_millis() - t_d) >= 2000U) {
+                            rd_abort = true;
+                            break;
+                        }
+                    }
+
+                    uint32_t pm_c = __get_PRIMASK();
+                    __disable_irq();
+                    s_pp_rd.active = false;
+                    s_pp_rd.next_ready = false;
+                    __set_PRIMASK(pm_c);
+                    (void)cur_slot;
+
+                    if (rd_err && !rd_abort) {
+                        uint32_t rem = (scsi.cbw_data_len > sent_bytes) ? (scsi.cbw_data_len - sent_bytes) : 0U;
+                        msc_set_sense(&scsi, 0x03U, 0x11U, 0x00U);
+                        msc_prepare_csw_data(&scsi, MSC_CSW_FAILED, rem);
+                        scsi.ep_in_halted = true;
+                        scsi.phase = MSC_PHASE_STALL_IN;
+                        msc_sync_hw_stalls(&scsi);
+                    } else if (!rd_abort) {
+                        if (scsi.need_zlp) {
+                            scsi.need_zlp = false;
+                            (void)msc_tx_packet_blocking(NULL, 0U, gen_snap,
+                                                         &fn_seen_released, &fn_holding, &fn_press_ms,
+                                                         was_vbus_present, &pwr_off_requested, &unplug_exit);
+                        }
+                        scsi.xfer_bytes_done = scsi.xfer_dev_len;
+                        scsi.phase = MSC_PHASE_CSW;
+                    }
+                    last_usb_ms = bsp_millis();
+                }
+            }
+            if (rd_err && scsi.phase == MSC_PHASE_DATA_IN) {
+                msc_set_sense(&scsi, 0x03U, 0x11U, 0x00U);
+                msc_prepare_csw_data(&scsi, MSC_CSW_FAILED, scsi.cbw_data_len);
+                scsi.ep_in_halted = true;
+                scsi.phase = MSC_PHASE_STALL_IN;
+                msc_sync_hw_stalls(&scsi);
+            } else if (rd_abort && scsi.phase == MSC_PHASE_DATA_IN) {
+                uint32_t pm_a = __get_PRIMASK();
+                __disable_irq();
+                s_pp_rd.active = false;
+                s_pp_rd.next_ready = false;
+                __set_PRIMASK(pm_a);
+            }
+        }
+
+        /* Stream EP3 IN packets (DATA_IN — small responses & 16 KB fallback) */
         while (scsi.phase == MSC_PHASE_DATA_IN && s_msc_configured && !pwr_off_requested && !unplug_exit) {
             uint32_t gen_snap = s_msc_reset_gen;
             uint8_t tx_pkt[64];
@@ -2249,6 +2962,7 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
 
         /* Emit 13-byte CSW */
         if (scsi.phase == MSC_PHASE_CSW && s_msc_configured && !pwr_off_requested && !unplug_exit) {
+            last_usb_ms = bsp_millis();
             uint32_t gen_snap = s_msc_reset_gen;
             uint8_t csw[MSC_CSW_LEN];
             if (msc_scsi_build_csw(&scsi, csw)) {
@@ -2326,6 +3040,7 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
                 leds[SP1_LED_TRACK_2] = (uint8_t)(200U - a);
                 leds[SP1_LED_PLAY_1] = s_msc_configured ? 64U : 16U;
             } else if (scsi.phase == MSC_PHASE_DATA_OUT || scsi.wr_dirty ||
+                       (use_pp && (s_pp_wr.state[0] != MSC_PP_FREE || s_pp_wr.state[1] != MSC_PP_FREE)) ||
                        (last_write_ms != 0U && (uint32_t)(now - last_write_ms) < 350U)) {
                 /* Active write flicker (~30 ms) across Track LEDs 1-4 */
                 uint8_t slot = (uint8_t)((now / 30U) & 3U);
@@ -2345,18 +3060,30 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
             hal_leds_set_all(leds);
         }
 
-        /* Only yield 1 ms when idle so Bulk OUT/IN runs at full speed */
+        /* Zero-latency active window (< 50 ms after USB traffic); 1 ms DWT yield when idle.
+         * Never call __WFI() while SysTick drives bsp_millis() + 8 s WDT (CONFIG=1):
+         * on nRF52840 silicon, __WFI() gates HCLK64M and stops SysTick, causing WDT resets. */
         if (!s_msc_rx_ready && scsi.phase == MSC_PHASE_CBW) {
             uint32_t pm = __get_PRIMASK();
             __disable_irq();
             msc_pump_dma();
+            bool idle_sleep = !s_msc_rx_ready && ((uint32_t)(now - last_usb_ms) >= 50U);
             __set_PRIMASK(pm);
-            bsp_delay_ms(1U);
+            if (idle_sleep) {
+                bsp_delay_ms(1U);
+            }
         }
     }
 
+    if (use_pp) {
+        (void)msc_pp_wr_flush_all(&s_pp_wr);
+    }
     (void)msc_scsi_flush_write_cache(&scsi);
     (void)hal_emmc_flush_cache();
+    if (msc_wr_cache_on) {
+        (void)hal_emmc_set_write_cache(false);
+        msc_wr_cache_on = false;
+    }
     if (s_msc_usbd_enabled) {
         msc_usbd_disconnect_dwell(100U);
     }

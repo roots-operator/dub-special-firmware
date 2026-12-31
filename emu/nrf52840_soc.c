@@ -278,6 +278,7 @@ void nrf_attach_emmc(nrf52840_t *s, nrf_emmc_read512_cb_t cb, void *ctx, uint32_
     s->emmc_ctx = ctx;
     s->emmc_total_blocks = total_blocks_512;
     s->emmc_data_mode = 0U;
+    s->emmc_blk_cnt = 0U;
     s->emmc_cmd_bits = 0U;
     s->emmc_resp_bit_pos = 0U;
     s->emmc_resp_bit_len = 0U;
@@ -400,6 +401,7 @@ static void emmc_dispatch_cmd(nrf52840_t *s, uint8_t cmd, uint32_t arg) {
     switch (cmd) {
         case 0U: /* GO_IDLE_STATE */
             s->emmc_data_mode = 0U;
+            s->emmc_blk_cnt = 0U;
             s->emmc_dat0_start_sent = 0U;
             s->emmc_dat0_bit_pos = 0U;
             s->emmc_dat0_bit_len = 0U;
@@ -492,6 +494,7 @@ static void emmc_dispatch_cmd(nrf52840_t *s, uint8_t cmd, uint32_t arg) {
         }
         case 12U: /* STOP_TRANSMISSION */
             s->emmc_data_mode = 0U;
+            s->emmc_blk_cnt = 0U;
             s->emmc_dat0_start_sent = 0U;
             s->emmc_dat0_bit_pos = 0U;
             s->emmc_dat0_bit_len = 0U;
@@ -503,6 +506,7 @@ static void emmc_dispatch_cmd(nrf52840_t *s, uint8_t cmd, uint32_t arg) {
             break;
         case 17U: /* READ_SINGLE_BLOCK */
             s->emmc_data_mode = 1U;
+            s->emmc_blk_cnt = 0U;
             s->emmc_cur_lba = arg;
             s->emmc_dat0_nac = 2U;
             s->emmc_dat0_start_sent = 0U;
@@ -513,6 +517,7 @@ static void emmc_dispatch_cmd(nrf52840_t *s, uint8_t cmd, uint32_t arg) {
             break;
         case 18U: /* READ_MULTIPLE_BLOCK */
             s->emmc_data_mode = 2U;
+            s->emmc_blk_cnt = 0U;
             s->emmc_cur_lba = arg;
             s->emmc_dat0_nac = 2U;
             s->emmc_dat0_start_sent = 0U;
@@ -521,9 +526,15 @@ static void emmc_dispatch_cmd(nrf52840_t *s, uint8_t cmd, uint32_t arg) {
             emmc_prep_r1(s, cmd, 0x00000900UL);
             nrf_set_ext_pin(s, 0U, 7U, true);
             break;
+        case 23U: /* SET_BLOCK_COUNT */
+            s->emmc_blk_cnt = arg & 0xFFFFUL;
+            emmc_prep_r1(s, cmd, 0x00000900UL);
+            nrf_set_ext_pin(s, 0U, 7U, true);
+            break;
         case 24U: /* WRITE_SINGLE_BLOCK */
         case 25U: /* WRITE_MULTIPLE_BLOCK */
             s->emmc_data_mode = (cmd == 24U) ? 4U : 5U;
+            if (cmd == 24U) s->emmc_blk_cnt = 0U;
             s->emmc_cur_lba = arg;
             s->emmc_wr_bit_pos = 0U;
             s->emmc_wr_state = 0U;
@@ -618,8 +629,15 @@ static void emmc_on_gpio_update(nrf52840_t *s) {
                 }
                 if (s->emmc_wr_bit_pos >= 4113U) {
                     emmc_write_block(s, s->emmc_cur_lba, s->emmc_wr_buf);
-                    if (s->emmc_data_mode == 5U) s->emmc_cur_lba++;
-                    else s->emmc_data_mode = 0U;
+                    if (s->emmc_data_mode == 5U) {
+                        s->emmc_cur_lba++;
+                        if (s->emmc_blk_cnt > 0U) {
+                            s->emmc_blk_cnt--;
+                            if (s->emmc_blk_cnt == 0U) s->emmc_data_mode = 0U;
+                        }
+                    } else {
+                        s->emmc_data_mode = 0U;
+                    }
                     s->emmc_wr_bit_pos = 0U;
                     s->emmc_wr_state = 2U;
                     s->emmc_wr_status_pos = 0U;
@@ -2569,8 +2587,15 @@ static void mmio_write32(nrf52840_t *s, uint32_t addr, uint32_t val) {
                 emmc_write_block(s, s->emmc_cur_lba, blk);
                 s->emmc_wr_state = 2U;
                 s->emmc_wr_status_pos = 0U;
-                if (s->emmc_data_mode == 5U) s->emmc_cur_lba++;
-                else s->emmc_data_mode = 0U;
+                if (s->emmc_data_mode == 5U) {
+                    s->emmc_cur_lba++;
+                    if (s->emmc_blk_cnt > 0U) {
+                        s->emmc_blk_cnt--;
+                        if (s->emmc_blk_cnt == 0U) s->emmc_data_mode = 0U;
+                    }
+                } else {
+                    s->emmc_data_mode = 0U;
+                }
                 for (uint32_t i = 0; i < s->spim3_rxd_maxcnt; i++) dma_wr8(s, s->spim3_rxd_ptr + i, 0xE5U);
             } else {
                 for (uint32_t i = 0; i < s->spim3_rxd_maxcnt; i++) dma_wr8(s, s->spim3_rxd_ptr + i, 0xFFU);
@@ -2995,6 +3020,7 @@ void nrf_reset(nrf52840_t *s, uint32_t vtor, uint32_t resetreas) {
     s->emmc_resp_lead_clks = 0U;
     s->emmc_data_mode = 0U;
     s->emmc_cur_lba = 0U;
+    s->emmc_blk_cnt = 0U;
     s->emmc_dat0_nac = 0U;
     s->emmc_dat0_start_sent = 0U;
     s->emmc_dat0_bit_pos = 0U;

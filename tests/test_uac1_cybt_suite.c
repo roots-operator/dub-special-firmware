@@ -1227,6 +1227,172 @@ static void test_msc_and_bt_drain_barrier(void) {
         expect_csw(&st, 28U, MSC_CSW_PASSED, 0U, "64 KB READ(10) CSW PASSED");
         ASSERT_TRUE(rn == 65536U && memcmp(big_tx, big_rx, 65536U) == 0,
                     "64 KB READ(10) matches 64 KB WRITE(10) bit-for-bit");
+
+        /* Phase 1B: 64 KB staging coalesces full 128-block WRITE(10) & flushes eMMC cache on 250 ms idle */
+        static uint8_t s_stage64k[65536];
+        msc_scsi_t st64;
+        msc_scsi_init(&st64, s_stage64k, sizeof(s_stage64k), false, "1234567890ABCDEF");
+        st64.total_blocks_512 = 512U;
+        uint32_t wr64_before = hal_emmc_host_write_count();
+        const uint8_t cdb_w64_64k[10] = { 0x2AU, 0, 0, 0, 0, 64U, 0, 0, 128U, 0 };
+        make_cbw(cbw, 127U, 65536U, 0x00U, 0U, 10U, cdb_w64_64k);
+        msc_scsi_handle_cbw(&st64, cbw, sizeof(cbw), 350U);
+        for (size_t off = 0U; off < 65536U; off += 64U) {
+            ASSERT_TRUE(msc_scsi_feed_data_out(&st64, big_tx + off, 64U, 350U), "Feed 64 KB staging chunk");
+            if (off + 64U < 65536U) {
+                ASSERT_TRUE(hal_emmc_host_write_count() == wr64_before,
+                            "64 KB staging stays coalesced until block 128");
+            }
+        }
+        expect_csw(&st64, 127U, MSC_CSW_PASSED, 0U, "64 KB single-burst WRITE(10) CSW PASSED");
+        ASSERT_TRUE(hal_emmc_host_write_count() == wr64_before + 128U && !st64.wr_dirty,
+                    "64 KB staging flushes entire 128-block burst at block 128");
+
+        /* Idle flush commits eMMC volatile cache (EXT_CSD[32]) at >= 250 ms */
+        uint32_t fl_idle_before = hal_emmc_host_flush_count();
+        const uint8_t cdb_w1_idle[10] = { 0x2AU, 0, 0, 0, 0x01U, 0x2CU, 0, 0, 1U, 0 }; /* LBA 300 */
+        make_cbw(cbw, 128U, 512U, 0x00U, 0U, 10U, cdb_w1_idle);
+        msc_scsi_handle_cbw(&st64, cbw, sizeof(cbw), 400U);
+        for (size_t off = 0U; off < 512U; off += 64U) {
+            msc_scsi_feed_data_out(&st64, big_tx + off, 64U, 400U);
+        }
+        expect_csw(&st64, 128U, MSC_CSW_PASSED, 0U, "1-blk WRITE(10) queued for idle flush");
+        msc_scsi_tick_idle(&st64, 650U);
+        ASSERT_TRUE(!st64.wr_dirty && hal_emmc_host_flush_count() == fl_idle_before + 1U,
+                    "250 ms idle tick flushes staging AND commits eMMC volatile write cache");
+
+        /* Phase 2.1: 128 KB (256-blk) ping-pong overlap across 2 x 32 KB slots w/ pause & resume */
+        {
+            uint8_t *pp_tx = (uint8_t *)malloc(131072U);
+            ASSERT_TRUE(pp_tx != NULL, "Alloc 128 KB ping-pong tx buffer");
+            for (size_t i = 0U; i < 131072U; i++) {
+                pp_tx[i] = (uint8_t)((i * 37U + (i >> 9) * 19U + 0x5AU) & 0xFFU);
+            }
+            msc_pp_wr_t pp;
+            msc_pp_wr_init(&pp, s_stage64k);
+            pp.lba[0] = 224U;
+            pp.bytes[0] = 0U;
+            pp.state[0] = MSC_PP_FILLING;
+            pp.fill_slot = 0U;
+            pp.flush_head = 0U;
+            pp.cur_lba = 224U;
+            pp.rem_bytes = 131072U;
+            pp.active = true;
+
+            size_t off = 0U;
+            uint32_t flushes = 0U;
+            bool saw_flip_no_pause = false;
+            bool saw_pause = false;
+            while (off < 131072U) {
+                ASSERT_TRUE(msc_pp_wr_isr_rx(&pp, pp_tx + off, 64U), "PP ISR rx 64 B");
+                off += 64U;
+                if (off == 32768U) {
+                    ASSERT_TRUE(pp.state[0] == MSC_PP_READY && pp.state[1] == MSC_PP_FILLING && !pp.paused,
+                                "PP slot 0 READY flips straight into FREE slot 1 without pausing");
+                    saw_flip_no_pause = true;
+                }
+                if (off == 65536U) {
+                    ASSERT_TRUE(pp.state[0] == MSC_PP_READY && pp.state[1] == MSC_PP_READY && pp.paused,
+                                "PP pauses cleanly when both 32 KB slots are READY");
+                    saw_pause = true;
+                    /* Drain slot 0 (FIFO head, LBA 224..287) -> resumes filling slot 0 at LBA 352 */
+                    uint8_t h = pp.flush_head & 1U;
+                    ASSERT_TRUE(h == 0U && pp.lba[h] == 224U, "PP FIFO drains slot 0 (LBA 224) first");
+                    ASSERT_TRUE(hal_emmc_write_blocks(pp.lba[h], pp.bytes[h] / 512U, pp.buf[h]),
+                                "PP write slot 0");
+                    msc_pp_wr_finish_slot(&pp, h, true);
+                    flushes++;
+                    ASSERT_TRUE(!pp.paused && pp.fill_slot == 0U && pp.state[0] == MSC_PP_FILLING && pp.lba[0] == 352U,
+                                "PP finish_slot(0) resumes fill at LBA 352");
+                }
+                if (off == 98304U) {
+                    ASSERT_TRUE(pp.state[0] == MSC_PP_READY && pp.state[1] == MSC_PP_READY && pp.paused,
+                                "PP pauses again when slot 0 & slot 1 both READY");
+                    uint8_t h = pp.flush_head & 1U;
+                    ASSERT_TRUE(h == 1U && pp.lba[h] == 288U, "PP FIFO drains slot 1 (LBA 288) second");
+                    ASSERT_TRUE(hal_emmc_write_blocks(pp.lba[h], pp.bytes[h] / 512U, pp.buf[h]),
+                                "PP write slot 1");
+                    msc_pp_wr_finish_slot(&pp, h, true);
+                    flushes++;
+                    ASSERT_TRUE(!pp.paused && pp.fill_slot == 1U && pp.lba[1] == 416U,
+                                "PP finish_slot(1) resumes fill at LBA 416");
+                }
+            }
+            ASSERT_TRUE(saw_flip_no_pause && saw_pause && !pp.active && pp.paused,
+                        "PP ends paused with active=false to hold next CBW until CSW");
+            ASSERT_TRUE(msc_pp_wr_flush_all(&pp) && flushes == 2U, "PP flush remaining 2 slots");
+            ASSERT_TRUE(memcmp(s_rw_emmc + (224U * 512U), pp_tx, 131072U) == 0,
+                        "PP 128 KB ping-pong write matches source bit-for-bit");
+            free(pp_tx);
+        }
+
+        /* Phase 2.2: Contiguous 4 KB + 4 KB coalesce in slot 0, non-contiguous 4 KB overlaps in slot 1 */
+        {
+            uint8_t p_a[4096], p_b[4096], p_c[4096];
+            memset(p_a, 0x11U, sizeof(p_a));
+            memset(p_b, 0x22U, sizeof(p_b));
+            memset(p_c, 0x33U, sizeof(p_c));
+            msc_pp_wr_t pp;
+            msc_pp_wr_init(&pp, s_stage64k);
+            pp.lba[0] = 320U; pp.bytes[0] = 0U; pp.state[0] = MSC_PP_FILLING;
+            pp.fill_slot = 0U; pp.flush_head = 0U; pp.cur_lba = 320U;
+            pp.rem_bytes = 4096U; pp.active = true;
+            for (size_t i = 0U; i < 4096U; i += 64U) ASSERT_TRUE(msc_pp_wr_isr_rx(&pp, p_a + i, 64U), "PP 4KB A");
+            /* Contiguous 4 KB at LBA 328 */
+            pp.rem_bytes = 4096U; pp.paused = false; pp.active = true;
+            for (size_t i = 0U; i < 4096U; i += 64U) ASSERT_TRUE(msc_pp_wr_isr_rx(&pp, p_b + i, 64U), "PP 4KB B");
+            ASSERT_TRUE(pp.state[0] == MSC_PP_FILLING && pp.bytes[0] == 8192U, "PP coalesced 4KB+4KB in slot 0");
+            /* Non-contiguous 4 KB at LBA 360 -> promote slot 0 READY, fill slot 1 */
+            pp.state[0] = MSC_PP_READY;
+            pp.flush_head = 0U;
+            pp.lba[1] = 360U; pp.bytes[1] = 0U; pp.state[1] = MSC_PP_FILLING;
+            pp.fill_slot = 1U; pp.cur_lba = 360U;
+            pp.rem_bytes = 4096U; pp.paused = false; pp.active = true;
+            for (size_t i = 0U; i < 4096U; i += 64U) ASSERT_TRUE(msc_pp_wr_isr_rx(&pp, p_c + i, 64U), "PP 4KB C");
+            ASSERT_TRUE(msc_pp_wr_flush_all(&pp), "PP flush FIFO slot 0 then slot 1");
+            ASSERT_TRUE(memcmp(s_rw_emmc + (320U * 512U), p_a, 4096U) == 0 &&
+                        memcmp(s_rw_emmc + (328U * 512U), p_b, 4096U) == 0 &&
+                        memcmp(s_rw_emmc + (360U * 512U), p_c, 4096U) == 0,
+                        "PP coalesced + non-contiguous FIFO writes exact");
+        }
+
+        /* Phase 2.3: Deferred error & ZLP fallback */
+        {
+            msc_pp_wr_t pp;
+            msc_pp_wr_init(&pp, s_stage64k);
+            pp.state[0] = MSC_PP_WRITING;
+            msc_pp_wr_finish_slot(&pp, 0U, false);
+            ASSERT_TRUE(pp.deferred_err && pp.state[0] == MSC_PP_FREE, "PP write_ok=false sets deferred_err");
+            pp.lba[0] = 400U; pp.state[0] = MSC_PP_FILLING; pp.rem_bytes = 512U; pp.active = true;
+            uint8_t dummy[1] = { 0U };
+            ASSERT_TRUE(!msc_pp_wr_isr_rx(&pp, dummy, 0U) && pp.fallback && !pp.active,
+                        "PP unexpected ZLP triggers fallback=true and deactivates fast-path");
+        }
+
+        /* Phase 2.4: Ping-pong READ(10) ISR streamer seamless cur -> next swap (64 KB) */
+        {
+            msc_pp_rd_t rd;
+            msc_pp_rd_init(&rd);
+            rd.cur_ptr = big_tx;
+            rd.cur_len = 32768U;
+            rd.cur_off = 0U;
+            rd.next_ptr = big_tx + 32768U;
+            rd.next_len = 32768U;
+            rd.next_ready = true;
+            rd.active = true;
+            size_t got = 0U;
+            uint8_t pkt[64];
+            for (;;) {
+                uint16_t n = msc_pp_rd_isr_next(&rd, pkt);
+                if (n == 0U) break;
+                ASSERT_TRUE(got + n <= 65536U, "PP rd bounds");
+                memcpy(big_rx + got, pkt, n);
+                got += n;
+            }
+            ASSERT_TRUE(got == 65536U && !rd.active && !rd.next_ready &&
+                        memcmp(big_tx, big_rx, 65536U) == 0,
+                        "PP READ(10) ISR streamer swaps cur->next seamlessly bit-for-bit");
+        }
         free(big_tx);
         free(big_rx);
     }
