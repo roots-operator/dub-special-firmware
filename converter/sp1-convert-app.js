@@ -1,11 +1,12 @@
 /*
- * (   (  ( dub+special )  )   ) — /convert FAT32 USB Drive Manager & Pure-JS Converter
+ * (   (  ( dub+special )  )   ) — /library FAT32 USB Drive Manager & Pure-JS Converter
  *
  * Features:
  *   - Direct FAT32 DUBSPECIAL drive workflow via File System Access API (`showDirectoryPicker`)
  *   - Guided HOW_TO_FORMAT.TXT detection prompt (T1 + T2 2 s format chord in •• + Vol− mode)
  *   - Platform-aware Save-to-Files / Drag-and-Drop + Ready-to-Drop .zip workflow for Safari/iOS/Android/Firefox
  *   - Multi-worker pool (2-4 workers) with parallel 4-stem encoding & live progress/ETA/Cancel
+ *   - Opt-in lazy-loaded browser AI 4-stem separation (HTDemucs ONNX via WebGPU / WASM fallback)
  *   - Focus-preserving inline Title/Artist editing (27-byte UTF-8 counter) + drag reorder + soft delete
  *   - Local audio & 4-stem mute audition via shared AudioContext
  *   - Collapsible Activity & Drive Console with Copy Support Bundle & .log export
@@ -17,9 +18,20 @@
 
   const ASSETS = window.SP1_CONVERT_ASSETS || {
     codecs: './vendor/sp1-codecs.js',
-    worker: './vendor/sp1-convert-worker.js'
+    worker: './vendor/sp1-convert-worker.js',
+    stemSplitter: './vendor/sp1-stem-splitter.js',
+    stemWorker: './vendor/sp1-stem-worker.js',
+    ortDir: './vendor/ort/'
   };
   const $ = (id) => document.getElementById(id);
+
+  function trKey(key, fallback) {
+    if (window.SP1I18n && typeof window.SP1I18n.t === 'function') {
+      const v = window.SP1I18n.t(key);
+      if (v && v !== key) return v;
+    }
+    return fallback;
+  }
 
   // ---- State ----
   let queue = [];
@@ -32,9 +44,10 @@
   let encodeVersion = 1;
   let activeDriveHandle = null;
   let driveState = null; // result of SP1Fat32Drive.readDriveInventory()
-  let activeOp = null; // { kind: 'encode'|'sync', abortCtrl, startedMs }
+  let activeOp = null; // { kind: 'encode'|'sync'|'ai-split', abortCtrl, startedMs }
   let dragSrcId = null;
   let syncCompleted = false;
+  let stemSplitterPromise = null;
 
   // Multi-worker pool
   const POOL_SIZE = Math.min(Math.max(2, (navigator.hardwareConcurrency || 4) - 1), 4);
@@ -72,7 +85,7 @@
   function matchesLogFilter(e) {
     if (logFilter === 'all') return true;
     if (logFilter === 'drive') return e.cat === 'USB' || e.cat === 'FAT32' || e.cat === 'INV';
-    if (logFilter === 'codec') return e.cat === 'CODEC';
+    if (logFilter === 'codec') return e.cat === 'CODEC' || e.cat === 'AI';
     if (logFilter === 'error') return e.level === 'warn' || e.level === 'error' || e.cat === 'ERR';
     return true;
   }
@@ -114,7 +127,7 @@
   function buildSupportBundle() {
     const D = window.SP1Fat32Drive;
     const lines = [
-      '=== dub+special /convert Support Log ===',
+      '=== dub+special /library Support Log ===',
       `Time: ${new Date().toISOString()}`,
       `UA: ${navigator.userAgent}`,
       `DirectoryPicker: ${Boolean(D && D.isSupported())} | Platform: ${D ? D.detectPlatform() : '?'} | Workers: ${POOL_SIZE}`,
@@ -399,7 +412,10 @@
       $('segDriveUsed').style.width = pct(st.driveUsedBytes);
       $('segQueued').style.width = pct(st.queuedBytes);
 
-      $('legDriveUsed').innerHTML = `<i class="leg-dot r1"></i>On DUBSPECIAL ${fmtBytes(st.driveUsedBytes)}`;
+      const driveLabel = (driveState && driveState.driveName) || (activeDriveHandle && activeDriveHandle.name) || 'DUBSPECIAL';
+      const legDot = document.createElement('i');
+      legDot.className = 'leg-dot r1';
+      $('legDriveUsed').replaceChildren(legDot, document.createTextNode(`On ${driveLabel} ${fmtBytes(st.driveUsedBytes)}`));
       $('legDriveUsed').hidden = !activeDriveHandle || (driveState && driveState.needsFormat);
       $('legQueued').innerHTML = `<i class="leg-dot queued"></i>+Queued ${fmtBytes(st.queuedBytes)}`;
       $('legQueued').hidden = st.queuedBytes === 0;
@@ -433,12 +449,37 @@
     const driveReady = Boolean(activeDriveHandle && driveState && !driveState.needsFormat);
     $('btnTransfer').disabled = busy || !driveReady || !hasChanges || st.overflow;
     $('btnExportImg').disabled = busy || localItems.length === 0;
+    const aiBtn = $('btnAiSplit');
+    const canAiSplit = queue.some(isAiSplittableItem);
+    if (aiBtn) aiBtn.disabled = busy || !canAiSplit;
+    const mobileNote = $('aiSplitMobileNote');
+    if (mobileNote) {
+      const plat = D.detectPlatform();
+      const isTouchNarrow = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(pointer: coarse)').matches && window.innerWidth <= 900;
+      const showMobileNote = plat === 'ios' || plat === 'android' || isTouchNarrow;
+      mobileNote.hidden = !(showMobileNote && (canAiSplit || (activeOp && activeOp.kind === 'ai-split')));
+      if (!mobileNote.hidden) {
+        mobileNote.textContent = trKey('conv.ai.mobileNote', 'Best on desktop — AI stem separation uses ~1 GB RAM and may reload mobile browser tabs.');
+      }
+    }
     $('dropZone').classList.toggle('is-locked', busy);
     $('selCodec').disabled = busy;
     $('chkHeadroom').disabled = busy;
     if ($('btnRefresh')) $('btnRefresh').disabled = busy;
     if ($('btnChangeDrive')) $('btnChangeDrive').disabled = busy;
     if ($('btnOpenDrive')) $('btnOpenDrive').disabled = busy;
+  }
+
+  function isAiSplittableItem(item) {
+    return Boolean(
+      item &&
+      item.origin === 'local' &&
+      !item.isStem &&
+      !item.stemWav &&
+      item.sourceFiles &&
+      item.sourceFiles.length === 1 &&
+      !/\.qoa$/i.test(item.sourceFiles[0].name)
+    );
   }
 
   // ---- Focus-Preserving Track Table ----
@@ -720,6 +761,20 @@
           downloadSingleItem(item, idx + 1).catch((err) => setStatus(`Download failed: ${err.message}`, 'warn', true));
         }, busy, 'download-btn'));
       }
+      if (isAiSplittableItem(item)) {
+        const aiRowBtn = document.createElement('button');
+        aiRowBtn.type = 'button';
+        aiRowBtn.className = 'btn small';
+        aiRowBtn.dataset.action = 'ai-split';
+        aiRowBtn.dataset.itemId = String(item.id);
+        aiRowBtn.textContent = trKey('conv.ai.rowBtn', '4 Stems');
+        aiRowBtn.title = trKey('conv.ai.btn', 'Split into 4 Stems (AI)');
+        aiRowBtn.disabled = busy;
+        aiRowBtn.addEventListener('click', () => {
+          splitItemWithAi(item.id);
+        });
+        acts.appendChild(aiRowBtn);
+      }
       if (item.origin === 'device-fat32') {
         if (item.pendingDelete) {
           acts.appendChild(mkBtn('↩', 'Undo delete', () => { item.pendingDelete = false; renderQueue(); }, busy));
@@ -858,6 +913,172 @@
       for (let i = 0; i < len; i++) inter[i * ch + c] = d[i];
     }
     return { samples: inter, channels: ch, sampleRate: buf.sampleRate, totalFrames: len };
+  }
+
+  function setAiCard(visible, pct, statusText, indeterminate = false) {
+    const card = $('aiSplitCard');
+    const bar = $('aiSplitProgressBar');
+    const statusEl = $('aiSplitStatus');
+    if (card) card.hidden = !visible;
+    if (!visible) return;
+    if (bar) {
+      if (indeterminate) {
+        bar.removeAttribute('value');
+      } else {
+        bar.value = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+      }
+    }
+    if (statusEl && statusText !== undefined) {
+      statusEl.textContent = statusText;
+    }
+  }
+
+  function loadStemSplitter() {
+    if (window.SP1StemSplitter) return Promise.resolve(window.SP1StemSplitter);
+    if (stemSplitterPromise) return stemSplitterPromise;
+    stemSplitterPromise = new Promise((resolve, reject) => {
+      const sc = document.createElement('script');
+      sc.src = new URL(ASSETS.stemSplitter || './vendor/sp1-stem-splitter.js', location.href).href;
+      sc.onload = () => {
+        if (window.SP1StemSplitter) resolve(window.SP1StemSplitter);
+        else {
+          stemSplitterPromise = null;
+          reject(new Error('SP1StemSplitter failed to initialize'));
+        }
+      };
+      sc.onerror = () => {
+        stemSplitterPromise = null;
+        reject(new Error('Failed to load AI stem splitter module'));
+      };
+      document.head.appendChild(sc);
+    });
+    return stemSplitterPromise;
+  }
+
+  async function decodeSourceForAi(file) {
+    if (/\.wav$/i.test(file.name)) {
+      const ab = await file.arrayBuffer();
+      const dec = window.SP1Codecs.decodeWavMultichannel(new Uint8Array(ab));
+      const leftF32 = new Float32Array(dec.channelData[0]);
+      const rightF32 = dec.channels > 1 ? new Float32Array(dec.channelData[1]) : leftF32.slice();
+      return { leftF32, rightF32, sampleRate: dec.sampleRate };
+    }
+    const ab = await file.arrayBuffer();
+    const ctx = getSharedAudioCtx();
+    const buf = await ctx.decodeAudioData(ab);
+    const leftF32 = new Float32Array(buf.getChannelData(0));
+    const rightF32 = buf.numberOfChannels > 1 ? new Float32Array(buf.getChannelData(1)) : leftF32.slice();
+    return { leftF32, rightF32, sampleRate: buf.sampleRate };
+  }
+
+  async function splitItemWithAi(itemId) {
+    if (activeOp) return false;
+    const item = itemId != null
+      ? queue.find((q) => q.id === itemId)
+      : queue.find(isAiSplittableItem);
+    if (!isAiSplittableItem(item)) {
+      setStatus(trKey('conv.ai.noTrack', 'Add a stereo audio track first to split into 4 stems.'), 'warn');
+      return false;
+    }
+
+    if (activeAudio && activeAudio.itemId === item.id) stopAudition();
+
+    const abortCtrl = new AbortController();
+    activeOp = { kind: 'ai-split', abortCtrl, startedMs: performance.now() };
+    updateStorageAndFooterUi();
+    setAiCard(true, 0, trKey('conv.ai.loading', 'Loading AI stem splitter...'), true);
+    addLog('info', 'AI', `Starting AI 4-stem split for "${item.title}"`);
+
+    let succeeded = false;
+    try {
+      const splitter = await loadStemSplitter();
+      if (abortCtrl.signal.aborted) {
+        throw Object.assign(new Error('AI stem split cancelled'), { name: 'AbortError' });
+      }
+      const decoded = await decodeSourceForAi(item.sourceFiles[0]);
+      if (abortCtrl.signal.aborted) {
+        throw Object.assign(new Error('AI stem split cancelled'), { name: 'AbortError' });
+      }
+
+      const res = await splitter.splitAudio({
+        leftF32: decoded.leftF32,
+        rightF32: decoded.rightF32,
+        sampleRate: decoded.sampleRate,
+        signal: abortCtrl.signal,
+        onProgress: (p) => {
+          if (p.phase === 'cache') {
+            setAiCard(true, 10, trKey('conv.ai.cache', 'Loaded AI model from browser cache'), false);
+          } else if (p.phase === 'download') {
+            const label = trKey('conv.ai.download', 'Downloading AI model (cached for future use)');
+            setAiCard(true, p.pct, `${label} · ${p.detail}`, false);
+          } else if (p.phase === 'init') {
+            const label = trKey('conv.ai.init', 'Initializing AI runtime');
+            setAiCard(true, 15, `${label} · ${p.detail}`, p.pct < 100);
+          } else if (p.phase === 'resample') {
+            const label = trKey('conv.ai.resample', 'Resampling audio');
+            setAiCard(true, p.pct >= 90 ? 98 : 18, `${label} · ${p.detail}`, false);
+          } else if (p.phase === 'split') {
+            const label = trKey('conv.ai.split', 'Splitting into 4 stems');
+            setAiCard(true, p.pct, `${label} · ${p.detail}`, false);
+          }
+        }
+      });
+
+      const stemFiles = [];
+      const stemNames = [];
+      for (const st of res.stems) {
+        const len = st.leftF32.length;
+        const inter = new Float32Array(len * 2);
+        for (let i = 0; i < len; i++) {
+          inter[i * 2] = st.leftF32[i];
+          inter[i * 2 + 1] = st.rightF32[i];
+        }
+        const wavBytes = window.SP1Codecs.encodeWav(inter, 2, res.sampleRate || 48000, 16, { dither: true });
+        stemFiles.push(new File([wavBytes], `${st.name}.wav`, { type: 'audio/wav' }));
+        stemNames.push(st.name);
+      }
+
+      item.isStem = true;
+      item.stemWav = false;
+      item.streamCount = 4;
+      item.streamNames = stemNames;
+      item.channels = 2;
+      item.sampleRate = res.sampleRate || 48000;
+      item.totalFrames = res.stems[0] ? res.stems[0].leftF32.length : item.totalFrames;
+      item.sourceFiles = stemFiles;
+      item.passthrough = false;
+      item.passthroughFile = null;
+      item.passthroughSize = 0;
+      item.encodedStreams = null;
+      item.encError = null;
+      item.status = 'Queued';
+      item.statusTone = 'pending';
+      item.progressPct = 0;
+
+      addLog('ok', 'AI', `Split "${item.title}" into 4 stems [${stemNames.join(', ')}] via ${(res.backend || 'wasm').toUpperCase()}`);
+      succeeded = true;
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        addLog('warn', 'AI', `AI stem split cancelled for "${item.title}"`);
+        setStatus(trKey('conv.ai.cancelled', 'AI stem split cancelled.'), '');
+      } else {
+        addLog('error', 'AI', err && err.message ? err.message : String(err));
+        setStatus(`${trKey('conv.ai.failed', 'AI stem split failed')}: ${err && err.message ? err.message : err}`, 'warn', true);
+      }
+    } finally {
+      activeOp = null;
+      setAiCard(false);
+      renderQueue();
+    }
+
+    if (succeeded) {
+      const ok = await encodePendingItems();
+      if (ok) {
+        setStatus(`${trKey('conv.ai.done', 'Split into 4 stems (Bass · Drums · Lead · Riddim) and encoded ready for DUBSPECIAL.')}`, 'ok');
+      }
+      return ok;
+    }
+    return false;
   }
 
   async function encodePendingItems() {
@@ -1179,6 +1400,15 @@
   async function loadInventoryFromDrive(rootHandle) {
     setStatus('Reading SP-1 FAT32 drive...');
     const inv = await window.SP1Fat32Drive.readDriveInventory(rootHandle);
+    if (!inv.needsFormat && inv.isLikelySp1Drive === false) {
+      activeDriveHandle = null;
+      driveState = null;
+      $('formatPromptBox').hidden = true;
+      addLog('warn', 'FAT32', `Rejected folder "${inv.driveName}" — not an SP-1 DUBSPECIAL drive (missing /tracks/ and /stems/)`);
+      renderQueue();
+      setStatus(`Selected folder "${inv.driveName}" is not an SP-1 DUBSPECIAL drive (missing /tracks/ and /stems/). Click Open SP-1 Drive and choose DUBSPECIAL under Locations.`, 'warn', true);
+      return null;
+    }
     driveState = inv;
 
     if (inv.needsFormat) {
@@ -1241,7 +1471,7 @@
       return null;
     }
     try {
-      const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+      const handle = await window.showDirectoryPicker({ id: 'dubspecial-drive', mode: 'readwrite' });
       return await openDriveHandle(handle);
     } catch (err) {
       if (err && err.name === 'AbortError') return null;
@@ -1266,10 +1496,13 @@
     const abortCtrl = new AbortController();
     activeOp = { kind: 'sync', abortCtrl, startedMs: performance.now() };
     updateStorageAndFooterUi();
+    setOpCard(true, 'Writing', 'Preparing DUBSPECIAL sync...', '0%', 0);
+    addLog('info', 'FAT32', 'Starting Write to SP-1 Drive...');
     try {
       await window.SP1Fat32Drive.syncToDrive(activeDriveHandle, queue, (prog) => {
         const speedTxt = prog.speedBps > 0 ? ` · ${(prog.speedBps / 1024).toFixed(0)} KB/s` : '';
-        setOpCard(true, 'Writing', `Writing ${prog.label} to DUBSPECIAL...`, `${Math.round(prog.pct)}%${speedTxt}`, prog.pct);
+        const bytesTxt = prog.total > 0 ? `${fmtBytes(prog.done)} / ${fmtBytes(prog.total)} · ` : '';
+        setOpCard(true, 'Writing', `Writing ${prog.label} to DUBSPECIAL...`, `${bytesTxt}${Math.round(prog.pct)}%${speedTxt}`, prog.pct);
       }, { signal: abortCtrl.signal });
 
       syncCompleted = true;
@@ -1381,6 +1614,21 @@
       $('btnOptionsToggle').setAttribute('aria-expanded', String(open));
     });
 
+    // AI 4-stem split actions
+    if ($('btnAiSplit')) {
+      $('btnAiSplit').addEventListener('click', () => {
+        const target = queue.find(isAiSplittableItem);
+        if (target) splitItemWithAi(target.id);
+      });
+    }
+    if ($('btnAiSplitCancel')) {
+      $('btnAiSplitCancel').addEventListener('click', () => {
+        if (!activeOp || activeOp.kind !== 'ai-split') return;
+        activeOp.abortCtrl.abort();
+        if (window.SP1StemSplitter) window.SP1StemSplitter.terminate();
+      });
+    }
+
     // Cancel active operation
     $('btnCancelOp').addEventListener('click', () => {
       if (!activeOp) return;
@@ -1429,7 +1677,7 @@
       const blob = new Blob([buildSupportBundle()], { type: 'text/plain;charset=utf-8' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = `dub-special-convert-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.log`;
+      a.download = `dub-special-library-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.log`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 1500);
     });
@@ -1456,13 +1704,26 @@
       updateStorageAndFooterUi();
     },
     ingestFiles,
+    encodePendingItems,
+    splitItemWithAi,
+    loadStemSplitter,
     writeChangesToDrive,
     exportReadyToDropZip,
     getState: () => ({
       hasDrive: Boolean(activeDriveHandle),
       driveState,
       queueCount: queue.length,
-      syncCompleted
+      syncCompleted,
+      queue: queue.map((q) => ({
+        id: q.id,
+        title: q.title,
+        artist: q.artist,
+        isStem: Boolean(q.isStem),
+        codec: q.codec,
+        streamNames: q.streamNames || [],
+        status: q.status,
+        hasSourceFiles: Boolean(q.sourceFiles && q.sourceFiles.length)
+      }))
     })
   };
 

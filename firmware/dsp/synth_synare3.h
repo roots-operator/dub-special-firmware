@@ -99,6 +99,14 @@ typedef struct {
 typedef struct {
     float sr;
     float sr_int;
+    float inv_sr;
+    float thump_dec;
+    float thump_lp_alpha;
+    float click_dec;
+    float dc_alpha;
+    float lp_alpha;
+    float hold_alpha;
+    float auto_fade_step;
     synare_voice_t voices[2];
     uint8_t cur_voice_idx;
     uint8_t up_phase;

@@ -47,6 +47,13 @@ void r1_qoa_decode_slice(r1_qoa_lms_t *lms,
                          size_t num_samples,
                          int16_t *out_i16);
 
+/* Decode num_slices full 20-sample slices for a single channel spaced by stride_bytes. */
+void r1_qoa_decode_slices_ch(r1_qoa_lms_t *lms,
+                             const uint8_t *slices_base,
+                             size_t stride_bytes,
+                             size_t num_slices,
+                             int16_t *out_i16);
+
 /* Standalone Flash-ROM voice prompt player ("No stem tracks.", 24 kHz mono QOA -> 48 kHz).
  * Zero dynamic allocation; compact state fits inside mode1_stem_deck_t. */
 typedef struct {

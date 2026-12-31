@@ -28,6 +28,7 @@ typedef struct {
 bool hal_emmc_init(void);
 void hal_emmc_deinit(void);
 void hal_emmc_stop_stream(void);
+void hal_emmc_set_strict_read_crc(bool enable);
 bool hal_emmc_is_ready(void);
 const hal_emmc_info_t *hal_emmc_info(void);
 
@@ -54,6 +55,12 @@ hal_emmc_async_status_t hal_emmc_read_blocks_async_poll(void);
 bool hal_emmc_read_sector8k_async_start(uint32_t sector_8k, void *dst_8192);
 hal_emmc_async_status_t hal_emmc_read_sector8k_async_poll(void);
 void hal_emmc_async_abort(void);
+
+/* Zero-IRQ polled non-blocking CMD18 multi-block read (safe alongside I2S DSP;
+ * never enables SPIM3_IRQn). block_count in [1..16]; dst must be 4-byte aligned. */
+bool hal_emmc_poll_read_start(uint32_t lba_512, uint8_t block_count, void *dst);
+hal_emmc_async_status_t hal_emmc_poll_read_step(void);
+void hal_emmc_poll_read_abort(void);
 
 #ifdef DUBSPECIAL_HOST_TEST
 typedef bool (*hal_emmc_host_read_fn)(uint32_t lba_512, uint32_t count, void *dst, void *ctx);

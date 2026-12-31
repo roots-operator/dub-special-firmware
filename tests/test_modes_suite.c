@@ -3210,6 +3210,7 @@ static void test_r1_index_sp1f_mode2_voice_and_glitch(void) {
     ASSERT_TRUE(emmc_album_is_valid(&m1->deck.album) && emmc_album_has_stems(&m1->deck.album) && m1->deck.has_playable_song,
                 "Mode 2 mounts 4-stem QOA track from SP1R1IDX");
     ASSERT_TRUE(emmc_stream_deck_set_playing(&m1->deck, true), "Start 4-stem QOA playback");
+    ASSERT_TRUE(m1->deck.ring_head >= 512U, "Mode 2 4-stem QOA PCM ring primed >= 512 frames");
     float cv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const float tv_muted[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const float tv_s0[4] = {1.0f, 0.0f, 0.0f, 0.0f};
@@ -3230,7 +3231,149 @@ static void test_r1_index_sp1f_mode2_voice_and_glitch(void) {
     float pk_on = 0.0f;
     for (int i = 0; i < 128; i++) if (fabsf(dl[i]) > pk_on) pk_on = fabsf(dl[i]);
     ASSERT_TRUE(!stv && pk_on > 0.1f, "Unmuted stem 0 renders audible output via Mode 2 mix");
-    free(m1); free(dsp); free(sb); free(img);
+    /* Drain across >2048 frames (PCM ring wrap + multiple EOF wraps) with 0 starves & locked stems */
+    for (int b = 0; b < 24; b++) {
+        emmc_stream_deck_service_io(&m1->deck);
+        memset(dl, 0, sizeof(dl)); memset(dr, 0, sizeof(dr));
+        stv = emmc_stream_deck_read_stems_mix(&m1->deck, 128U, cv, tv_s0, ce, te, cr, tr,
+                                              1.0f, true, dl, dr, NULL, NULL, &any_e, &clk);
+        ASSERT_TRUE(!stv, "Mode 2 4-stem QOA PCM ring wrap does not starve");
+        ASSERT_TRUE(m1->deck.cur_stem_env[0] > 40U && m1->deck.cur_stem_env[1] == 0U,
+                    "Mode 2 4-stem QOA stems remain phase-locked across ring wrap");
+    }
+    ASSERT_TRUE(m1->deck.ring_starve_count == 0U, "Mode 2 4-stem QOA ring_starve_count == 0");
+    free(m1);
+
+    /* Same 4-stem QOA track through Mode 1 decoded PCM SPSC ring (wrap across 4096 frames) */
+    mode4_preamp_t *m4 = calloc(1U, sizeof(*m4));
+    mode4_init(m4, dsp);
+    ASSERT_TRUE(emmc_album_is_valid(&m4->deck.album) && m4->deck.has_playable_song,
+                "Mode 1 mounts 4-stem QOA track from SP1R1IDX");
+    ASSERT_TRUE(emmc_stream_deck_set_playing(&m4->deck, true), "Start Mode 1 4-stem QOA playback");
+    ASSERT_TRUE(m4->deck.ring_head >= 512U, "Mode 1 4-stem QOA PCM ring primed >= 512 frames");
+    float pk_m1 = 0.0f;
+    for (int b = 0; b < 40; b++) {
+        emmc_stream_deck_service_io(&m4->deck);
+        memset(dl, 0, sizeof(dl)); memset(dr, 0, sizeof(dr));
+        stv = emmc_stream_deck_read_unity(&m4->deck, dl, dr, 128U);
+        ASSERT_TRUE(!stv, "Mode 1 4-stem QOA PCM ring wrap does not starve");
+        for (int i = 0; i < 128; i++) if (fabsf(dl[i]) > pk_m1) pk_m1 = fabsf(dl[i]);
+    }
+    ASSERT_TRUE(pk_m1 > 0.1f && m4->deck.ring_starve_count == 0U,
+                "Mode 1 4-stem QOA drains audible audio across 4096-frame wrap with 0 starves");
+    free(m4); free(dsp); free(sb); free(img);
+
+    /* 6. Verify 512-byte sector alignment stays locked across >4 KiB QOA refills (audio_start=8) */
+    {
+        const uint32_t al_blks = total_blks;
+        uint8_t *al_img = calloc(al_blks, 512U);
+        sp1_r1_superblock_t *al_sb = calloc(1U, sizeof(*al_sb));
+        ASSERT_TRUE(al_img != NULL && al_sb != NULL, "Alloc alignment QOA test image");
+        const uint32_t qoa_fs = 5120U; /* 256 slices/frame -> fz = 4136 B */
+        const uint32_t qoa_fz = 8U + 2U * (16U + 256U * 8U);
+        const uint32_t qoa_total = 8U + 3U * qoa_fz; /* 12,416 B (> 3x 4 KiB ring) */
+        uint8_t *q = al_img + (size_t)R1_DATA_BASE_WIPED_LBA * 512U;
+        memcpy(q, "qoaf", 4U);
+        uint32_t tot_s = qoa_fs * 3U;
+        q[4] = (uint8_t)(tot_s >> 24); q[5] = (uint8_t)(tot_s >> 16);
+        q[6] = (uint8_t)(tot_s >> 8);  q[7] = (uint8_t)tot_s;
+        for (uint32_t f = 0U; f < 3U; f++) {
+            uint8_t *fh = q + 8U + f * qoa_fz;
+            fh[0] = 2U; fh[1] = 0x00U; fh[2] = 0xBBU; fh[3] = 0x80U;
+            fh[4] = (uint8_t)(qoa_fs >> 8); fh[5] = (uint8_t)qoa_fs;
+            fh[6] = (uint8_t)(qoa_fz >> 8); fh[7] = (uint8_t)qoa_fz;
+        }
+        hal_emmc_host_set_rw_backing(al_img, (size_t)al_blks * 512U);
+        memcpy(al_sb->hdr.magic, R1_SUPERBLOCK_MAGIC_STR, R1_SUPERBLOCK_MAGIC_LEN);
+        al_sb->hdr.version = R1_SUPERBLOCK_VERSION;
+        al_sb->hdr.flags = R1_SB_FLAG_WIPED_STOCK;
+        al_sb->hdr.seq_gen = 10U;
+        al_sb->hdr.data_base_lba512 = R1_DATA_BASE_WIPED_LBA;
+        al_sb->hdr.data_next_lba512 = R1_DATA_BASE_WIPED_LBA + 32U;
+        al_sb->hdr.num_songs = 1U;
+        al_sb->songs[0].codec = R1_CODEC_QOA;
+        al_sb->songs[0].stream_count = 1U;
+        al_sb->songs[0].channels_per_str = 2U;
+        al_sb->songs[0].bits_per_sample = 16U;
+        al_sb->songs[0].sample_rate = 48000U;
+        al_sb->songs[0].total_frames = tot_s;
+        al_sb->songs[0].stream_lba512[0] = R1_DATA_BASE_WIPED_LBA;
+        al_sb->songs[0].stream_bytes[0] = qoa_total;
+        al_sb->hdr.crc32_ieee = r1_superblock_compute_crc((const uint8_t *)al_sb);
+        ASSERT_TRUE(emmc_r1_index_write_atomic((const uint8_t *)al_sb, false, 0U),
+                    "Write alignment QOA R1 superblock");
+        sp1_dsp_rack_t *adsp = calloc(1U, sizeof(*adsp));
+        mode4_preamp_t *am4 = calloc(1U, sizeof(*am4));
+        mode4_init(am4, adsp);
+        ASSERT_TRUE(emmc_stream_deck_set_playing(&am4->deck, true), "Start alignment QOA track");
+        ASSERT_TRUE((am4->deck.r1_str[0].byte_pos & 511U) == 0U,
+                    "QOA byte_pos aligns to 512B boundary immediately after prime");
+        float al_l[128], al_r[128];
+        for (int b = 0; b < 64; b++) {
+            emmc_stream_deck_service_io(&am4->deck);
+            ASSERT_TRUE(!emmc_stream_deck_read_unity(&am4->deck, al_l, al_r, 128U),
+                        "Alignment QOA does not starve");
+            uint32_t bp = am4->deck.r1_str[0].byte_pos;
+            if (bp < qoa_total) {
+                ASSERT_TRUE((bp & 511U) == 0U,
+                            "QOA byte_pos stays 512B aligned during steady-state refills");
+            }
+        }
+        free(am4); free(adsp); free(al_sb); free(al_img);
+    }
+
+    /* 7. Bit-exact regression: r1_qoa_decode_slices_ch vs r1_qoa_decode_slice across 8 stereo slices */
+    {
+        uint8_t sbuf[8 * 16];
+        for (size_t k = 0U; k < 8U; k++) {
+            uint8_t sf = (uint8_t)((k * 2U + 1U) & 0x0FU);
+            sbuf[k * 16U + 0U] = (uint8_t)((sf << 4) | 0x05U);
+            sbuf[k * 16U + 8U] = (uint8_t)((((sf + 3U) & 0x0FU) << 4) | 0x0AU);
+            for (size_t b = 1U; b < 8U; b++) {
+                sbuf[k * 16U + b]      = (uint8_t)((k * 37U + b * 53U) & 0xFFU);
+                sbuf[k * 16U + 8U + b] = (uint8_t)((k * 71U + b * 29U) & 0xFFU);
+            }
+        }
+        r1_qoa_lms_t ref_l = { { 100, -250, 420, -180 }, { 2048, -1024, 512, 256 } };
+        r1_qoa_lms_t bat_l = ref_l;
+        int16_t ref_out[160], bat_out[160];
+        for (size_t k = 0U; k < 8U; k++) {
+            r1_qoa_decode_slice(&ref_l, sbuf + k * 16U, 20U, ref_out + k * 20U);
+        }
+        r1_qoa_decode_slices_ch(&bat_l, sbuf, 16U, 8U, bat_out);
+        ASSERT_TRUE(memcmp(ref_out, bat_out, sizeof(ref_out)) == 0 &&
+                    memcmp(&ref_l, &bat_l, sizeof(ref_l)) == 0,
+                    "r1_qoa_decode_slices_ch matches r1_qoa_decode_slice bit-for-bit (0 LSB)");
+    }
+
+    /* 8. Verify wheel_up_capture_block CLZ u-law matches reference bit-search across [-1, +1] */
+    {
+        wheel_up_t *wu = calloc(1U, sizeof(*wu));
+        ASSERT_TRUE(wu != NULL, "Alloc wheel_up_t");
+        wheel_up_init(wu, 48000.0f);
+        float in_l[128], in_r[128];
+        for (int i = 0; i < 128; i++) {
+            float v = -1.0f + (2.0f * (float)i) / 127.0f;
+            in_l[i] = v; in_r[i] = v;
+        }
+        wheel_up_capture_block(wu, in_l, in_r, 128U);
+        ASSERT_TRUE(wu->captured_samples == 32U, "wheel_up_capture_block captured 32 4:1 u-law samples");
+        for (int g = 0; g < 32; g++) {
+            float avg = 0.125f * ((in_l[g * 4] + in_r[g * 4]) + (in_l[g * 4 + 1] + in_r[g * 4 + 1]) +
+                                  (in_l[g * 4 + 2] + in_r[g * 4 + 2]) + (in_l[g * 4 + 3] + in_r[g * 4 + 3]));
+            float cl = (avg < -0.9999f) ? -0.9999f : ((avg > 0.9999f) ? 0.9999f : avg);
+            int32_t pcm = (int32_t)(cl * 32767.0f);
+            uint8_t sign = 0U;
+            if (pcm < 0) { pcm = -pcm; sign = 0x80U; }
+            if (pcm > 32635) pcm = 32635;
+            pcm += 0x84;
+            uint32_t exp = 7U;
+            for (uint32_t m = 0x4000U; (pcm & (int32_t)m) == 0 && exp > 0U; exp--, m >>= 1) {}
+            uint8_t ref_u = (uint8_t)~(sign | (exp << 4) | ((uint32_t)(pcm >> (exp + 3U)) & 0x0FU));
+            ASSERT_TRUE(wu->ring[g] == ref_u, "wheel_up CLZ u-law matches reference bit-search");
+        }
+        free(wu);
+    }
 }
 
 static void test_r1_codec_optimizations(void) {
@@ -3862,6 +4005,14 @@ static void test_mkfs_fat32_and_album_preservation(void) {
                     memcmp(&root[32], "TRACKS     ", 11U) == 0 &&
                     memcmp(&root[64], "STEMS      ", 11U) == 0,
                     "Root Dir has DUBSPECIAL label + /tracks/ + /stems/");
+        ASSERT_TRUE(root[96] == 0x42U && root[96 + 11] == 0x0FU &&
+                    root[128] == 0x01U && root[128 + 11] == 0x0FU &&
+                    memcmp(&root[160], "METADA~1   ", 11U) == 0 &&
+                    root[160 + 11] == 0x22U &&
+                    rd_le16_t(&root[160 + 20]) == 0U &&
+                    rd_le16_t(&root[160 + 26]) == 0U &&
+                    rd_le32_t(&root[160 + 28]) == 0U,
+                    "Root Dir includes zero-byte hidden .metadata_never_index");
 
         /* Stale SP1R1IDX zeroed */
         ASSERT_TRUE(big[R1_SUPERBLOCK_PRIMARY_LBA * 512U] == 0U &&

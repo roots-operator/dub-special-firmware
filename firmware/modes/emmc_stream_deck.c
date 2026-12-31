@@ -8,6 +8,7 @@
 #include "emmc_fat32_reader.h"
 #include "../bsp/bsp_sp1.h"
 #include "../dsp/soft_clip.h"
+#include "../hal/hal_audio.h"
 #include <string.h>
 
 void emmc_stream_deck_init(emmc_stream_deck_t *d) {
@@ -93,8 +94,11 @@ static void deck_read_one_sp1f_sync(emmc_stream_deck_t *d) {
 
 void emmc_stream_deck_reset_ring(emmc_stream_deck_t *d) {
     if (!d) return;
+    hal_emmc_poll_read_abort();
     hal_emmc_async_abort();
     d->io_in_flight = false;
+    d->poll_bytes = 0U;
+    d->poll_stem = 0U;
     hal_emmc_stop_stream();
     uint32_t primask = __get_PRIMASK();
     __disable_irq();
@@ -327,6 +331,49 @@ static __attribute__((noinline)) bool deck_r1_read_bytes_s(
     return true;
 }
 
+static inline uint8_t *deck_r1_flac_bs_buf(emmc_stream_deck_t *d, uint8_t s) {
+    return (d->active_stream_count == 4U)
+               ? d->arena.flac.p4.bs_buf[s]
+               : d->arena.flac.p1.bs_buf;
+}
+
+static void deck_r1_out_m1_ptrs(emmc_stream_deck_t *d,
+                                float **out_l, float **out_r, uint32_t *out_cap) {
+    if (d->active_codec == R1_CODEC_QOA) {
+        *out_l = d->arena.qoa.out.m1.l;
+        *out_r = d->arena.qoa.out.m1.r;
+        *out_cap = EMMC_PCM_OUT_QOA_M1_FRAMES;
+    } else if (d->active_codec == R1_CODEC_FLAC) {
+        if (d->active_stream_count == 4U) {
+            *out_l = d->arena.flac.p4.out.m1.l;
+            *out_r = d->arena.flac.p4.out.m1.r;
+            *out_cap = EMMC_PCM_OUT_FLAC4_M1_FRAMES;
+        } else {
+            *out_l = d->arena.flac.p1.out.l;
+            *out_r = d->arena.flac.p1.out.r;
+            *out_cap = EMMC_PCM_OUT_FLAC1_M1_FRAMES;
+        }
+    } else {
+        *out_l = d->arena.r1_pcm.out.m1.l;
+        *out_r = d->arena.r1_pcm.out.m1.r;
+        *out_cap = EMMC_PCM_OUT_PCM_M1_FRAMES;
+    }
+}
+
+static void deck_r1_out_m2_ptr(emmc_stream_deck_t *d,
+                               int16_t (**out_m2)[8], uint32_t *out_cap) {
+    if (d->active_codec == R1_CODEC_QOA) {
+        *out_m2 = d->arena.qoa.out.m2;
+        *out_cap = EMMC_PCM_OUT_QOA_M2_FRAMES;
+    } else if (d->active_codec == R1_CODEC_FLAC) {
+        *out_m2 = d->arena.flac.p4.out.m2;
+        *out_cap = EMMC_PCM_OUT_FLAC4_M2_FRAMES;
+    } else {
+        *out_m2 = d->arena.r1_pcm.out.m2;
+        *out_cap = EMMC_PCM_OUT_PCM_M2_FRAMES;
+    }
+}
+
 static bool deck_r1_init_stream(emmc_stream_deck_t *d) {
     const emmc_unified_song_t *song = &d->album.songs[d->song_idx];
     uint8_t nstr = (song->stream_count == 4U) ? 4U : 1U;
@@ -376,11 +423,12 @@ static bool deck_r1_init_stream(emmc_stream_deck_t *d) {
             st->cons_pos = 8U;
             if (s == 0U && fh.total_samples > 0U) d->song_frames = fh.total_samples;
         } else if (song->codec == R1_CODEC_FLAC) {
-            size_t cap = sizeof(d->arena.flac.bs_buf[s]);
+            uint8_t *bs = deck_r1_flac_bs_buf(d, s);
+            size_t cap = 4096U;
             size_t take = (st->total_bytes < cap) ? st->total_bytes : cap;
-            if (!deck_r1_read_bytes_s(d, s, 0U, d->arena.flac.bs_buf[s], take)) return false;
+            if (!deck_r1_read_bytes_s(d, s, 0U, bs, take)) return false;
             r1_flac_streaminfo_t si;
-            if (!r1_flac_parse_streaminfo(d->arena.flac.bs_buf[s], take, &si)) return false;
+            if (!r1_flac_parse_streaminfo(bs, take, &si)) return false;
             uint16_t max_bs = (nstr == 4U) ? R1_FLAC_PROFILE_A_BS : R1_FLAC_PROFILE_B_BS;
             if (si.max_blocksize > max_bs) return false;
             st->audio_start = si.audio_offset;
@@ -389,8 +437,8 @@ static bool deck_r1_init_stream(emmc_stream_deck_t *d) {
             if (s == 0U && si.total_samples > 0U) d->song_frames = si.total_samples;
             st->channels = si.channels;
             st->bps = si.bits_per_sample;
-            int32_t *p0 = (nstr == 4U) ? d->arena.flac.pcm4[s][0] : d->arena.flac.pcm1[0];
-            int32_t *p1 = (nstr == 4U) ? d->arena.flac.pcm4[s][1] : d->arena.flac.pcm1[1];
+            int32_t *p0 = (nstr == 4U) ? d->arena.flac.p4.pcm4[s][0] : d->arena.flac.p1.pcm1[0];
+            int32_t *p1 = (nstr == 4U) ? d->arena.flac.p4.pcm4[s][1] : d->arena.flac.p1.pcm1[1];
             r1_flac_dec_init(&d->codec_st.flac_dec[s], &si, max_bs, 12U, p0, p1);
         } else {
             return false;
@@ -451,6 +499,11 @@ void emmc_stream_deck_select_song(emmc_stream_deck_t *d, uint32_t song_idx, bool
             return;
         }
         if (deck_r1_init_stream(d)) {
+            if (auto_play) {
+                for (uint32_t p = 0U; p < 4U && (uint32_t)(d->ring_head - d->ring_tail) < 512U; p++) {
+                    emmc_stream_deck_service_io(d);
+                }
+            }
             d->playing = auto_play;
             __DSB();
         } else {
@@ -496,16 +549,228 @@ bool emmc_stream_deck_set_playing(emmc_stream_deck_t *d, bool play) {
                 deck_read_one_sp1f_sync(d);
             }
         } else {
-            emmc_stream_deck_service_io(d);
+            for (uint32_t p = 0U; p < 4U && (uint32_t)(d->ring_head - d->ring_tail) < 512U; p++) {
+                emmc_stream_deck_service_io(d);
+            }
         }
     } else {
+        hal_emmc_poll_read_abort();
         hal_emmc_async_abort();
         d->io_in_flight = false;
+        d->poll_bytes = 0U;
         hal_emmc_stop_stream();
     }
     d->playing = play;
     __DSB();
     return true;
+}
+
+static void deck_r1_produce_pcm(emmc_stream_deck_t *d, uint32_t max_frames);
+
+static __attribute__((noinline)) void deck_r1_refill_one_stem(emmc_stream_deck_t *d,
+                                                              uint8_t s,
+                                                              uint8_t codec,
+                                                              bool active_play) {
+    emmc_r1_str_st_t *st = &d->r1_str[s];
+    if (st->total_bytes <= st->audio_start) return;
+    const uint16_t cap = 4096U;
+    uint8_t *buf = (codec == R1_CODEC_FLAC)
+                       ? deck_r1_flac_bs_buf(d, s)
+                       : ((codec == R1_CODEC_QOA)
+                              ? d->arena.qoa.in_buf[s]
+                              : d->arena.r1_pcm.in_buf[s]);
+    for (;;) {
+        if (st->byte_pos >= st->total_bytes) {
+            st->byte_pos = st->audio_start;
+        }
+        uint16_t r_off = st->read_off;
+        uint16_t r_len = st->read_len;
+        uint16_t used = (uint16_t)(r_len - r_off);
+        if (used >= cap) break;
+        uint16_t space = (uint16_t)(cap - used);
+        uint32_t rem_file = st->total_bytes - st->byte_pos;
+        if (active_play) {
+            if (codec == R1_CODEC_FLAC) {
+                if (space < 512U && (uint32_t)space < rem_file) break;
+            } else {
+                if (space < 2560U && used >= 1024U && (uint32_t)space < rem_file) break;
+            }
+        } else if (space < 512U && (uint32_t)space < rem_file) {
+            break;
+        }
+
+        if (used == 0U && (st->byte_pos & 511U) != 0U) {
+            /* Fresh start or post-reset empty ring: read aligned sector 0 and skip misalign
+             * so byte_pos stays 512-byte aligned forever (single CMD18 burst, 0 CMD17 seeks). */
+            uint32_t sec0 = st->byte_pos & ~511U;
+            uint32_t misalign = st->byte_pos & 511U;
+            uint32_t sec_len = ((st->total_bytes - sec0) < 512U) ? (st->total_bytes - sec0) : 512U;
+            if (!deck_r1_read_bytes_s(d, s, sec0, buf, sec_len)) break;
+            st->read_off = (uint16_t)misalign;
+            st->read_len = (uint16_t)sec_len;
+            st->byte_pos = sec0 + sec_len;
+            __DSB();
+        } else if ((st->byte_pos & 511U) != 0U) {
+            /* Mid-stream EOF wrap to unaligned audio_start: advance to next 512-byte boundary. */
+            uint16_t widx = (uint16_t)(r_len & (cap - 1U));
+            uint16_t contig = (uint16_t)(cap - widx);
+            uint32_t take = 512U - (st->byte_pos & 511U);
+            if ((uint32_t)space < take) take = space;
+            if ((uint32_t)contig < take) take = contig;
+            if (rem_file < take) take = rem_file;
+            if (take == 0U) break;
+            if (!deck_r1_read_bytes_s(d, s, st->byte_pos, buf + widx, take)) break;
+            __DSB();
+            st->byte_pos += take;
+            st->read_len = (uint16_t)(r_len + (uint16_t)take);
+        } else {
+            /* Steady-state 512-byte sector-aligned fast path */
+            uint16_t widx = (uint16_t)(r_len & (cap - 1U));
+            uint16_t contig = (uint16_t)(cap - widx);
+            if (contig < 512U && space >= 512U && rem_file >= 512U) {
+                uint8_t wrap512[512];
+                if (!deck_r1_read_bytes_s(d, s, st->byte_pos, wrap512, 512U)) break;
+                memcpy(buf + widx, wrap512, contig);
+                memcpy(buf, wrap512 + contig, 512U - contig);
+                __DSB();
+                st->byte_pos += 512U;
+                st->read_len = (uint16_t)(r_len + 512U);
+            } else {
+                uint32_t take = space;
+                if (active_play && take > 4096U) take = 4096U;
+                if ((uint32_t)contig < take) take = contig;
+                if (rem_file < take) take = rem_file;
+                if (take >= 512U) {
+                    take &= ~511U;
+                } else if (take == 0U) {
+                    break;
+                }
+                if (!deck_r1_read_bytes_s(d, s, st->byte_pos, buf + widx, take)) break;
+                __DSB();
+                st->byte_pos += take;
+                st->read_len = (uint16_t)(r_len + (uint16_t)take);
+            }
+        }
+        if (active_play &&
+            ((uint16_t)(st->read_len - st->read_off) >= 1024U ||
+             st->byte_pos >= st->total_bytes)) {
+            break;
+        }
+        if (hal_audio_needs_fill()) {
+            (void)hal_audio_service();
+        }
+    }
+}
+
+static void deck_r1_poll_emmc(emmc_stream_deck_t *d) {
+    if (!d->io_in_flight ||
+        d->active_codec == R1_CODEC_STOCK ||
+        d->active_codec == R1_CODEC_SP1F) {
+        return;
+    }
+    hal_emmc_async_status_t st = hal_emmc_poll_read_step();
+    if (st == HAL_EMMC_ASYNC_BUSY) {
+        return;
+    }
+    uint8_t s = d->poll_stem;
+    uint16_t nbytes = d->poll_bytes;
+    d->io_in_flight = false;
+    d->poll_bytes = 0U;
+    if (st == HAL_EMMC_ASYNC_DONE && s < 4U) {
+        emmc_r1_str_st_t *str = &d->r1_str[s];
+        __DSB();
+        str->byte_pos += nbytes;
+        str->read_len = (uint16_t)(str->read_len + nbytes);
+    } else if (st == HAL_EMMC_ASYNC_ERROR && s < 4U) {
+        deck_r1_refill_one_stem(d, s, d->active_codec, d->playing);
+    }
+}
+
+static void deck_r1_refill_in_bufs(emmc_stream_deck_t *d) {
+    const emmc_unified_song_t *song = &d->album.songs[d->song_idx];
+    const uint8_t codec = song->codec;
+    const uint8_t nstr = (d->active_stream_count == 4U) ? 4U : 1U;
+    const uint16_t cap = 4096U;
+    const bool active_play = d->playing;
+    if (active_play) {
+        /* Active play: zero-IRQ polled SPIM3 multi-block read overlapped with QOA decode.
+         * Never use async SPIM3_IRQHandler for R1/FAT32 (it preempts hal_audio_service()). */
+        deck_r1_poll_emmc(d);
+        if (d->io_in_flight) {
+            return;
+        }
+        int best_s = -1;
+        uint16_t best_used = 0xFFFFU;
+        for (uint8_t s = 0U; s < nstr; s++) {
+            const emmc_r1_str_st_t *st = &d->r1_str[s];
+            if (st->total_bytes <= st->audio_start) continue;
+            uint32_t bp = (st->byte_pos >= st->total_bytes) ? st->audio_start : st->byte_pos;
+            uint16_t used = (uint16_t)(st->read_len - st->read_off);
+            if (used >= cap) continue;
+            uint16_t space = (uint16_t)(cap - used);
+            uint32_t rem_file = st->total_bytes - bp;
+            bool need = (codec == R1_CODEC_FLAC)
+                            ? (space >= 512U || (uint32_t)space >= rem_file)
+                            : (space >= 2560U || used < 1024U || (uint32_t)space >= rem_file);
+            if (need && used < best_used) {
+                best_used = used;
+                best_s = (int)s;
+            }
+        }
+        if (best_s >= 0) {
+            uint8_t s = (uint8_t)best_s;
+            emmc_r1_str_st_t *st = &d->r1_str[s];
+            uint32_t bp = (st->byte_pos >= st->total_bytes) ? st->audio_start : st->byte_pos;
+            uint16_t used = (uint16_t)(st->read_len - st->read_off);
+            uint16_t space = (uint16_t)(cap - used);
+            uint16_t widx = (uint16_t)(st->read_len & (cap - 1U));
+            uint16_t contig = (uint16_t)(cap - widx);
+            uint32_t rem_file = st->total_bytes - bp;
+            if ((bp & 511U) == 0U && space >= 512U && contig >= 512U && rem_file >= 512U) {
+                uint32_t take = space;
+                if ((uint32_t)contig < take) take = contig;
+                if (rem_file < take) take = rem_file;
+                uint32_t nblks = take >> 9;
+                uint32_t max_blks = (codec == R1_CODEC_FLAC) ? 4U : 6U;
+                if (nblks > max_blks) nblks = max_blks;
+                uint32_t phys_lba = 0U;
+                bool lba_ok = true;
+                if (song->origin == R1_SONG_ORIGIN_FAT32) {
+                    uint32_t avail_blks = 0U;
+                    lba_ok = emmc_fat32_lookup_extent(&d->arena.fat32.ext, s, bp >> 9,
+                                                      &phys_lba, &avail_blks);
+                    if (lba_ok && nblks > avail_blks) nblks = avail_blks;
+                } else {
+                    phys_lba = song->stream_lba512[s] + (bp >> 9);
+                }
+                uint8_t *buf = (codec == R1_CODEC_FLAC)
+                                   ? deck_r1_flac_bs_buf(d, s)
+                                   : ((codec == R1_CODEC_QOA)
+                                          ? d->arena.qoa.in_buf[s]
+                                          : d->arena.r1_pcm.in_buf[s]);
+                if (lba_ok && nblks > 0U &&
+                    hal_emmc_poll_read_start(phys_lba, (uint8_t)nblks, buf + widx)) {
+                    st->byte_pos = bp;
+                    d->io_in_flight = true;
+                    d->poll_stem = s;
+                    d->poll_bytes = (uint16_t)(nblks * 512U);
+                    deck_r1_poll_emmc(d);
+                    return;
+                }
+            }
+            deck_r1_refill_one_stem(d, s, codec, true);
+            if (hal_audio_needs_fill()) {
+                (void)hal_audio_service();
+            }
+        }
+        return;
+    }
+    for (uint8_t s = 0U; s < nstr; s++) {
+        deck_r1_refill_one_stem(d, s, codec, false);
+        if (hal_audio_needs_fill()) {
+            (void)hal_audio_service();
+        }
+    }
 }
 
 void emmc_stream_deck_service_io(emmc_stream_deck_t *d) {
@@ -554,49 +819,9 @@ void emmc_stream_deck_service_io(emmc_stream_deck_t *d) {
         return;
     }
 
-    /* R1 / FAT32 codecs (WAV, IMA, QOA, FLAC): SPSC ring producer in main() context ONLY */
-    uint8_t nstr = (d->active_stream_count == 4U) ? 4U : 1U;
-    uint16_t cap = (song->codec == R1_CODEC_FLAC) ? 4096U : 2048U;
-    for (uint8_t s = 0U; s < nstr; s++) {
-        emmc_r1_str_st_t *st = &d->r1_str[s];
-        if (st->total_bytes <= st->audio_start) continue;
-        uint8_t *buf = (song->codec == R1_CODEC_FLAC)
-                           ? d->arena.flac.bs_buf[s]
-                           : ((song->codec == R1_CODEC_QOA)
-                                  ? d->arena.qoa.in_buf[s]
-                                  : d->arena.r1_pcm.in_buf[s]);
-        for (;;) {
-            if (st->byte_pos >= st->total_bytes) {
-                st->byte_pos = st->audio_start;
-            }
-            uint16_t r_off = st->read_off;
-            uint16_t r_len = st->read_len;
-            uint16_t used = (uint16_t)(r_len - r_off);
-            if (used >= cap) break;
-            uint16_t space = (uint16_t)(cap - used);
-            uint32_t rem_file = st->total_bytes - st->byte_pos;
-            if (space < 512U && (uint32_t)space < rem_file) {
-                break;
-            }
-            uint16_t widx = (uint16_t)(r_len & (cap - 1U));
-            uint16_t contig = (uint16_t)(cap - widx);
-            uint32_t take = space;
-            if ((uint32_t)contig < take) take = contig;
-            if (rem_file < take) take = rem_file;
-            if (take >= 512U) {
-                take &= ~511U;
-            } else if (take == 0U) {
-                break;
-            }
-            if (!deck_r1_read_bytes_s(d, s, st->byte_pos, buf + widx, take)) {
-                break;
-            }
-            __DSB();
-            st->byte_pos += take;
-            st->read_len = (uint16_t)(r_len + (uint16_t)take);
-        }
-    }
-    d->repriming = false;
+    /* R1 / FAT32 codecs (WAV, IMA, QOA, FLAC): main() refills in_bufs & decodes into PCM ring */
+    deck_r1_refill_in_bufs(d);
+    deck_r1_produce_pcm(d, d->playing ? 160U : 1024U);
 }
 
 static bool deck_r1_prep_consume_s(emmc_stream_deck_t *d,
@@ -605,9 +830,9 @@ static bool deck_r1_prep_consume_s(emmc_stream_deck_t *d,
                                    uint16_t *out_avail_file) {
     emmc_r1_str_st_t *st = &d->r1_str[s];
     if (st->cons_pos >= st->total_bytes) {
-        /* Seamless EOF loop: reset consumer position & codec predictors cleanly */
+        /* Seamless EOF loop: reset consumer position & codec predictors cleanly.
+         * Never touch d->played_frames here — producer runs ahead of ISR consumer. */
         st->cons_pos = st->audio_start;
-        if (s == 0U) d->played_frames = 0U;
         if (d->active_codec == R1_CODEC_FLAC) {
             r1_flac_dec_reset(&d->codec_st.flac_dec[s]);
         } else if (d->active_codec == R1_CODEC_QOA) {
@@ -624,18 +849,14 @@ static bool deck_r1_prep_consume_s(emmc_stream_deck_t *d,
     uint16_t avail = (uint16_t)(st->read_len - st->read_off);
     if ((size_t)avail < min_need && (uint32_t)avail < file_rem) {
 #ifdef DUBSPECIAL_HOST_TEST
-        emmc_stream_deck_service_io(d);
+        deck_r1_refill_in_bufs(d);
         avail = (uint16_t)(st->read_len - st->read_off);
 #endif
         if ((size_t)avail < min_need && (uint32_t)avail < file_rem) {
-            d->ring_starve_count++;
-            d->repriming = true;
             return false;
         }
     }
     if (avail == 0U) {
-        d->ring_starve_count++;
-        d->repriming = true;
         return false;
     }
     *out_avail_file = ((uint32_t)avail < file_rem) ? avail : (uint16_t)file_rem;
@@ -650,8 +871,8 @@ static __attribute__((noinline)) bool deck_r1_read_wav_s(emmc_stream_deck_t *d, 
     while (pos < n) {
         uint16_t avail_file = 0U;
         if (!deck_r1_prep_consume_s(d, s, 64U, &avail_file)) return true;
-        uint16_t ridx = (uint16_t)(st->read_off & 2047U);
-        uint16_t contig = (uint16_t)(2048U - ridx);
+        uint16_t ridx = (uint16_t)(st->read_off & (EMMC_R1_PCM_RING_BYTES - 1U));
+        uint16_t contig = (uint16_t)(EMMC_R1_PCM_RING_BYTES - ridx);
         const uint8_t *src = buf + ridx;
         size_t src_len = avail_file;
         uint8_t wrap_tmp[64];
@@ -713,8 +934,8 @@ static __attribute__((noinline)) bool deck_r1_read_ima_s(emmc_stream_deck_t *d, 
                 }
                 return true;
             }
-            uint16_t ridx = (uint16_t)(st->read_off & 2047U);
-            uint16_t contig = (uint16_t)(2048U - ridx);
+            uint16_t ridx = (uint16_t)(st->read_off & (EMMC_R1_PCM_RING_BYTES - 1U));
+            uint16_t contig = (uint16_t)(EMMC_R1_PCM_RING_BYTES - ridx);
             uint8_t wrap_tmp[2048];
             const uint8_t *blk = buf + ridx;
             if (contig < blk_align) {
@@ -744,8 +965,9 @@ static __attribute__((noinline)) bool deck_r1_read_ima_s(emmc_stream_deck_t *d, 
     return false;
 }
 
-static __attribute__((noinline)) bool deck_r1_read_qoa_s(emmc_stream_deck_t *d, uint8_t s,
-                                                         float *out_l, float *out_r, size_t n) {
+static __attribute__((noinline)) bool deck_r1_read_qoa_s_ex(emmc_stream_deck_t *d, uint8_t s,
+                                                            float *out_l, float *out_r, size_t n,
+                                                            bool accumulate) {
     emmc_r1_str_st_t *st = &d->r1_str[s];
     const float inv = 1.0f / 32768.0f;
     uint8_t ch = (st->channels == 0U) ? 2U : st->channels;
@@ -769,8 +991,8 @@ static __attribute__((noinline)) bool deck_r1_read_qoa_s(emmc_stream_deck_t *d, 
                     }
                     return true;
                 }
-                uint16_t ridx = (uint16_t)(st->read_off & 2047U);
-                uint16_t contig = (uint16_t)(2048U - ridx);
+                uint16_t ridx = (uint16_t)(st->read_off & (EMMC_R1_QOA_RING_BYTES - 1U));
+                uint16_t contig = (uint16_t)(EMMC_R1_QOA_RING_BYTES - ridx);
                 uint8_t hdr8_tmp[8];
                 const uint8_t *h8 = buf + ridx;
                 if (contig < 8U) {
@@ -803,8 +1025,8 @@ static __attribute__((noinline)) bool deck_r1_read_qoa_s(emmc_stream_deck_t *d, 
                     }
                     return true;
                 }
-                ridx = (uint16_t)(st->read_off & 2047U);
-                contig = (uint16_t)(2048U - ridx);
+                ridx = (uint16_t)(st->read_off & (EMMC_R1_QOA_RING_BYTES - 1U));
+                contig = (uint16_t)(EMMC_R1_QOA_RING_BYTES - ridx);
                 uint8_t hdr_wrap[8U + R1_QOA_MAX_CHANNELS * 16U];
                 const uint8_t *hptr = buf + ridx;
                 if (contig < hdr_need) {
@@ -821,31 +1043,48 @@ static __attribute__((noinline)) bool deck_r1_read_qoa_s(emmc_stream_deck_t *d, 
                 st->cons_pos += (uint32_t)hdr_need;
                 st->qoa_frame_rem = fh.frame_samples;
             }
-            size_t sl_need = (size_t)ch * 8U;
-            uint16_t avail_file = 0U;
-            if (!deck_r1_prep_consume_s(d, s, sl_need, &avail_file)) return true;
-            if (st->qoa_frame_rem == 0U) {
-                continue; /* EOF wrapped inside prep_consume_s; parse next frame header */
-            }
-            if ((size_t)avail_file < sl_need) {
-                if ((uint32_t)avail_file == (st->total_bytes - st->cons_pos) &&
-                    st->cons_pos > st->audio_start) {
-                    __DSB();
-                    st->read_off = (uint16_t)(st->read_off + avail_file);
-                    st->cons_pos += avail_file;
-                    st->qoa_frame_rem = 0U;
-                    continue;
-                }
-                return true;
-            }
-            uint16_t ridx = (uint16_t)(st->read_off & 2047U);
-            uint16_t contig = (uint16_t)(2048U - ridx);
+            const size_t sl_need = (size_t)ch * 8U;
+            const uint8_t *slptr;
             uint8_t sl_wrap[R1_QOA_MAX_CHANNELS * 8U];
-            const uint8_t *slptr = buf + ridx;
-            if (contig < sl_need) {
-                memcpy(sl_wrap, buf + ridx, contig);
-                memcpy(sl_wrap + contig, buf, sl_need - contig);
-                slptr = sl_wrap;
+            uint16_t r_off = st->read_off;
+            uint16_t r_avail = (uint16_t)(st->read_len - r_off);
+            /* Fast inline path for the ~99% mid-frame slice read */
+            if (st->qoa_frame_rem > 0U &&
+                (st->total_bytes - st->cons_pos) >= sl_need &&
+                r_avail >= sl_need) {
+                uint16_t ridx = (uint16_t)(r_off & (EMMC_R1_QOA_RING_BYTES - 1U));
+                uint16_t contig = (uint16_t)(EMMC_R1_QOA_RING_BYTES - ridx);
+                slptr = buf + ridx;
+                if (contig < sl_need) {
+                    memcpy(sl_wrap, buf + ridx, contig);
+                    memcpy(sl_wrap + contig, buf, sl_need - contig);
+                    slptr = sl_wrap;
+                }
+            } else {
+                uint16_t avail_file = 0U;
+                if (!deck_r1_prep_consume_s(d, s, sl_need, &avail_file)) return true;
+                if (st->qoa_frame_rem == 0U) {
+                    continue; /* EOF wrapped inside prep_consume_s; parse next frame header */
+                }
+                if ((size_t)avail_file < sl_need) {
+                    if ((uint32_t)avail_file == (st->total_bytes - st->cons_pos) &&
+                        st->cons_pos > st->audio_start) {
+                        __DSB();
+                        st->read_off = (uint16_t)(st->read_off + avail_file);
+                        st->cons_pos += avail_file;
+                        st->qoa_frame_rem = 0U;
+                        continue;
+                    }
+                    return true;
+                }
+                uint16_t ridx = (uint16_t)(st->read_off & (EMMC_R1_QOA_RING_BYTES - 1U));
+                uint16_t contig = (uint16_t)(EMMC_R1_QOA_RING_BYTES - ridx);
+                slptr = buf + ridx;
+                if (contig < sl_need) {
+                    memcpy(sl_wrap, buf + ridx, contig);
+                    memcpy(sl_wrap + contig, buf, sl_need - contig);
+                    slptr = sl_wrap;
+                }
             }
             uint16_t take_sl = (st->qoa_frame_rem < R1_QOA_SLICE_LEN) ? st->qoa_frame_rem : R1_QOA_SLICE_LEN;
             for (uint8_t c = 0U; c < ch; c++) {
@@ -865,17 +1104,32 @@ static __attribute__((noinline)) bool deck_r1_read_qoa_s(emmc_stream_deck_t *d, 
         uint8_t sp = st->qoa_slice_pos;
         if (ch == 1U) {
             const int16_t *sb0 = d->arena.qoa.slice_buf[lms_base];
-            for (size_t i = 0U; i < take; i++) {
-                float v = (float)sb0[sp + i] * inv;
-                out_l[pos + i] = v;
-                out_r[pos + i] = v;
+            if (accumulate) {
+                for (size_t i = 0U; i < take; i++) {
+                    float v = (float)sb0[sp + i] * inv;
+                    out_l[pos + i] += v;
+                    out_r[pos + i] += v;
+                }
+            } else {
+                for (size_t i = 0U; i < take; i++) {
+                    float v = (float)sb0[sp + i] * inv;
+                    out_l[pos + i] = v;
+                    out_r[pos + i] = v;
+                }
             }
         } else if (ch == 2U) {
             const int16_t *sb0 = d->arena.qoa.slice_buf[lms_base];
             const int16_t *sb1 = d->arena.qoa.slice_buf[lms_base + 1U];
-            for (size_t i = 0U; i < take; i++) {
-                out_l[pos + i] = (float)sb0[sp + i] * inv;
-                out_r[pos + i] = (float)sb1[sp + i] * inv;
+            if (accumulate) {
+                for (size_t i = 0U; i < take; i++) {
+                    out_l[pos + i] += (float)sb0[sp + i] * inv;
+                    out_r[pos + i] += (float)sb1[sp + i] * inv;
+                }
+            } else {
+                for (size_t i = 0U; i < take; i++) {
+                    out_l[pos + i] = (float)sb0[sp + i] * inv;
+                    out_r[pos + i] = (float)sb1[sp + i] * inv;
+                }
             }
         } else {
             for (size_t i = 0U; i < take; i++) {
@@ -884,8 +1138,13 @@ static __attribute__((noinline)) bool deck_r1_read_qoa_s(emmc_stream_deck_t *d, 
                     sl += d->arena.qoa.slice_buf[lms_base + c][sp + i];
                     sr += d->arena.qoa.slice_buf[lms_base + c + 1U][sp + i];
                 }
-                out_l[pos + i] = (float)sl * inv;
-                out_r[pos + i] = (float)sr * inv;
+                if (accumulate) {
+                    out_l[pos + i] += (float)sl * inv;
+                    out_r[pos + i] += (float)sr * inv;
+                } else {
+                    out_l[pos + i] = (float)sl * inv;
+                    out_r[pos + i] = (float)sr * inv;
+                }
             }
         }
         st->qoa_slice_pos = (uint8_t)(sp + take);
@@ -894,12 +1153,17 @@ static __attribute__((noinline)) bool deck_r1_read_qoa_s(emmc_stream_deck_t *d, 
     return false;
 }
 
+static inline bool deck_r1_read_qoa_s(emmc_stream_deck_t *d, uint8_t s,
+                                      float *out_l, float *out_r, size_t n) {
+    return deck_r1_read_qoa_s_ex(d, s, out_l, out_r, n, false);
+}
+
 static __attribute__((noinline)) bool deck_r1_read_flac_s(emmc_stream_deck_t *d, uint8_t s,
                                                           float *out_l, float *out_r, size_t n) {
     emmc_r1_str_st_t *st = &d->r1_str[s];
     r1_flac_dec_t *fd = &d->codec_st.flac_dec[s];
     const float inv = (st->bps == 24U) ? (1.0f / 8388608.0f) : (1.0f / 32768.0f);
-    const uint8_t *buf = d->arena.flac.bs_buf[s];
+    const uint8_t *buf = deck_r1_flac_bs_buf(d, s);
     size_t pos = 0U;
     while (pos < n) {
         if (st->pcm_pos >= st->pcm_len) {
@@ -931,7 +1195,7 @@ static __attribute__((noinline)) bool deck_r1_read_flac_s(emmc_stream_deck_t *d,
 #ifdef DUBSPECIAL_HOST_TEST
                 if (fst == R1_FLAC_NEED_MORE_DATA && avail_file < 4096U &&
                     (uint32_t)avail_file < (st->total_bytes - st->cons_pos)) {
-                    emmc_stream_deck_service_io(d);
+                    deck_r1_refill_in_bufs(d);
                     uint32_t file_rem = st->total_bytes - st->cons_pos;
                     uint16_t avail = (uint16_t)(st->read_len - st->read_off);
                     avail_file = ((uint32_t)avail < file_rem) ? avail : (uint16_t)file_rem;
@@ -946,11 +1210,6 @@ static __attribute__((noinline)) bool deck_r1_read_flac_s(emmc_stream_deck_t *d,
                     st->cons_pos += avail_file;
                     wrapped_eof = true;
                     break;
-                }
-                if (fst == R1_FLAC_NEED_MORE_DATA &&
-                    (uint32_t)avail_file < (st->total_bytes - st->cons_pos)) {
-                    d->ring_starve_count++;
-                    d->repriming = true;
                 }
                 return true;
             }
@@ -990,39 +1249,544 @@ static __attribute__((noinline)) bool deck_r1_read_stream(emmc_stream_deck_t *d,
     }
 }
 
-static __attribute__((noinline)) bool deck_read_r1_unity_chunk(emmc_stream_deck_t *d, float *out_l, float *out_r, size_t n) {
-    if (d->active_stream_count != 4U) {
-        bool st = deck_r1_read_stream(d, 0U, out_l, out_r, n);
-        if (!st) {
-            d->played_frames += (uint32_t)n;
-            if (d->song_frames > 0U && d->played_frames >= d->song_frames) d->played_frames = 0U;
+static inline int16_t deck_f32_to_i16(float x) {
+    int32_t v = (int32_t)(x * 32768.0f);
+    if (v > 32767) return 32767;
+    if (v < -32768) return -32768;
+    return (int16_t)v;
+}
+
+static __attribute__((noinline)) bool deck_qoa_ensure_slice_s(emmc_stream_deck_t *d, uint8_t s) {
+    emmc_r1_str_st_t *st = &d->r1_str[s];
+    if (st->qoa_slice_pos < st->qoa_slice_len) return true;
+    uint8_t ch = (st->channels == 0U) ? 2U : st->channels;
+    uint8_t lms_base = (d->active_stream_count == 4U) ? (uint8_t)(s * 2U) : 0U;
+    uint8_t max_ch = (d->active_stream_count == 4U) ? 2U : R1_QOA_MAX_CHANNELS;
+    if (ch > max_ch) ch = max_ch;
+    const uint8_t *buf = d->arena.qoa.in_buf[s];
+    for (uint8_t guard = 0U; guard < 4U; guard++) {
+        if (st->qoa_frame_rem == 0U) {
+            uint16_t avail_file = 0U;
+            if (!deck_r1_prep_consume_s(d, s, 8U, &avail_file)) return false;
+            if (avail_file < 8U) {
+                if ((uint32_t)avail_file == (st->total_bytes - st->cons_pos) &&
+                    st->cons_pos > st->audio_start) {
+                    st->read_off = (uint16_t)(st->read_off + avail_file);
+                    st->cons_pos += avail_file;
+                    continue;
+                }
+                return false;
+            }
+            uint16_t ridx = (uint16_t)(st->read_off & (EMMC_R1_QOA_RING_BYTES - 1U));
+            uint16_t contig = (uint16_t)(EMMC_R1_QOA_RING_BYTES - ridx);
+            uint8_t hdr8_tmp[8];
+            const uint8_t *h8 = buf + ridx;
+            if (contig < 8U) {
+                memcpy(hdr8_tmp, buf + ridx, contig);
+                memcpy(hdr8_tmp + contig, buf, 8U - contig);
+                h8 = hdr8_tmp;
+            }
+            r1_qoa_frame_hdr_t fh;
+            if (!r1_qoa_parse_frame_hdr(h8, &fh)) {
+                if ((uint32_t)avail_file == (st->total_bytes - st->cons_pos) &&
+                    st->cons_pos > st->audio_start) {
+                    st->read_off = (uint16_t)(st->read_off + avail_file);
+                    st->cons_pos += avail_file;
+                    continue;
+                }
+                return false;
+            }
+            ch = (fh.channels > max_ch) ? max_ch : fh.channels;
+            st->channels = ch;
+            size_t hdr_need = 8U + (size_t)ch * 16U;
+            if (!deck_r1_prep_consume_s(d, s, hdr_need, &avail_file)) return false;
+            if ((size_t)avail_file < hdr_need) {
+                if ((uint32_t)avail_file == (st->total_bytes - st->cons_pos) &&
+                    st->cons_pos > st->audio_start) {
+                    st->read_off = (uint16_t)(st->read_off + avail_file);
+                    st->cons_pos += avail_file;
+                    continue;
+                }
+                return false;
+            }
+            ridx = (uint16_t)(st->read_off & (EMMC_R1_QOA_RING_BYTES - 1U));
+            contig = (uint16_t)(EMMC_R1_QOA_RING_BYTES - ridx);
+            uint8_t hdr_wrap[8U + R1_QOA_MAX_CHANNELS * 16U];
+            const uint8_t *hptr = buf + ridx;
+            if (contig < hdr_need) {
+                memcpy(hdr_wrap, buf + ridx, contig);
+                memcpy(hdr_wrap + contig, buf, hdr_need - contig);
+                hptr = hdr_wrap;
+            }
+            for (uint8_t c = 0U; c < ch; c++) {
+                r1_qoa_read_lms_state(hptr + 8U + (size_t)c * 16U,
+                                      &d->codec_st.qoa_lms[lms_base + c]);
+            }
+            st->read_off = (uint16_t)(st->read_off + (uint16_t)hdr_need);
+            st->cons_pos += (uint32_t)hdr_need;
+            st->qoa_frame_rem = fh.frame_samples;
         }
-        return st;
+        const size_t sl_need = (size_t)ch * 8U;
+        uint16_t avail_file = 0U;
+        uint16_t r_off = st->read_off;
+        uint16_t r_avail = (uint16_t)(st->read_len - r_off);
+        const uint8_t *slptr;
+        uint8_t sl_wrap[R1_QOA_MAX_CHANNELS * 8U];
+        if (st->qoa_frame_rem > 0U &&
+            (st->total_bytes - st->cons_pos) >= sl_need &&
+            r_avail >= sl_need) {
+            uint16_t ridx = (uint16_t)(r_off & (EMMC_R1_QOA_RING_BYTES - 1U));
+            uint16_t contig = (uint16_t)(EMMC_R1_QOA_RING_BYTES - ridx);
+            slptr = buf + ridx;
+            if (contig < sl_need) {
+                memcpy(sl_wrap, buf + ridx, contig);
+                memcpy(sl_wrap + contig, buf, sl_need - contig);
+                slptr = sl_wrap;
+            }
+        } else {
+            if (!deck_r1_prep_consume_s(d, s, sl_need, &avail_file)) return false;
+            if (st->qoa_frame_rem == 0U) continue;
+            if ((size_t)avail_file < sl_need) {
+                if ((uint32_t)avail_file == (st->total_bytes - st->cons_pos) &&
+                    st->cons_pos > st->audio_start) {
+                    st->read_off = (uint16_t)(st->read_off + avail_file);
+                    st->cons_pos += avail_file;
+                    st->qoa_frame_rem = 0U;
+                    continue;
+                }
+                return false;
+            }
+            uint16_t ridx = (uint16_t)(st->read_off & (EMMC_R1_QOA_RING_BYTES - 1U));
+            uint16_t contig = (uint16_t)(EMMC_R1_QOA_RING_BYTES - ridx);
+            slptr = buf + ridx;
+            if (contig < sl_need) {
+                memcpy(sl_wrap, buf + ridx, contig);
+                memcpy(sl_wrap + contig, buf, sl_need - contig);
+                slptr = sl_wrap;
+            }
+        }
+        uint16_t take_sl = (st->qoa_frame_rem < R1_QOA_SLICE_LEN) ? st->qoa_frame_rem : R1_QOA_SLICE_LEN;
+        for (uint8_t c = 0U; c < ch; c++) {
+            r1_qoa_decode_slice(&d->codec_st.qoa_lms[lms_base + c],
+                                slptr + (size_t)c * 8U,
+                                take_sl, d->arena.qoa.slice_buf[lms_base + c]);
+        }
+        st->read_off = (uint16_t)(st->read_off + (uint16_t)sl_need);
+        st->cons_pos += (uint32_t)sl_need;
+        st->qoa_slice_pos = 0U;
+        st->qoa_slice_len = (uint8_t)take_sl;
+        st->qoa_frame_rem = (uint16_t)(st->qoa_frame_rem - take_sl);
+        return true;
     }
+    return false;
+}
+
+static bool deck_qoa_stem_ready_s(emmc_stream_deck_t *d, uint8_t s) {
+    emmc_r1_str_st_t *st = &d->r1_str[s];
+    if (st->qoa_slice_pos < st->qoa_slice_len) return true;
+    if (st->cons_pos >= st->total_bytes) {
+        st->cons_pos = st->audio_start;
+        st->qoa_frame_rem = 0U;
+        st->qoa_slice_pos = 0U;
+        st->qoa_slice_len = 0U;
+    }
+    if (st->total_bytes <= st->cons_pos) return false;
+    uint32_t file_rem = st->total_bytes - st->cons_pos;
+    uint16_t avail = (uint16_t)(st->read_len - st->read_off);
+    uint8_t ch = (st->channels == 0U) ? 2U : st->channels;
+    if (ch > 2U) ch = 2U;
+    size_t need = (st->qoa_frame_rem == 0U) ? (8U + 2U * 16U) : ((size_t)ch * 8U);
+    if ((size_t)avail < need && (uint32_t)avail < file_rem) {
+        return false;
+    }
+    return avail > 0U;
+}
+
+static bool deck_r1_stream_ready_s(emmc_stream_deck_t *d, uint8_t s, size_t chunk) {
+    emmc_r1_str_st_t *st = &d->r1_str[s];
+    if (d->active_codec == R1_CODEC_QOA) {
+        return deck_qoa_stem_ready_s(d, s);
+    }
+    if (st->cons_pos >= st->total_bytes) {
+        st->cons_pos = st->audio_start;
+        if (d->active_codec == R1_CODEC_FLAC) {
+            r1_flac_dec_reset(&d->codec_st.flac_dec[s]);
+        } else if (d->active_codec == R1_CODEC_IMA) {
+            st->pcm_pos = 0U;
+            st->pcm_len = 0U;
+        }
+    }
+    if (st->total_bytes <= st->cons_pos) return false;
+    uint32_t file_rem = st->total_bytes - st->cons_pos;
+    uint16_t avail = (uint16_t)(st->read_len - st->read_off);
+    if (d->active_codec == R1_CODEC_WAV) {
+        return ((size_t)avail >= 512U || (uint32_t)avail >= file_rem) && avail > 0U;
+    }
+    if (d->active_codec == R1_CODEC_IMA) {
+        if (st->pcm_pos < st->pcm_len && (size_t)(st->pcm_len - st->pcm_pos) >= chunk) {
+            return true;
+        }
+        size_t blk_align = (st->blk_align > 0U) ? st->blk_align : 512U;
+        return ((size_t)avail >= blk_align || (uint32_t)avail >= file_rem) && avail > 0U;
+    }
+    if (d->active_codec == R1_CODEC_FLAC) {
+        if (st->pcm_pos < st->pcm_len && (size_t)(st->pcm_len - st->pcm_pos) >= chunk) {
+            return true;
+        }
+        return ((size_t)avail >= 3200U || (uint32_t)avail >= file_rem) && avail > 0U;
+    }
+    return false;
+}
+
+static inline bool deck_qoa_batch80_ready(const emmc_stream_deck_t *d) {
+    for (uint8_t s = 0U; s < 4U; s++) {
+        const emmc_r1_str_st_t *st = &d->r1_str[s];
+        if (st->qoa_slice_pos < st->qoa_slice_len) return false;
+        if (st->channels != 2U || st->qoa_frame_rem < 80U) return false;
+        if ((st->total_bytes - st->cons_pos) < 64U) return false;
+        if ((uint16_t)(st->read_len - st->read_off) < 64U) return false;
+        uint16_t ridx = (uint16_t)(st->read_off & (EMMC_R1_QOA_RING_BYTES - 1U));
+        if ((uint16_t)(EMMC_R1_QOA_RING_BYTES - ridx) < 64U) return false;
+    }
+    return true;
+}
+
+static __attribute__((noinline)) void deck_r1_produce_qoa4_m1_batch80(emmc_stream_deck_t *d,
+                                                                      uint32_t head,
+                                                                      uint32_t widx) {
+    float *out_l = d->arena.qoa.out.m1.l;
+    float *out_r = d->arena.qoa.out.m1.r;
+    const float inv = 1.0f / 32768.0f;
+    int16_t tmp_l[80], tmp_r[80];
+    int32_t sum_l[80], sum_r[80];
+    for (uint8_t s = 0U; s < 4U; s++) {
+        if (hal_audio_needs_fill()) {
+            (void)hal_audio_service();
+        }
+        deck_r1_poll_emmc(d);
+        emmc_r1_str_st_t *st = &d->r1_str[s];
+        const uint8_t *src = d->arena.qoa.in_buf[s] +
+                             (st->read_off & (EMMC_R1_QOA_RING_BYTES - 1U));
+        r1_qoa_decode_slices_ch(&d->codec_st.qoa_lms[s * 2U + 0U], src + 0U, 16U, 4U, tmp_l);
+        r1_qoa_decode_slices_ch(&d->codec_st.qoa_lms[s * 2U + 1U], src + 8U, 16U, 4U, tmp_r);
+        st->read_off = (uint16_t)(st->read_off + 64U);
+        st->cons_pos += 64U;
+        st->qoa_frame_rem = (uint16_t)(st->qoa_frame_rem - 80U);
+        st->qoa_slice_pos = 0U;
+        st->qoa_slice_len = 0U;
+        if (s == 0U) {
+            for (uint32_t i = 0U; i < 80U; i++) {
+                sum_l[i] = tmp_l[i];
+                sum_r[i] = tmp_r[i];
+            }
+        } else if (s == 3U) {
+            for (uint32_t i = 0U; i < 80U; i++) {
+                out_l[widx + i] = (float)(sum_l[i] + tmp_l[i]) * inv;
+                out_r[widx + i] = (float)(sum_r[i] + tmp_r[i]) * inv;
+            }
+        } else {
+            for (uint32_t i = 0U; i < 80U; i++) {
+                sum_l[i] += tmp_l[i];
+                sum_r[i] += tmp_r[i];
+            }
+        }
+    }
+    __DSB();
+    d->ring_head = head + 80U;
+}
+
+static __attribute__((noinline)) void deck_r1_produce_qoa4_m2_batch80(emmc_stream_deck_t *d,
+                                                                      uint32_t head,
+                                                                      uint32_t widx) {
+    int16_t (*out_m2)[8] = d->arena.qoa.out.m2;
+    int16_t tmp_l[80], tmp_r[80];
+    for (uint8_t s = 0U; s < 4U; s++) {
+        if (hal_audio_needs_fill()) {
+            (void)hal_audio_service();
+        }
+        deck_r1_poll_emmc(d);
+        emmc_r1_str_st_t *st = &d->r1_str[s];
+        const uint8_t *src = d->arena.qoa.in_buf[s] +
+                             (st->read_off & (EMMC_R1_QOA_RING_BYTES - 1U));
+        r1_qoa_decode_slices_ch(&d->codec_st.qoa_lms[s * 2U + 0U], src + 0U, 16U, 4U, tmp_l);
+        r1_qoa_decode_slices_ch(&d->codec_st.qoa_lms[s * 2U + 1U], src + 8U, 16U, 4U, tmp_r);
+        st->read_off = (uint16_t)(st->read_off + 64U);
+        st->cons_pos += 64U;
+        st->qoa_frame_rem = (uint16_t)(st->qoa_frame_rem - 80U);
+        st->qoa_slice_pos = 0U;
+        st->qoa_slice_len = 0U;
+        const uint8_t base = (uint8_t)(s * 2U);
+        for (uint32_t i = 0U; i < 80U; i++) {
+            out_m2[widx + i][base]      = tmp_l[i];
+            out_m2[widx + i][base + 1U] = tmp_r[i];
+        }
+    }
+    __DSB();
+    d->ring_head = head + 80U;
+}
+
+static __attribute__((noinline)) void deck_r1_produce_qoa4_m1(emmc_stream_deck_t *d, uint32_t max_frames) {
+    float *out_l = d->arena.qoa.out.m1.l;
+    float *out_r = d->arena.qoa.out.m1.r;
+    const uint32_t cap = EMMC_PCM_OUT_QOA_M1_FRAMES;
+    const float inv = 1.0f / 32768.0f;
+    uint32_t produced = 0U;
+    while (produced < max_frames) {
+        if (hal_audio_needs_fill()) {
+            (void)hal_audio_service();
+        }
+        uint32_t head = d->ring_head;
+        uint32_t free_f = cap - (uint32_t)(head - d->ring_tail);
+        if (free_f == 0U) break;
+        uint32_t widx = head & (cap - 1U);
+        uint32_t contig = cap - widx;
+        if ((max_frames - produced) >= 80U && free_f >= 80U && contig >= 80U &&
+            deck_qoa_batch80_ready(d)) {
+            deck_r1_produce_qoa4_m1_batch80(d, head, widx);
+            produced += 80U;
+            continue;
+        }
+        if (!deck_qoa_stem_ready_s(d, 0U) || !deck_qoa_stem_ready_s(d, 1U) ||
+            !deck_qoa_stem_ready_s(d, 2U) || !deck_qoa_stem_ready_s(d, 3U)) {
+            break;
+        }
+        if (!deck_qoa_ensure_slice_s(d, 0U) || !deck_qoa_ensure_slice_s(d, 1U) ||
+            !deck_qoa_ensure_slice_s(d, 2U) || !deck_qoa_ensure_slice_s(d, 3U)) {
+            break;
+        }
+        uint32_t take = max_frames - produced;
+        if (free_f < take) take = free_f;
+        if (contig < take) take = contig;
+        for (uint8_t s = 0U; s < 4U; s++) {
+            uint32_t rem = (uint32_t)(d->r1_str[s].qoa_slice_len - d->r1_str[s].qoa_slice_pos);
+            if (rem < take) take = rem;
+        }
+        if (take == 0U) break;
+        const int16_t *s0l = d->arena.qoa.slice_buf[0] + d->r1_str[0].qoa_slice_pos;
+        const int16_t *s0r = (d->r1_str[0].channels == 1U) ? s0l : (d->arena.qoa.slice_buf[1] + d->r1_str[0].qoa_slice_pos);
+        const int16_t *s1l = d->arena.qoa.slice_buf[2] + d->r1_str[1].qoa_slice_pos;
+        const int16_t *s1r = (d->r1_str[1].channels == 1U) ? s1l : (d->arena.qoa.slice_buf[3] + d->r1_str[1].qoa_slice_pos);
+        const int16_t *s2l = d->arena.qoa.slice_buf[4] + d->r1_str[2].qoa_slice_pos;
+        const int16_t *s2r = (d->r1_str[2].channels == 1U) ? s2l : (d->arena.qoa.slice_buf[5] + d->r1_str[2].qoa_slice_pos);
+        const int16_t *s3l = d->arena.qoa.slice_buf[6] + d->r1_str[3].qoa_slice_pos;
+        const int16_t *s3r = (d->r1_str[3].channels == 1U) ? s3l : (d->arena.qoa.slice_buf[7] + d->r1_str[3].qoa_slice_pos);
+        for (uint32_t i = 0U; i < take; i++) {
+            int32_t sl = (int32_t)s0l[i] + s1l[i] + s2l[i] + s3l[i];
+            int32_t sr = (int32_t)s0r[i] + s1r[i] + s2r[i] + s3r[i];
+            out_l[widx + i] = (float)sl * inv;
+            out_r[widx + i] = (float)sr * inv;
+        }
+        for (uint8_t s = 0U; s < 4U; s++) {
+            d->r1_str[s].qoa_slice_pos = (uint8_t)(d->r1_str[s].qoa_slice_pos + take);
+        }
+        __DSB();
+        d->ring_head = head + take;
+        produced += take;
+    }
+}
+
+static __attribute__((noinline)) void deck_r1_produce_qoa4_m2(emmc_stream_deck_t *d, uint32_t max_frames) {
+    int16_t (*out_m2)[8] = d->arena.qoa.out.m2;
+    const uint32_t cap = EMMC_PCM_OUT_QOA_M2_FRAMES;
+    uint32_t produced = 0U;
+    while (produced < max_frames) {
+        if (hal_audio_needs_fill()) {
+            (void)hal_audio_service();
+        }
+        uint32_t head = d->ring_head;
+        uint32_t free_f = cap - (uint32_t)(head - d->ring_tail);
+        if (free_f == 0U) break;
+        uint32_t widx = head & (cap - 1U);
+        uint32_t contig = cap - widx;
+        if ((max_frames - produced) >= 80U && free_f >= 80U && contig >= 80U &&
+            deck_qoa_batch80_ready(d)) {
+            deck_r1_produce_qoa4_m2_batch80(d, head, widx);
+            produced += 80U;
+            continue;
+        }
+        if (!deck_qoa_stem_ready_s(d, 0U) || !deck_qoa_stem_ready_s(d, 1U) ||
+            !deck_qoa_stem_ready_s(d, 2U) || !deck_qoa_stem_ready_s(d, 3U)) {
+            break;
+        }
+        if (!deck_qoa_ensure_slice_s(d, 0U) || !deck_qoa_ensure_slice_s(d, 1U) ||
+            !deck_qoa_ensure_slice_s(d, 2U) || !deck_qoa_ensure_slice_s(d, 3U)) {
+            break;
+        }
+        uint32_t take = max_frames - produced;
+        if (free_f < take) take = free_f;
+        if (contig < take) take = contig;
+        for (uint8_t s = 0U; s < 4U; s++) {
+            uint32_t rem = (uint32_t)(d->r1_str[s].qoa_slice_len - d->r1_str[s].qoa_slice_pos);
+            if (rem < take) take = rem;
+        }
+        if (take == 0U) break;
+        for (uint8_t s = 0U; s < 4U; s++) {
+            const uint8_t sp = d->r1_str[s].qoa_slice_pos;
+            const uint8_t base = (uint8_t)(s * 2U);
+            const int16_t *sl = d->arena.qoa.slice_buf[base] + sp;
+            const int16_t *sr = (d->r1_str[s].channels == 1U) ? sl : (d->arena.qoa.slice_buf[base + 1U] + sp);
+            for (uint32_t i = 0U; i < take; i++) {
+                out_m2[widx + i][base]      = sl[i];
+                out_m2[widx + i][base + 1U] = sr[i];
+            }
+            d->r1_str[s].qoa_slice_pos = (uint8_t)(sp + take);
+        }
+        __DSB();
+        d->ring_head = head + take;
+        produced += take;
+    }
+}
+
+static __attribute__((noinline)) void deck_r1_produce_generic_m1(emmc_stream_deck_t *d, uint32_t max_frames) {
+    float *out_l = NULL, *out_r = NULL;
+    uint32_t cap = 0U;
+    deck_r1_out_m1_ptrs(d, &out_l, &out_r, &cap);
     float tmp_l[64], tmp_r[64];
+    const uint8_t nstr = (d->active_stream_count == 4U) ? 4U : 1U;
+    uint32_t produced = 0U;
+    while (produced < max_frames) {
+        if (hal_audio_needs_fill()) {
+            (void)hal_audio_service();
+        }
+        uint32_t head = d->ring_head;
+        uint32_t free_f = cap - (uint32_t)(head - d->ring_tail);
+        if (free_f == 0U) break;
+        uint32_t chunk = max_frames - produced;
+        if (chunk > 64U) chunk = 64U;
+        if (free_f < chunk) chunk = free_f;
+        uint32_t widx = head & (cap - 1U);
+        uint32_t contig = cap - widx;
+        if (contig < chunk) chunk = contig;
+        if (nstr == 4U) {
+            if (!deck_r1_stream_ready_s(d, 0U, chunk) || !deck_r1_stream_ready_s(d, 1U, chunk) ||
+                !deck_r1_stream_ready_s(d, 2U, chunk) || !deck_r1_stream_ready_s(d, 3U, chunk)) {
+                break;
+            }
+            if (deck_r1_read_stream(d, 0U, &out_l[widx], &out_r[widx], chunk)) break;
+            bool fail = false;
+            for (uint8_t s = 1U; s < 4U; s++) {
+                if (deck_r1_read_stream(d, s, tmp_l, tmp_r, chunk)) { fail = true; break; }
+                for (uint32_t i = 0U; i < chunk; i++) {
+                    out_l[widx + i] += tmp_l[i];
+                    out_r[widx + i] += tmp_r[i];
+                }
+            }
+            if (fail) break;
+        } else {
+            if (!deck_r1_stream_ready_s(d, 0U, chunk)) break;
+            if (deck_r1_read_stream(d, 0U, &out_l[widx], &out_r[widx], chunk)) break;
+        }
+        __DSB();
+        d->ring_head = head + chunk;
+        produced += chunk;
+    }
+}
+
+static __attribute__((noinline)) void deck_r1_produce_generic_m2(emmc_stream_deck_t *d, uint32_t max_frames) {
+    if (d->active_stream_count != 4U) return;
+    int16_t (*out_m2)[8] = NULL;
+    uint32_t cap = 0U;
+    deck_r1_out_m2_ptr(d, &out_m2, &cap);
+    float tmp_l[64], tmp_r[64];
+    uint32_t produced = 0U;
+    while (produced < max_frames) {
+        if (hal_audio_needs_fill()) {
+            (void)hal_audio_service();
+        }
+        uint32_t head = d->ring_head;
+        uint32_t free_f = cap - (uint32_t)(head - d->ring_tail);
+        if (free_f == 0U) break;
+        uint32_t chunk = max_frames - produced;
+        if (chunk > 64U) chunk = 64U;
+        if (free_f < chunk) chunk = free_f;
+        uint32_t widx = head & (cap - 1U);
+        uint32_t contig = cap - widx;
+        if (contig < chunk) chunk = contig;
+        if (!deck_r1_stream_ready_s(d, 0U, chunk) || !deck_r1_stream_ready_s(d, 1U, chunk) ||
+            !deck_r1_stream_ready_s(d, 2U, chunk) || !deck_r1_stream_ready_s(d, 3U, chunk)) {
+            break;
+        }
+        bool fail = false;
+        for (uint8_t s = 0U; s < 4U; s++) {
+            if (deck_r1_read_stream(d, s, tmp_l, tmp_r, chunk)) { fail = true; break; }
+            const uint8_t base = (uint8_t)(s * 2U);
+            for (uint32_t i = 0U; i < chunk; i++) {
+                out_m2[widx + i][base]      = deck_f32_to_i16(tmp_l[i]);
+                out_m2[widx + i][base + 1U] = deck_f32_to_i16(tmp_r[i]);
+            }
+        }
+        if (fail) break;
+        __DSB();
+        d->ring_head = head + chunk;
+        produced += chunk;
+    }
+}
+
+static __attribute__((noinline)) void deck_r1_produce_pcm(emmc_stream_deck_t *d, uint32_t max_frames) {
+    if (d->stem_only_mode) {
+        if (d->active_stream_count != 4U) return;
+        if (d->active_codec == R1_CODEC_QOA) {
+            deck_r1_produce_qoa4_m2(d, max_frames);
+        } else {
+            deck_r1_produce_generic_m2(d, max_frames);
+        }
+    } else {
+        if (d->active_codec == R1_CODEC_QOA && d->active_stream_count == 4U) {
+            deck_r1_produce_qoa4_m1(d, max_frames);
+        } else {
+            deck_r1_produce_generic_m1(d, max_frames);
+        }
+    }
+}
+
+static __attribute__((noinline)) bool deck_read_r1_unity_chunk(emmc_stream_deck_t *d, float *out_l, float *out_r, size_t n) {
+    float *m1_l = NULL, *m1_r = NULL;
+    uint32_t cap = 0U;
+    deck_r1_out_m1_ptrs(d, &m1_l, &m1_r, &cap);
     size_t pos = 0U;
     while (pos < n) {
-        size_t chunk = (n - pos < 64U) ? (n - pos) : 64U;
-        dsp_zero_words(&out_l[pos], chunk * sizeof(float));
-        dsp_zero_words(&out_r[pos], chunk * sizeof(float));
-        for (uint8_t s = 0U; s < 4U; s++) {
-            if (deck_r1_read_stream(d, s, tmp_l, tmp_r, chunk)) return true;
-            float peak = 0.0f;
-            for (size_t i = 0U; i < chunk; i++) {
-                out_l[pos + i] += tmp_l[i];
-                out_r[pos + i] += tmp_r[i];
-                float al = (tmp_l[i] < 0.0f) ? -tmp_l[i] : tmp_l[i];
-                float ar = (tmp_r[i] < 0.0f) ? -tmp_r[i] : tmp_r[i];
-                if (al > peak) peak = al;
-                if (ar > peak) peak = ar;
+#ifdef DUBSPECIAL_HOST_TEST
+        if ((uint32_t)(d->ring_head - d->ring_tail) < (uint32_t)(n - pos)) {
+            for (uint32_t p = 0U; p < 4U && (uint32_t)(d->ring_head - d->ring_tail) < (uint32_t)(n - pos); p++) {
+                emmc_stream_deck_service_io(d);
             }
-            int32_t env = (int32_t)(peak * 255.0f);
-            if (env > 255) env = 255;
-            d->cur_stem_env[s] = (uint8_t)env;
         }
-        pos += chunk;
-        d->played_frames += (uint32_t)chunk;
-        if (d->song_frames > 0U && d->played_frames >= d->song_frames) d->played_frames = 0U;
+#endif
+        uint32_t tail = d->ring_tail;
+        uint32_t avail = (uint32_t)(d->ring_head - tail);
+        if (avail == 0U) {
+            d->ring_starve_count++;
+            d->repriming = true;
+            break;
+        }
+#ifndef DUBSPECIAL_HOST_TEST
+        if (d->repriming && avail < 256U) {
+            break;
+        }
+#endif
+        d->repriming = false;
+        uint32_t take = (uint32_t)(n - pos);
+        if (avail < take) take = avail;
+        uint32_t ridx = tail & (cap - 1U);
+        uint32_t contig = cap - ridx;
+        if (contig < take) take = contig;
+        memcpy(&out_l[pos], &m1_l[ridx], take * sizeof(float));
+        memcpy(&out_r[pos], &m1_r[ridx], take * sizeof(float));
+        __DSB();
+        d->ring_tail = tail + take;
+        pos += take;
+        if (d->song_frames > 0U) {
+            uint32_t next_pf = d->played_frames + take;
+            d->played_frames = (next_pf >= d->song_frames) ? (next_pf % d->song_frames) : next_pf;
+        } else {
+            d->played_frames += take;
+        }
+    }
+    if (pos < n) {
+        size_t rem_b = (n - pos) * sizeof(float);
+        dsp_zero_words(&out_l[pos], rem_b);
+        dsp_zero_words(&out_r[pos], rem_b);
+        return true;
     }
     return false;
 }
@@ -1041,58 +1805,92 @@ static __attribute__((noinline)) bool deck_read_r1_stems_mix(
     bool *any_echo_out,
     bool *out_clock_tick) {
     const emmc_unified_song_t *song = &d->album.songs[d->song_idx];
+    const float inv = 1.0f / 32768.0f;
     bool need_e = (echo_l != NULL && echo_r != NULL);
     bool clk_hit = false;
     bool starved = false;
-    float tmp_l[64], tmp_r[64];
+    int16_t (*m2)[8] = NULL;
+    uint32_t cap = 0U;
+    deck_r1_out_m2_ptr(d, &m2, &cap);
     size_t pos = 0U;
     while (pos < n) {
-        size_t chunk = (n - pos < 64U) ? (n - pos) : 64U;
-        for (uint8_t s = 0U; s < 4U; s++) {
-            if (deck_r1_read_stream(d, s, tmp_l, tmp_r, chunk)) {
-                starved = true;
-                goto done;
+#ifdef DUBSPECIAL_HOST_TEST
+        if ((uint32_t)(d->ring_head - d->ring_tail) < (uint32_t)(n - pos)) {
+            for (uint32_t p = 0U; p < 4U && (uint32_t)(d->ring_head - d->ring_tail) < (uint32_t)(n - pos); p++) {
+                emmc_stream_deck_service_io(d);
             }
-            float peak = 0.0f;
-            float cv = cur_vol[s];
-            float tv = tgt_vol[s];
-            float ce = cur_echo_send[s];
-            float te = tgt_echo_send[s];
-            for (size_t i = 0U; i < chunk; i++) {
-                float sl = tmp_l[i];
-                float sr = tmp_r[i];
-                cv += (tv - cv) * gain_alpha;
-                dry_l[pos + i] += sl * cv;
-                dry_r[pos + i] += sr * cv;
+        }
+#endif
+        uint32_t tail = d->ring_tail;
+        uint32_t avail = (uint32_t)(d->ring_head - tail);
+        if (avail == 0U) {
+            d->ring_starve_count++;
+            d->repriming = true;
+            starved = true;
+            break;
+        }
+#ifndef DUBSPECIAL_HOST_TEST
+        if (d->repriming && avail < 256U) {
+            starved = true;
+            break;
+        }
+#endif
+        d->repriming = false;
+        uint32_t take = (uint32_t)(n - pos);
+        if (avail < take) take = avail;
+        uint32_t ridx = tail & (cap - 1U);
+        uint32_t contig = cap - ridx;
+        if (contig < take) take = contig;
+        float peak[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (uint32_t i = 0U; i < take; i++) {
+            const int16_t *fr = m2[ridx + i];
+            float dl = 0.0f, dr = 0.0f, el = 0.0f, er = 0.0f;
+            for (uint8_t s = 0U; s < 4U; s++) {
+                float sl = (float)fr[s * 2U] * inv;
+                float sr = (float)fr[s * 2U + 1U] * inv;
+                cur_vol[s] += (tgt_vol[s] - cur_vol[s]) * gain_alpha;
+                dl += sl * cur_vol[s];
+                dr += sr * cur_vol[s];
                 if (need_e) {
-                    ce += (te - ce) * gain_alpha;
-                    echo_l[pos + i] += sl * ce;
-                    echo_r[pos + i] += sr * ce;
-                    if (ce > 1e-5f && any_echo_out) *any_echo_out = true;
+                    cur_echo_send[s] += (tgt_echo_send[s] - cur_echo_send[s]) * gain_alpha;
+                    el += sl * cur_echo_send[s];
+                    er += sr * cur_echo_send[s];
+                    if (cur_echo_send[s] > 1e-5f && any_echo_out) *any_echo_out = true;
                 }
                 float al = (sl < 0.0f) ? -sl : sl;
                 float ar = (sr < 0.0f) ? -sr : sr;
-                if (al > peak) peak = al;
-                if (ar > peak) peak = ar;
+                if (al > peak[s]) peak[s] = al;
+                if (ar > peak[s]) peak[s] = ar;
             }
-            cur_vol[s] = cv;
-            if (need_e) cur_echo_send[s] = ce;
-            int32_t env = (int32_t)(peak * 255.0f);
+            dry_l[pos + i] += dl;
+            dry_r[pos + i] += dr;
+            if (need_e) {
+                echo_l[pos + i] += el;
+                echo_r[pos + i] += er;
+            }
+        }
+        for (uint8_t s = 0U; s < 4U; s++) {
+            int32_t env = (int32_t)(peak[s] * 255.0f);
             if (env > 255) env = 255;
             d->cur_stem_env[s] = (uint8_t)env;
         }
         if (emit_clock && song->bpm_x100 > 0U) {
-            d->r1_clk_acc += (uint32_t)song->bpm_x100 * (uint32_t)chunk;
+            d->r1_clk_acc += (uint32_t)song->bpm_x100 * take;
             while (d->r1_clk_acc >= 12000000U) {
                 d->r1_clk_acc -= 12000000U;
                 clk_hit = true;
             }
         }
-        pos += chunk;
-        d->played_frames += (uint32_t)chunk;
-        if (d->song_frames > 0U && d->played_frames >= d->song_frames) d->played_frames = 0U;
+        __DSB();
+        d->ring_tail = tail + take;
+        pos += take;
+        if (d->song_frames > 0U) {
+            uint32_t next_pf = d->played_frames + take;
+            d->played_frames = (next_pf >= d->song_frames) ? (next_pf % d->song_frames) : next_pf;
+        } else {
+            d->played_frames += take;
+        }
     }
-done:
     if (out_clock_tick) *out_clock_tick = clk_hit;
     return starved;
 }

@@ -199,6 +199,39 @@ static void msc_write_fat_dir_entry(uint8_t *ent,
     wr_le32(&ent[28], size);
 }
 
+static uint8_t msc_lfn_checksum(const char sfn11[11]) {
+    uint8_t sum = 0U;
+    for (uint32_t i = 0U; i < 11U; i++) {
+        sum = (uint8_t)(((sum & 1U) ? 0x80U : 0U) + (sum >> 1) + (uint8_t)sfn11[i]);
+    }
+    return sum;
+}
+
+static void msc_write_lfn_entry(uint8_t *dst,
+                                uint8_t seq,
+                                uint8_t cksum,
+                                const char *name,
+                                size_t name_len,
+                                size_t start_char) {
+    static const uint8_t offsets[13] = {
+        1U, 3U, 5U, 7U, 9U, 14U, 16U, 18U, 20U, 22U, 24U, 28U, 30U
+    };
+    memset(dst, 0, 32U);
+    dst[0] = seq;
+    dst[11] = 0x0FU; /* ATTR_LONG_NAME */
+    dst[13] = cksum;
+    for (size_t i = 0U; i < 13U; i++) {
+        size_t idx = start_char + i;
+        uint16_t ch = 0xFFFFU;
+        if (idx < name_len) {
+            ch = (uint8_t)name[idx];
+        } else if (idx == name_len) {
+            ch = 0x0000U;
+        }
+        wr_le16(&dst[offsets[i]], ch);
+    }
+}
+
 static bool msc_write_zero_blocks(uint8_t *zero16k, uint32_t lba_start, uint32_t count) {
     memset(zero16k, 0, 16384U);
     uint32_t done = 0U;
@@ -377,11 +410,17 @@ bool msc_mkfs_fat32(uint8_t *staging_16k,
         goto done;
     }
 
-    /* Root Dir (Cluster 2): volume label + /tracks/ + /stems/ */
+    /* Root Dir (Cluster 2): volume label + /tracks/ + /stems/ + .metadata_never_index */
     memset(sec, 0, 512U);
     msc_write_fat_dir_entry(&sec[0],  "DUBSPECIAL ", 0x08U, 0x00U, 0U, 0U);
     msc_write_fat_dir_entry(&sec[32], "TRACKS     ", 0x10U, 0x08U, 3U, 0U);
     msc_write_fat_dir_entry(&sec[64], "STEMS      ", 0x10U, 0x08U, 4U, 0U);
+    static const char no_idx_lfn[] = ".metadata_never_index";
+    static const char no_idx_sfn[] = "METADA~1   ";
+    uint8_t no_idx_cksum = msc_lfn_checksum(no_idx_sfn);
+    msc_write_lfn_entry(&sec[96],  0x42U, no_idx_cksum, no_idx_lfn, sizeof(no_idx_lfn) - 1U, 13U);
+    msc_write_lfn_entry(&sec[128], 0x01U, no_idx_cksum, no_idx_lfn, sizeof(no_idx_lfn) - 1U, 0U);
+    msc_write_fat_dir_entry(&sec[160], no_idx_sfn, 0x22U, 0x00U, 0U, 0U);
     if (!hal_emmc_write_blocks(clus2_lba, 1U, sec)) {
         goto done;
     }
@@ -452,39 +491,6 @@ static const char s_how_to_format_txt[] =
     "  /stems/<TrackName>/    4 stem files per track folder\r\n\r\n"
     "Use the dub+special Converter web app (/convert) to prepare and\r\n"
     "manage tracks, or drag-and-drop compatible audio files directly.\r\n";
-
-static uint8_t msc_lfn_checksum(const char sfn11[11]) {
-    uint8_t sum = 0U;
-    for (uint32_t i = 0U; i < 11U; i++) {
-        sum = (uint8_t)(((sum & 1U) ? 0x80U : 0U) + (sum >> 1) + (uint8_t)sfn11[i]);
-    }
-    return sum;
-}
-
-static void msc_write_lfn_entry(uint8_t *dst,
-                                uint8_t seq,
-                                uint8_t cksum,
-                                const char *name,
-                                size_t name_len,
-                                size_t start_char) {
-    static const uint8_t offsets[13] = {
-        1U, 3U, 5U, 7U, 9U, 14U, 16U, 18U, 20U, 22U, 24U, 28U, 30U
-    };
-    memset(dst, 0, 32U);
-    dst[0] = seq;
-    dst[11] = 0x0FU; /* ATTR_LONG_NAME */
-    dst[13] = cksum;
-    for (size_t i = 0U; i < 13U; i++) {
-        size_t idx = start_char + i;
-        uint16_t ch = 0xFFFFU;
-        if (idx < name_len) {
-            ch = (uint8_t)name[idx];
-        } else if (idx == name_len) {
-            ch = 0x0000U;
-        }
-        wr_le16(&dst[offsets[i]], ch);
-    }
-}
 
 /* Synthesizes a 16 MiB (32,768-sector) FAT16 drive on-the-fly with 0 B SRAM.
  * Partition 0 at LBA 2048 (30,720 secs), SecPerClus=4 (2 KB clusters), FATSz16=30 -> ~7,656 clusters. */
@@ -1364,6 +1370,7 @@ static bool              s_msc_ep0_need_zlp = false;
 static volatile bool     s_msc_ep3_out_pending = false;
 static volatile uint16_t s_msc_ep3_out_sz = 0U;
 static volatile bool     s_msc_rx_ready = false;
+static volatile bool     s_msc_rx_need_rearm = false;
 static volatile uint16_t s_msc_rx_len = 0U;
 
 static volatile bool     s_msc_ep3_in_busy = false;
@@ -1434,11 +1441,17 @@ static void msc_pump_dma(void) {
     if (s_msc_ep3_out_pending && s_msc_configured && !s_msc_rx_ready) {
         uint16_t sz = s_msc_ep3_out_sz;
         s_msc_ep3_out_pending = false;
-        NRF_USBD->EVENTS_ENDEPOUT[MSC_EP_BULK_IDX] = 0UL;
-        msc_dma_begin(MSC_DMA_EP3OUT);
-        NRF_USBD->EPOUT[MSC_EP_BULK_IDX].PTR = (uint32_t)s_msc_ep3_rx_dma;
-        NRF_USBD->EPOUT[MSC_EP_BULK_IDX].MAXCNT = sz;
-        NRF_USBD->TASKS_STARTEPOUT[MSC_EP_BULK_IDX] = 1UL;
+        if (sz == 0U) {
+            s_msc_rx_len = 0U;
+            s_msc_rx_need_rearm = true;
+            s_msc_rx_ready = true;
+        } else {
+            NRF_USBD->EVENTS_ENDEPOUT[MSC_EP_BULK_IDX] = 0UL;
+            msc_dma_begin(MSC_DMA_EP3OUT);
+            NRF_USBD->EPOUT[MSC_EP_BULK_IDX].PTR = (uint32_t)s_msc_ep3_rx_dma;
+            NRF_USBD->EPOUT[MSC_EP_BULK_IDX].MAXCNT = sz;
+            NRF_USBD->TASKS_STARTEPOUT[MSC_EP_BULK_IDX] = 1UL;
+        }
     } else if (s_msc_ep0_in_pending) {
         uint16_t chunk = s_msc_ep0_in_len;
         s_msc_ep0_in_pending = false;
@@ -1501,6 +1514,7 @@ static void msc_handle_ep0_setup(void) {
             s_msc_ep3_in_pending = false;
             s_msc_ep3_out_pending = false;
             s_msc_rx_ready = false;
+            s_msc_rx_need_rearm = false;
             s_msc_dma_mask &= ~(MSC_DMA_EP3IN | MSC_DMA_EP3OUT);
             if (s_msc_dma_mask == 0UL) {
                 *(volatile uint32_t *)0x40027C1CUL = 0x00000000UL;
@@ -1561,6 +1575,7 @@ static void msc_handle_ep0_setup(void) {
                             s_msc_ep3_out_halted = false;
                             s_msc_ep3_out_pending = false;
                             s_msc_rx_ready = false;
+                            s_msc_rx_need_rearm = false;
                             NRF_USBD->SIZE_EPOUT[MSC_EP_BULK_IDX] = 0UL;
                             s_msc_clear_halt_mask |= 0x01U;
                         } else {
@@ -1634,6 +1649,7 @@ static void msc_handle_ep0_setup(void) {
                 s_msc_ep3_in_pending = false;
                 s_msc_ep3_out_pending = false;
                 s_msc_rx_ready = false;
+                s_msc_rx_need_rearm = false;
                 s_msc_clear_halt_mask = 0U;
                 s_msc_configured = true;
                 NRF_USBD->SIZE_EPOUT[MSC_EP_BULK_IDX] = 0UL;
@@ -1643,6 +1659,7 @@ static void msc_handle_ep0_setup(void) {
                 s_msc_ep3_in_pending = false;
                 s_msc_ep3_out_pending = false;
                 s_msc_rx_ready = false;
+                s_msc_rx_need_rearm = false;
                 s_msc_dma_mask = 0UL;
                 *(volatile uint32_t *)0x40027C1CUL = 0x00000000UL;
                 NRF_USBD->EPINEN  = (1UL << 0);
@@ -1681,6 +1698,7 @@ void hal_usbd_msc_irq_handler(void) {
         s_msc_ep3_in_pending = false;
         s_msc_ep3_out_pending = false;
         s_msc_rx_ready = false;
+        s_msc_rx_need_rearm = false;
         s_msc_bot_need_reset_recovery = false;
         s_msc_bot_reset_pending = false;
         s_msc_ep3_in_halted = false;
@@ -1738,6 +1756,21 @@ void hal_usbd_msc_irq_handler(void) {
         msc_pump_dma();
     }
 
+    if (NRF_USBD->EVENTS_ENDEPOUT[MSC_EP_BULK_IDX] != 0UL) {
+        NRF_USBD->EVENTS_ENDEPOUT[MSC_EP_BULK_IDX] = 0UL;
+        msc_dma_end(MSC_DMA_EP3OUT);
+        uint32_t amt = NRF_USBD->EPOUT[MSC_EP_BULK_IDX].AMOUNT;
+        if (amt > sizeof(s_msc_ep3_rx_dma)) amt = sizeof(s_msc_ep3_rx_dma);
+        s_msc_rx_len = (uint16_t)amt;
+        s_msc_rx_ready = true;
+        /* Per nRF52840 PS §6.35.7, ENDEPOUT[3] automatically re-arms EP3 OUT
+         * to accept at most one next packet into the USBD hardware FIFO while
+         * NAKing any further OUT packets until the next STARTEPOUT[3] finishes.
+         * Never write SIZE_EPOUT[3] = 0 after a non-zero DMA packet, or the
+         * incoming packet N+2 overwrites bytes 0..2 of packet N+1 in the FIFO! */
+        msc_pump_dma();
+    }
+
     if (NRF_USBD->EVENTS_EPDATA != 0UL) {
         NRF_USBD->EVENTS_EPDATA = 0UL;
         uint32_t st = NRF_USBD->EPDATASTATUS;
@@ -1748,26 +1781,10 @@ void hal_usbd_msc_irq_handler(void) {
         if ((st & (1UL << (16U + MSC_EP_BULK_IDX))) != 0UL) {
             uint32_t sz = NRF_USBD->SIZE_EPOUT[MSC_EP_BULK_IDX];
             if (sz > sizeof(s_msc_ep3_rx_dma)) sz = sizeof(s_msc_ep3_rx_dma);
-            if (sz > 0U) {
-                s_msc_ep3_out_sz = (uint16_t)sz;
-                s_msc_ep3_out_pending = true;
-            } else if (!s_msc_rx_ready) {
-                s_msc_rx_len = 0U;
-                s_msc_rx_ready = true;
-            }
+            s_msc_ep3_out_sz = (uint16_t)sz;
+            s_msc_ep3_out_pending = true;
         }
         msc_pump_dma();
-    }
-
-    if (NRF_USBD->EVENTS_ENDEPOUT[MSC_EP_BULK_IDX] != 0UL) {
-        NRF_USBD->EVENTS_ENDEPOUT[MSC_EP_BULK_IDX] = 0UL;
-        msc_dma_end(MSC_DMA_EP3OUT);
-        uint32_t amt = NRF_USBD->EPOUT[MSC_EP_BULK_IDX].AMOUNT;
-        if (amt > sizeof(s_msc_ep3_rx_dma)) amt = sizeof(s_msc_ep3_rx_dma);
-        s_msc_rx_len = (uint16_t)amt;
-        s_msc_rx_ready = true;
-        /* SIZE_EPOUT[3] intentionally stays non-zero (hardware NAK backpressure)
-         * until main() consumes s_msc_ep3_rx_dma and finishes any CMD25 flush. */
     }
 }
 
@@ -1792,6 +1809,7 @@ static void msc_usbd_power_up(void) {
     s_msc_ep3_in_pending = false;
     s_msc_ep3_out_pending = false;
     s_msc_rx_ready = false;
+    s_msc_rx_need_rearm = false;
     s_msc_bot_need_reset_recovery = false;
     s_msc_bot_reset_pending = false;
     s_msc_ep3_in_halted = false;
@@ -1989,6 +2007,7 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
     if (!hal_emmc_is_ready()) {
         (void)hal_emmc_init();
     }
+    hal_emmc_set_strict_read_crc(true);
 
     bool is_fat32 = (staging_16k && staging_cap >= 512U) ? msc_probe_fat32_volume(staging_16k) : false;
 
@@ -2082,9 +2101,9 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
             }
         }
 
-        /* Poll SAADC every >= 4 ms when not mid-packet burst for DFU & T1+T2 format chord */
+        /* Poll SAADC every >= 16 ms only when idle/CBW so scans never stall Bulk bursts */
         uint32_t fmt_held_ms = 0U;
-        if ((uint32_t)(now - last_saadc_ms) >= 4U) {
+        if (scsi.phase == MSC_PHASE_CBW && (uint32_t)(now - last_saadc_ms) >= 16U) {
             last_saadc_ms = now;
             hal_saadc_sample_t sa;
             if (hal_saadc_scan(&sa)) {
@@ -2096,6 +2115,7 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
                     } else if ((uint32_t)(now - dfu_press_ms) >= 1200U) {
                         (void)msc_scsi_flush_write_cache(&scsi);
                         (void)hal_emmc_flush_cache();
+                        hal_emmc_set_strict_read_crc(false);
                         hal_emmc_deinit();
                         NRF_USBD->USBPULLUP = 0UL;
                         uint8_t cue[SP1_LED_COUNT] = { 240U, 240U, 240U, 240U, 0U, 0U, 0U, 0U };
@@ -2138,6 +2158,7 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
                                     s_msc_ep3_in_pending = false;
                                     s_msc_ep3_out_pending = false;
                                     s_msc_rx_ready = false;
+                                    s_msc_rx_need_rearm = false;
                                     s_msc_bot_need_reset_recovery = false;
                                     s_msc_ep3_in_halted = false;
                                     s_msc_ep3_out_halted = false;
@@ -2192,8 +2213,12 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
             msc_sync_hw_stalls(&scsi);
             uint32_t pm = __get_PRIMASK();
             __disable_irq();
+            bool rearm_zlp = s_msc_rx_need_rearm;
+            s_msc_rx_need_rearm = false;
             s_msc_rx_ready = false;
-            NRF_USBD->SIZE_EPOUT[MSC_EP_BULK_IDX] = 0UL;
+            if (rearm_zlp) {
+                NRF_USBD->SIZE_EPOUT[MSC_EP_BULK_IDX] = 0UL;
+            }
             msc_pump_dma();
             __set_PRIMASK(pm);
         }
@@ -2341,6 +2366,7 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
     *(volatile uint32_t *)0x40027C1CUL = 0x00000000UL;
     s_msc_usbd_enabled = false;
     s_msc_active = false;
+    hal_emmc_set_strict_read_crc(false);
     hal_emmc_deinit();
     hal_leds_off();
     bsp_delay_ms(20U);

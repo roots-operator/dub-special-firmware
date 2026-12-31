@@ -34,6 +34,16 @@ extern "C" {
 #define EMMC_DECK_RING_SLOTS 8U
 #define EMMC_DECK_SP1F_RING_SLOTS 7U
 #define EMMC_DECK_SP1F_BLOCKS_PER_SLOT 16U
+#define EMMC_R1_PCM_RING_BYTES 4096U
+#define EMMC_R1_QOA_RING_BYTES 4096U
+
+#define EMMC_PCM_OUT_QOA_M1_FRAMES   4096U
+#define EMMC_PCM_OUT_QOA_M2_FRAMES   2048U
+#define EMMC_PCM_OUT_PCM_M1_FRAMES   2048U
+#define EMMC_PCM_OUT_PCM_M2_FRAMES   1024U
+#define EMMC_PCM_OUT_FLAC4_M1_FRAMES 2048U
+#define EMMC_PCM_OUT_FLAC4_M2_FRAMES 1024U
+#define EMMC_PCM_OUT_FLAC1_M1_FRAMES 1024U
 
 typedef struct {
     uint32_t lba512;
@@ -64,19 +74,47 @@ typedef union {
         int16_t pcm[R1_SP1F_CHANNELS][R1_SP1F_BLOCK_FRAMES];
     } sp1f;
     struct {
-        uint8_t in_buf[4][2048] __attribute__((aligned(4)));
+        uint8_t in_buf[4][EMMC_R1_PCM_RING_BYTES] __attribute__((aligned(4)));
         int16_t pcm[4][2048]; /* up to 1024 interleaved LR frames per stem */
+        union {
+            struct {
+                float l[EMMC_PCM_OUT_PCM_M1_FRAMES];
+                float r[EMMC_PCM_OUT_PCM_M1_FRAMES];
+            } m1;
+            int16_t m2[EMMC_PCM_OUT_PCM_M2_FRAMES][8];
+        } out;
     } r1_pcm;
     struct {
-        uint8_t in_buf[4][2048] __attribute__((aligned(4)));
+        uint8_t in_buf[4][EMMC_R1_QOA_RING_BYTES] __attribute__((aligned(4)));
         int16_t slice_buf[R1_QOA_MAX_CHANNELS][R1_QOA_SLICE_LEN];
-    } qoa;
-    struct {
-        uint8_t bs_buf[4][4096] __attribute__((aligned(4)));
         union {
-            int32_t pcm1[2][R1_FLAC_PROFILE_B_BS];     /* 36,864 B <= 49,152 B */
+            struct {
+                float l[EMMC_PCM_OUT_QOA_M1_FRAMES];
+                float r[EMMC_PCM_OUT_QOA_M1_FRAMES];
+            } m1;
+            int16_t m2[EMMC_PCM_OUT_QOA_M2_FRAMES][8];
+        } out;
+    } qoa;
+    union {
+        struct {
+            uint8_t bs_buf[4][4096] __attribute__((aligned(4)));
             int32_t pcm4[4][2][R1_FLAC_PROFILE_A_BS]; /* 16,384 B for 4-stem Profile A */
-        };
+            union {
+                struct {
+                    float l[EMMC_PCM_OUT_FLAC4_M1_FRAMES];
+                    float r[EMMC_PCM_OUT_FLAC4_M1_FRAMES];
+                } m1;
+                int16_t m2[EMMC_PCM_OUT_FLAC4_M2_FRAMES][8];
+            } out;
+        } p4;
+        struct {
+            uint8_t bs_buf[4096] __attribute__((aligned(4)));
+            int32_t pcm1[2][R1_FLAC_PROFILE_B_BS]; /* 36,864 B for 1-stem Profile B */
+            struct {
+                float l[EMMC_PCM_OUT_FLAC1_M1_FRAMES];
+                float r[EMMC_PCM_OUT_FLAC1_M1_FRAMES];
+            } out;
+        } p1;
     } flac;
     struct {
         uint8_t                codec_reserved[EMMC_FAT32_EXT_ARENA_OFFSET];
@@ -84,6 +122,12 @@ typedef union {
     } fat32;
 } emmc_deck_arena_t;
 
+_Static_assert(sizeof(((emmc_deck_arena_t *)0)->r1_pcm) <= EMMC_FAT32_EXT_ARENA_OFFSET,
+               "r1_pcm arena must not overlap fat32.ext");
+_Static_assert(sizeof(((emmc_deck_arena_t *)0)->qoa) <= EMMC_FAT32_EXT_ARENA_OFFSET,
+               "qoa arena must not overlap fat32.ext");
+_Static_assert(sizeof(((emmc_deck_arena_t *)0)->flac) <= EMMC_FAT32_EXT_ARENA_OFFSET,
+               "flac arena must not overlap fat32.ext");
 _Static_assert(sizeof(emmc_deck_arena_t) == 65536U,
                "emmc_deck_arena_t must remain exactly 65,536 bytes (0 B growth)");
 
@@ -127,7 +171,9 @@ typedef struct {
     uint32_t             io_lba_8k;
     uint32_t             r1_clk_acc;
     uint16_t             cur_frame;
+    uint16_t             poll_bytes;
     uint8_t              io_slot;
+    uint8_t              poll_stem;
     uint8_t              sp1f_blk_in_slot;
     uint8_t              active_codec;
     uint8_t              active_stream_count;

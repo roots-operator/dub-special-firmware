@@ -120,6 +120,8 @@ static uint16_t clamp_12bit(int16_t v) {
 
 static int16_t s_saadc_dma_buf[SAADC_NUM_CH];
 static bool s_saadc_initialized = false;
+static bool s_saadc_async_busy = false;
+static uint32_t s_saadc_async_start_cyc = 0U;
 static uint16_t s_vbat_mv_ema = 0U;
 
 static void saadc_cfg_channel(uint32_t idx, uint32_t pselp, uint32_t cfg) {
@@ -137,6 +139,7 @@ static void saadc_hw_reset(void) {
     NRF_SAADC->OVERSAMPLE = 0UL; /* Clear bootloader's ~128x oversampling while disabled */
     SAADC_ERRATA236();
     NRF_SAADC->ENABLE = 1UL;
+    s_saadc_async_busy = false;
 }
 
 void hal_saadc_init(void) {
@@ -192,37 +195,7 @@ void hal_saadc_calibrate(void) {
     for (uint32_t g = 2000UL; NRF_SAADC->EVENTS_STOPPED == 0UL && g > 0UL; g--) {}
 }
 
-bool hal_saadc_scan(hal_saadc_sample_t *out) {
-    if (!out) {
-        return false;
-    }
-    if (!s_saadc_initialized) {
-        hal_saadc_init();
-    }
-
-    NRF_SAADC->RESULT.PTR = (uint32_t)s_saadc_dma_buf;
-    NRF_SAADC->RESULT.MAXCNT = SAADC_NUM_CH;
-    NRF_SAADC->EVENTS_STARTED = 0UL;
-    NRF_SAADC->EVENTS_END = 0UL;
-    NRF_SAADC->EVENTS_STOPPED = 0UL;
-
-    NRF_SAADC->TASKS_START = 1UL;
-    uint32_t g;
-    for (g = 4000UL; NRF_SAADC->EVENTS_STARTED == 0UL && g > 0UL; g--) {}
-    if (g == 0UL) {
-        saadc_hw_reset();
-        return false;
-    }
-    NRF_SAADC->TASKS_SAMPLE = 1UL;
-    for (g = 6000UL; NRF_SAADC->EVENTS_END == 0UL && g > 0UL; g--) {}
-    if (g == 0UL) {
-        saadc_hw_reset();
-        return false;
-    }
-
-    NRF_SAADC->TASKS_STOP = 1UL;
-    for (g = 2000UL; NRF_SAADC->EVENTS_STOPPED == 0UL && g > 0UL; g--) {}
-
+static void saadc_unpack_sample(hal_saadc_sample_t *out) {
     for (uint32_t i = 0; i < 4U; i++) {
         uint16_t raw = clamp_12bit(s_saadc_dma_buf[i]);
         out->fader_raw[i] = raw;
@@ -248,6 +221,88 @@ bool hal_saadc_scan(hal_saadc_sample_t *out) {
 
     bool fn_pressed = !bsp_gpio_read(SP1_PIN_BTN_FN);
     out->buttons_mask = hal_saadc_decode_ladders(out->ladder1_raw, out->ladder2_raw, fn_pressed);
+}
+
+void hal_saadc_start_async(void) {
+    if (!s_saadc_initialized) {
+        hal_saadc_init();
+    }
+    if (s_saadc_async_busy) {
+        return;
+    }
+    NRF_SAADC->RESULT.PTR = (uint32_t)s_saadc_dma_buf;
+    NRF_SAADC->RESULT.MAXCNT = SAADC_NUM_CH;
+    NRF_SAADC->EVENTS_STARTED = 0UL;
+    NRF_SAADC->EVENTS_END = 0UL;
+    NRF_SAADC->EVENTS_STOPPED = 0UL;
+
+    NRF_SAADC->TASKS_START = 1UL;
+    uint32_t g;
+    for (g = 4000UL; NRF_SAADC->EVENTS_STARTED == 0UL && g > 0UL; g--) {}
+    if (g == 0UL) {
+        saadc_hw_reset();
+        return;
+    }
+    NRF_SAADC->TASKS_SAMPLE = 1UL;
+    s_saadc_async_start_cyc = DWT->CYCCNT;
+    s_saadc_async_busy = true;
+}
+
+bool hal_saadc_poll_async(hal_saadc_sample_t *out) {
+    if (!out || !s_saadc_async_busy) {
+        return false;
+    }
+    if (NRF_SAADC->EVENTS_END == 0UL) {
+        if ((uint32_t)(DWT->CYCCNT - s_saadc_async_start_cyc) >= 320000UL) {
+            saadc_hw_reset();
+        }
+        return false;
+    }
+    NRF_SAADC->TASKS_STOP = 1UL;
+    for (uint32_t g = 2000UL; NRF_SAADC->EVENTS_STOPPED == 0UL && g > 0UL; g--) {}
+    s_saadc_async_busy = false;
+    saadc_unpack_sample(out);
+    return true;
+}
+
+bool hal_saadc_scan(hal_saadc_sample_t *out) {
+    if (!out) {
+        return false;
+    }
+    if (!s_saadc_initialized) {
+        hal_saadc_init();
+    }
+    if (s_saadc_async_busy) {
+        for (uint32_t g = 6000UL; NRF_SAADC->EVENTS_END == 0UL && g > 0UL; g--) {}
+        NRF_SAADC->TASKS_STOP = 1UL;
+        for (uint32_t g = 2000UL; NRF_SAADC->EVENTS_STOPPED == 0UL && g > 0UL; g--) {}
+        s_saadc_async_busy = false;
+    }
+
+    NRF_SAADC->RESULT.PTR = (uint32_t)s_saadc_dma_buf;
+    NRF_SAADC->RESULT.MAXCNT = SAADC_NUM_CH;
+    NRF_SAADC->EVENTS_STARTED = 0UL;
+    NRF_SAADC->EVENTS_END = 0UL;
+    NRF_SAADC->EVENTS_STOPPED = 0UL;
+
+    NRF_SAADC->TASKS_START = 1UL;
+    uint32_t g;
+    for (g = 4000UL; NRF_SAADC->EVENTS_STARTED == 0UL && g > 0UL; g--) {}
+    if (g == 0UL) {
+        saadc_hw_reset();
+        return false;
+    }
+    NRF_SAADC->TASKS_SAMPLE = 1UL;
+    for (g = 6000UL; NRF_SAADC->EVENTS_END == 0UL && g > 0UL; g--) {}
+    if (g == 0UL) {
+        saadc_hw_reset();
+        return false;
+    }
+
+    NRF_SAADC->TASKS_STOP = 1UL;
+    for (g = 2000UL; NRF_SAADC->EVENTS_STOPPED == 0UL && g > 0UL; g--) {}
+
+    saadc_unpack_sample(out);
     return true;
 }
 
@@ -275,9 +330,22 @@ static hal_saadc_sample_t s_host_sample = {
     .buttons_mask = 0
 };
 static bool s_host_use_direct_mask = false;
+static bool s_host_async_pending = false;
 
 void hal_saadc_init(void) {}
 void hal_saadc_calibrate(void) {}
+
+void hal_saadc_start_async(void) {
+    s_host_async_pending = true;
+}
+
+bool hal_saadc_poll_async(hal_saadc_sample_t *out) {
+    if (!out || !s_host_async_pending) {
+        return false;
+    }
+    s_host_async_pending = false;
+    return hal_saadc_scan(out);
+}
 
 bool hal_saadc_scan(hal_saadc_sample_t *out) {
     if (!out) {

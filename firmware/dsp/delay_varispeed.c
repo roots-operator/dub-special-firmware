@@ -1040,6 +1040,280 @@ static __attribute__((noinline)) void delay_write_predelay_chunk(delay_varispeed
     *io_i = i + out_n;
 }
 
+/* Single-channel mono Tape fast path helpers (reuses L scratch buffers, 0 B extra SRAM;
+ * mirrors R state & buf_r so switching to Ping-Pong mid-tail is glitch-free). */
+static __attribute__((noinline)) float delay_downsample_chunk_mono(delay_varispeed_t *d,
+                                                                  const float *in_l,
+                                                                  const float *src_r,
+                                                                  float *x24_l,
+                                                                  size_t i,
+                                                                  size_t frames,
+                                                                  size_t n24_chunk) {
+    if (!in_l) {
+        biquad_reset(&d->aa_in_l);
+        biquad_reset(&d->aa_in_r);
+        d->ds_prev0_l = 0.0f; d->ds_prev1_l = 0.0f;
+        d->ds_prev0_r = 0.0f; d->ds_prev1_r = 0.0f;
+        dsp_zero_words(x24_l, n24_chunk * sizeof(float));
+        return 0.0f;
+    }
+    const bool same_ptr = (src_r == in_l);
+    const float b0 = d->aa_in_l.b0;
+    const float a1 = d->aa_in_l.a1;
+    const float a2 = d->aa_in_l.a2;
+    float z1l = d->aa_in_l.z1, z2l = d->aa_in_l.z2;
+    float p0l = d->ds_prev0_l, p1l = d->ds_prev1_l;
+    float peak = 0.0f;
+
+    for (size_t k = 0u; k < n24_chunk; k++) {
+        float x0 = same_ptr ? in_l[i] : (0.5f * (in_l[i] + src_r[i]));
+#ifdef DUBSPECIAL_HOST_TEST
+        if (!dsp_isfinitef(x0)) x0 = 0.0f;
+#endif
+        const float a0 = fabsf(x0);
+        if (a0 > peak) peak = a0;
+
+        const float bl0 = b0 * x0;
+        const float yl0 = bl0 + z1l;
+        z1l = (bl0 + bl0) - a1 * yl0 + z2l;
+        z2l = bl0 - a2 * yl0;
+
+        float yl1 = yl0;
+        if (i + 1u < frames) {
+            float x1 = same_ptr ? in_l[i + 1u] : (0.5f * (in_l[i + 1u] + src_r[i + 1u]));
+#ifdef DUBSPECIAL_HOST_TEST
+            if (!dsp_isfinitef(x1)) x1 = 0.0f;
+#endif
+            const float a1p = fabsf(x1);
+            if (a1p > peak) peak = a1p;
+
+            const float bl1 = b0 * x1;
+            yl1 = bl1 + z1l;
+            z1l = (bl1 + bl1) - a1 * yl1 + z2l;
+            z2l = bl1 - a2 * yl1;
+            i += 2u;
+        } else {
+            i++;
+        }
+
+        x24_l[k] = 0.125f * (p0l + yl1) + 0.375f * (p1l + yl0);
+        p0l = yl0;
+        p1l = yl1;
+    }
+
+#ifdef DUBSPECIAL_HOST_TEST
+    z1l = dsp_flush_denormalf(z1l, 1e-15f);
+    z2l = dsp_flush_denormalf(z2l, 1e-15f);
+#endif
+    d->aa_in_l.z1 = z1l; d->aa_in_l.z2 = z2l;
+    d->aa_in_r.z1 = z1l; d->aa_in_r.z2 = z2l;
+    d->ds_prev0_l = p0l; d->ds_prev1_l = p1l;
+    d->ds_prev0_r = p0l; d->ds_prev1_r = p1l;
+    return peak;
+}
+
+static __attribute__((noinline)) void delay_chunk_24k_read_mono(const delay_varispeed_t *d,
+                                                                float *raw_l_out,
+                                                                float *t2_l_out,
+                                                                size_t n24_chunk,
+                                                                float d_l,
+                                                                float d_l_step,
+                                                                float tap2) {
+    const uint32_t mask = DELAY_VARISPEED_BUF_MASK;
+    const uint32_t w_base = d->w_idx;
+    const uint32_t v_base = d->valid_samples;
+    const bool has_tap2 = (tap2 > 0.001f);
+
+    for (size_t idx = 0u; idx < n24_chunk; idx++) {
+        const uint32_t wi = (w_base + (uint32_t)idx) & mask;
+        uint32_t vi = v_base + (uint32_t)idx;
+        if (vi > DELAY_VARISPEED_BUF_SIZE) vi = DELAY_VARISPEED_BUF_SIZE;
+
+        raw_l_out[idx] = hermite4_q214_valid(d->buf_l, mask, wi, vi, d_l);
+        if (has_tap2) {
+            t2_l_out[idx] = hermite4_q214_valid(d->buf_l, mask, wi, vi, d_l * 0.6667f) * tap2;
+        }
+        d_l += d_l_step;
+    }
+}
+
+static __attribute__((noinline)) void delay_chunk_24k_read_lin_mono(const delay_varispeed_t *d,
+                                                                    float *raw_l_out,
+                                                                    float *t2_l_out,
+                                                                    size_t n24_chunk,
+                                                                    float d_l,
+                                                                    float d_l_step,
+                                                                    float tap2) {
+    const uint32_t mask = DELAY_VARISPEED_BUF_MASK;
+    const uint32_t w_base = d->w_idx;
+    const bool has_tap2 = (tap2 > 0.001f);
+    const float buf_sz_f = (float)DELAY_VARISPEED_BUF_SIZE;
+    const float inv_s = DELAY_Q214_INV_SCALE;
+    const float t2_scale = tap2 * inv_s;
+
+    float rpl0 = (float)w_base - d_l;
+    while (rpl0 < 0.0f) rpl0 += buf_sz_f;
+    while (rpl0 >= buf_sz_f) rpl0 -= buf_sz_f;
+    uint32_t pos_l = (uint32_t)(rpl0 * 16384.0f);
+    const uint32_t step_l = (uint32_t)((1.0f - d_l_step) * 16384.0f + 0.5f);
+    const int16_t *bl = d->buf_l;
+
+    if (!has_tap2) {
+        for (size_t idx = 0u; idx < n24_chunk; idx++) {
+            const uint32_t i0l = (pos_l >> 14) & mask;
+            const int32_t fl = (int32_t)(pos_l & 0x3FFFu);
+            const int32_t x0l = (int32_t)bl[i0l];
+            const int32_t x1l = (int32_t)bl[(i0l + 1u) & mask];
+            raw_l_out[idx] = (float)(x0l + (((x1l - x0l) * fl) >> 14)) * inv_s;
+            pos_l += step_l;
+        }
+        return;
+    }
+
+    float tpl0 = (float)w_base - d_l * 0.6667f;
+    while (tpl0 < 0.0f) tpl0 += buf_sz_f;
+    while (tpl0 >= buf_sz_f) tpl0 -= buf_sz_f;
+    uint32_t pos_tl = (uint32_t)(tpl0 * 16384.0f);
+    const uint32_t step_tl = (uint32_t)((1.0f - d_l_step * 0.6667f) * 16384.0f + 0.5f);
+
+    for (size_t idx = 0u; idx < n24_chunk; idx++) {
+        const uint32_t i0l = (pos_l >> 14) & mask;
+        const int32_t fl = (int32_t)(pos_l & 0x3FFFu);
+        const int32_t x0l = (int32_t)bl[i0l];
+        const int32_t x1l = (int32_t)bl[(i0l + 1u) & mask];
+        raw_l_out[idx] = (float)(x0l + (((x1l - x0l) * fl) >> 14)) * inv_s;
+        pos_l += step_l;
+
+        const uint32_t j0l = (pos_tl >> 14) & mask;
+        const int32_t gfl = (int32_t)(pos_tl & 0x3FFFu);
+        const int32_t y0l = (int32_t)bl[j0l];
+        const int32_t y1l = (int32_t)bl[(j0l + 1u) & mask];
+        t2_l_out[idx] = (float)(y0l + (((y1l - y0l) * gfl) >> 14)) * t2_scale;
+        pos_tl += step_tl;
+    }
+}
+
+static __attribute__((noinline)) void delay_chunk_24k_tape_filter_mono(delay_varispeed_t *d,
+                                                                       const delay_block_cfg_t *cfg,
+                                                                       float *buf_l,
+                                                                       size_t n24_chunk) {
+    delay_tape_ch_t ch;
+    ch.hp_i = d->hp_prev_in_l;  ch.hp_o = d->hp_prev_out_l;
+    ch.hb1  = d->hb_ic1_l;      ch.hb2  = d->hb_ic2_l;
+    ch.lp   = d->lp_state_l;
+    ch.ap0  = d->ap_state_l[0]; ch.ap1  = d->ap_state_l[1];
+    ch.dc_i = d->dc_prev_in_l;  ch.dc_o = d->dc_prev_out_l;
+    const float hf_l = delay_tape_filter_1ch(&ch, cfg, d, buf_l, n24_chunk);
+    d->hp_prev_in_l  = ch.hp_i; d->hp_prev_in_r  = ch.hp_i;
+    d->hp_prev_out_l = ch.hp_o; d->hp_prev_out_r = ch.hp_o;
+    d->hb_ic1_l      = ch.hb1;  d->hb_ic1_r      = ch.hb1;
+    d->hb_ic2_l      = ch.hb2;  d->hb_ic2_r      = ch.hb2;
+    d->lp_state_l    = ch.lp;   d->lp_state_r    = ch.lp;
+    d->ap_state_l[0] = ch.ap0;  d->ap_state_r[0] = ch.ap0;
+    d->ap_state_l[1] = ch.ap1;  d->ap_state_r[1] = ch.ap1;
+    d->dc_prev_in_l  = ch.dc_i; d->dc_prev_in_r  = ch.dc_i;
+    d->dc_prev_out_l = ch.dc_o; d->dc_prev_out_r = ch.dc_o;
+    d->hf_energy_acc += hf_l;
+}
+
+static __attribute__((noinline)) void delay_chunk_24k_write_mono(delay_varispeed_t *d,
+                                                                 bool has_tap2,
+                                                                 const float *x24_l,
+                                                                 float *y24_l,
+                                                                 const float *t2_l,
+                                                                 size_t n24_chunk,
+                                                                 float erase_g,
+                                                                 float erase_g_step) {
+    const float ox_a = d->ox_lp_alpha;
+    const float fb = d->cur_fb;
+    const float in_gate = d->cur_in_gate;
+    const uint32_t mask = DELAY_VARISPEED_BUF_MASK;
+
+    float ox_l = d->ox_lp_state_l;
+    float blk_acc = d->block_energy_acc;
+    uint32_t w_idx = d->w_idx;
+    uint32_t valid = d->valid_samples;
+
+    for (size_t idx = 0u; idx < n24_chunk; idx++) {
+        const float dc_ol = y24_l[idx];
+        ox_l += (dc_ol - ox_l) * ox_a;
+        float fbl = x24_l[idx] * in_gate + ox_l * fb;
+        if (fabsf(fbl) > 1.50f) {
+            const float s = 1.50f + 0.45f * fast_tanh((fabsf(fbl) - 1.50f) * 2.2222222f);
+            fbl = (fbl < 0.0f) ? -s : s;
+        }
+#ifdef DUBSPECIAL_HOST_TEST
+        fbl = dsp_flush_denormalf(fbl, 1e-18f);
+#endif
+        const int16_t enc = delay_q214_encode(fbl);
+        d->buf_l[w_idx] = enc;
+#if DELAY_VARISPEED_STEREO
+        d->buf_r[w_idx] = enc;
+#endif
+        w_idx = (w_idx + 1u) & mask;
+        if (valid < DELAY_VARISPEED_BUF_SIZE) valid++;
+
+        float out_l = (dc_ol + (has_tap2 ? t2_l[idx] : 0.0f)) * erase_g;
+#ifdef DUBSPECIAL_HOST_TEST
+        out_l = dsp_flush_denormalf(out_l, 1e-15f);
+#endif
+        blk_acc += out_l * out_l;
+        y24_l[idx] = out_l;
+        erase_g += erase_g_step;
+    }
+
+    d->ox_lp_state_l = ox_l;
+    d->ox_lp_state_r = ox_l;
+    d->block_energy_acc = blk_acc;
+    d->env_sample_acc += (uint32_t)n24_chunk;
+    d->w_idx = w_idx;
+    d->valid_samples = valid;
+}
+
+static __attribute__((noinline)) float delay_upsample_chunk_mono(delay_varispeed_t *d,
+                                                                 const float *y24_l,
+                                                                 float *out_l,
+                                                                 float *dst_r,
+                                                                 size_t *io_i,
+                                                                 size_t frames,
+                                                                 size_t n24_chunk) {
+    const size_t start_i = *io_i;
+    size_t i = start_i;
+    float p2_l = d->prev2_y24_l;
+    float prev_l = d->prev_y24_l;
+    float cur_l = d->cur_y24_l;
+    float energy = 0.0f;
+
+    for (size_t k = 0u; k < n24_chunk; k++) {
+        const float next_l = y24_l[k];
+        const float y0_l = 0.5625f * (prev_l + cur_l) - 0.0625f * (p2_l + next_l);
+        p2_l = prev_l;
+        prev_l = cur_l;
+        cur_l = next_l;
+        out_l[i] = y0_l;
+
+        if (i + 1u < frames) {
+            out_l[i + 1u] = prev_l;
+            energy += y0_l * y0_l + prev_l * prev_l;
+            i += 2u;
+        } else {
+            energy += y0_l * y0_l;
+            d->phase_48k = 1u;
+            i++;
+        }
+    }
+
+    if (dst_r != out_l && i > start_i) {
+        memcpy(dst_r + start_i, out_l + start_i, (i - start_i) * sizeof(float));
+    }
+
+    d->prev2_y24_l = p2_l;   d->prev2_y24_r = p2_l;
+    d->prev_y24_l  = prev_l; d->prev_y24_r  = prev_l;
+    d->cur_y24_l   = cur_l;  d->cur_y24_r   = cur_l;
+    *io_i = i;
+    return energy;
+}
+
 /* Chunked 48 kHz -> 24 kHz -> 48 kHz dispatcher (single 64-sample pass per 128-frame block) */
 static __attribute__((noinline)) float delay_process_block_core(delay_varispeed_t *d,
                                       const delay_block_cfg_t *cfg,
@@ -1054,6 +1328,12 @@ static __attribute__((noinline)) float delay_process_block_core(delay_varispeed_
     float in_peak = 0.0f;
     uint32_t n24_count = 0u;
     size_t i = 0u;
+    const bool mono_tape =
+        cfg->is_tape &&
+        !d->ping_pong &&
+        (d->cur_ping_pong < 1e-4f) &&
+        (fabsf(d->delay_sec_l - d->delay_sec_r) < 1e-4f) &&
+        (fabsf(d->cur_delay_l - d->cur_delay_r) < 0.5f);
 
     /* Align odd trailing phase from previous block */
     if (d->phase_48k != 0u && i < frames) {
@@ -1070,7 +1350,9 @@ static __attribute__((noinline)) float delay_process_block_core(delay_varispeed_
         size_t n24_chunk = ((frames - i) + 1u) >> 1;
         if (n24_chunk > DELAY_CHUNK_24K) n24_chunk = DELAY_CHUNK_24K;
 
-        const float pk = delay_downsample_chunk(d, in_l, src_r, s_dly_x24_l, s_dly_x24_r, i, frames, n24_chunk);
+        const float pk = mono_tape
+            ? delay_downsample_chunk_mono(d, in_l, src_r, s_dly_x24_l, i, frames, n24_chunk)
+            : delay_downsample_chunk(d, in_l, src_r, s_dly_x24_l, s_dly_x24_r, i, frames, n24_chunk);
         if (pk > in_peak) in_peak = pk;
 
         float d_l, d_r, d_l_step, d_r_step, erase_g, erase_g_step;
@@ -1086,14 +1368,30 @@ static __attribute__((noinline)) float delay_process_block_core(delay_varispeed_
         if (d->valid_samples + (uint32_t)n24_chunk + 2u < (uint32_t)eff_min_d &&
             d->loop_energy_ema == 0.0f &&
             !delay_varispeed_is_erasing(d)) {
-            delay_write_predelay_chunk(d, s_dly_x24_l, s_dly_x24_r, out_l, dst_r, &i, frames, n24_chunk);
+            delay_write_predelay_chunk(d, s_dly_x24_l, mono_tape ? s_dly_x24_l : s_dly_x24_r,
+                                       out_l, dst_r, &i, frames, n24_chunk);
             n24_count += (uint32_t)n24_chunk;
             continue;
         }
 
         const float max_d_step = dsp_maxf(fabsf(d_l_step), fabsf(d_r_step));
         const float max_d_end = dsp_maxf(dsp_maxf(d_l, d_r), dsp_maxf(d_l_end, d_r_end));
-        if (max_d_step < 0.015f && (float)d->valid_samples >= max_d_end + 2.0f) {
+        const bool use_lin = (max_d_step < 0.015f && (float)d->valid_samples >= max_d_end + 2.0f);
+        if (mono_tape) {
+            if (use_lin) {
+                delay_chunk_24k_read_lin_mono(d, s_dly_y24_l, s_dly_t2_l, n24_chunk, d_l, d_l_step, tap2);
+            } else {
+                delay_chunk_24k_read_mono(d, s_dly_y24_l, s_dly_t2_l, n24_chunk, d_l, d_l_step, tap2);
+            }
+            delay_chunk_24k_tape_filter_mono(d, cfg, s_dly_y24_l, n24_chunk);
+            delay_chunk_24k_write_mono(d, has_tap2, s_dly_x24_l, s_dly_y24_l, s_dly_t2_l,
+                                       n24_chunk, erase_g, erase_g_step);
+            n24_count += (uint32_t)n24_chunk;
+            block_out_energy += delay_upsample_chunk_mono(d, s_dly_y24_l, out_l, dst_r, &i, frames, n24_chunk);
+            continue;
+        }
+
+        if (use_lin) {
             delay_chunk_24k_read_lin(d, s_dly_y24_l, s_dly_y24_r, s_dly_t2_l, s_dly_t2_r,
                                      n24_chunk, d_l, d_r, d_l_step, d_r_step, tap2);
         } else {
@@ -1177,7 +1475,9 @@ void delay_varispeed_process_block(delay_varispeed_t *d,
     const float block_out_energy = delay_process_block_core(d, &cfg, in_l, src_r, out_l, dst_r, frames, &n24_count, &core_in_peak);
     if (core_in_peak > in_peak) in_peak = core_in_peak;
 
-    delay_update_env_trackers(d);
+    if (d->env_sample_acc >= 256u) {
+        delay_update_env_trackers(d);
+    }
 
     /* Flush tiny feedback residuals */
     d->hp_prev_out_l = dsp_flush_denormalf(d->hp_prev_out_l, 1e-18f);

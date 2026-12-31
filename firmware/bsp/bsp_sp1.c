@@ -280,6 +280,76 @@ uint32_t bsp_millis(void) {
     return s_millis;
 }
 
+#if defined(__arm__)
+__attribute__((optimize("no-tree-loop-distribute-patterns")))
+void *memcpy(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    if ((((uintptr_t)d ^ (uintptr_t)s) & 3U) == 0U && n >= 16U) {
+        while (((uintptr_t)d & 3U) != 0U) {
+            *d++ = *s++;
+            n--;
+        }
+        uint32_t *dw = (uint32_t *)(void *)d;
+        const uint32_t *sw = (const uint32_t *)(const void *)s;
+        while (n >= 16U) {
+            dw[0] = sw[0];
+            dw[1] = sw[1];
+            dw[2] = sw[2];
+            dw[3] = sw[3];
+            dw += 4;
+            sw += 4;
+            n -= 16U;
+        }
+        while (n >= 4U) {
+            *dw++ = *sw++;
+            n -= 4U;
+        }
+        d = (uint8_t *)dw;
+        s = (const uint8_t *)sw;
+    }
+    while (n > 0U) {
+        *d++ = *s++;
+        n--;
+    }
+    return dst;
+}
+
+__attribute__((optimize("no-tree-loop-distribute-patterns")))
+void *memset(void *dst, int c, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    uint8_t b = (uint8_t)c;
+    if (n >= 16U) {
+        while (((uintptr_t)d & 3U) != 0U) {
+            *d++ = b;
+            n--;
+        }
+        uint32_t w = (uint32_t)b;
+        w |= w << 8;
+        w |= w << 16;
+        uint32_t *dw = (uint32_t *)(void *)d;
+        while (n >= 16U) {
+            dw[0] = w;
+            dw[1] = w;
+            dw[2] = w;
+            dw[3] = w;
+            dw += 4;
+            n -= 16U;
+        }
+        while (n >= 4U) {
+            *dw++ = w;
+            n -= 4U;
+        }
+        d = (uint8_t *)dw;
+    }
+    while (n > 0U) {
+        *d++ = b;
+        n--;
+    }
+    return dst;
+}
+#endif
+
 #else /* DUBSPECIAL_HOST_TEST */
 
 static bool s_host_ladder_pwr = false;

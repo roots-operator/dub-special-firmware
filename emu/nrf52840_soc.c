@@ -2439,6 +2439,7 @@ static void mmio_write32(nrf52840_t *s, uint32_t addr, uint32_t val) {
                     }
                     s->usbd_epout_amount[ep] = n;
                     s->usbh_msc_rx_len = 0U;
+                    s->usbd_size_epout[ep] = 0U;
                 } else {
                     s->usbd_epout_amount[ep] = s->usbd_epout_maxcnt[ep];
                 }

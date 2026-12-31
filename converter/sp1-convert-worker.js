@@ -1,5 +1,5 @@
 /*
- * (   (  ( dub+special )  )   ) — /convert Off-Thread Encoding Web Worker
+ * (   (  ( dub+special )  )   ) — /library Off-Thread Encoding Web Worker
  *
  * Loads fingerprinted `sp1-codecs.js` via init message (strict CSP 'self', zero eval).
  * Supports single-stream encoding, in-worker PCM WAV decode, and parallel 4-stem

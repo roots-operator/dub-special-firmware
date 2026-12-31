@@ -835,25 +835,26 @@ static __attribute__((noinline)) void mode4_mix_dry_bands(mode4_preamp_t *m,
     m->band_gain_cur[2] = g2;
     m->band_gain_cur[3] = g3;
 
-    /* Subsampled LED meter peak scan (1 in 4 samples, ~4x cheaper) */
-    float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
-    for (size_t i = 0U; i < n; i += 4U) {
-        const float a0 = fabsf(s_m4_sub[i]);
-        const float a1 = fabsf(s_m4_bass[i]);
-        const float a2l = fabsf(s_m4_mid_l[i]), a2r = fabsf(s_m4_mid_r[i]);
-        const float a2 = (a2l > a2r) ? a2l : a2r;
-        const float a3l = fabsf(s_m4_top_l[i]), a3r = fabsf(s_m4_top_r[i]);
-        const float a3 = (a3l > a3r) ? a3l : a3r;
-        if (a0 > p0) p0 = a0;
-        if (a1 > p1) p1 = a1;
-        if (a2 > p2) p2 = a2;
-        if (a3 > p3) p3 = a3;
+    /* Subsampled LED meter peak scan (1 in 4 samples, decimated 1 in 4 blocks -> ~94 Hz) */
+    if ((m->meter_decim++ & 3U) == 0U) {
+        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+        for (size_t i = 0U; i < n; i += 4U) {
+            const float a0 = fabsf(s_m4_sub[i]);
+            const float a1 = fabsf(s_m4_bass[i]);
+            const float a2l = fabsf(s_m4_mid_l[i]), a2r = fabsf(s_m4_mid_r[i]);
+            const float a2 = (a2l > a2r) ? a2l : a2r;
+            const float a3l = fabsf(s_m4_top_l[i]), a3r = fabsf(s_m4_top_r[i]);
+            const float a3 = (a3l > a3r) ? a3l : a3r;
+            if (a0 > p0) p0 = a0;
+            if (a1 > p1) p1 = a1;
+            if (a2 > p2) p2 = a2;
+            if (a3 > p3) p3 = a3;
+        }
+        m->band_env[0] = m->band_env[0] * 0.60f + (p0 * g0) * 0.40f;
+        m->band_env[1] = m->band_env[1] * 0.60f + (p1 * g1) * 0.40f;
+        m->band_env[2] = m->band_env[2] * 0.60f + (p2 * g2) * 0.40f;
+        m->band_env[3] = m->band_env[3] * 0.60f + (p3 * g3) * 0.40f;
     }
-
-    m->band_env[0] = m->band_env[0] * 0.85f + (p0 * g0) * 0.15f;
-    m->band_env[1] = m->band_env[1] * 0.85f + (p1 * g1) * 0.15f;
-    m->band_env[2] = m->band_env[2] * 0.85f + (p2 * g2) * 0.15f;
-    m->band_env[3] = m->band_env[3] * 0.85f + (p3 * g3) * 0.15f;
 }
 
 static __attribute__((noinline)) void mode4_mix_echo_send(mode4_preamp_t *m,
@@ -1173,6 +1174,30 @@ static __attribute__((noinline)) void mode4_process_wheel_up_dry(mode4_preamp_t 
     *wu_ran_out = wheel_up_process_block(&m->dsp->wheel_up, s_m4_in_l, s_m4_in_r, n);
 }
 
+static __attribute__((noinline)) void mode4_run_echo_and_tap(mode4_preamp_t *m,
+                                                             bool fx_on,
+                                                             bool echo_has_in,
+                                                             bool *echo_ran_out,
+                                                             float **echo_r_out,
+                                                             size_t n) {
+    bool echo_ran = false;
+    float *const echo_out_r = m->ping_pong ? s_m4_echo_out_r : s_m4_echo_out_l;
+    if (fx_on && (echo_has_in || !m->dsp->echo.asleep)) {
+        delay_varispeed_process_block(&m->dsp->echo,
+                                      echo_has_in ? s_m4_echo_in_l : NULL,
+                                      echo_has_in ? s_m4_echo_in_r : NULL,
+                                      s_m4_echo_out_l, echo_out_r, n);
+        echo_ran = true;
+    }
+    if (hal_diag_pcm_is_recording(HAL_DIAG_PCM_TAP_ECHO_OUT)) {
+        hal_diag_pcm_tap_stereo(HAL_DIAG_PCM_TAP_ECHO_OUT,
+                                echo_ran ? s_m4_echo_out_l : NULL,
+                                echo_ran ? echo_out_r : NULL, n);
+    }
+    *echo_ran_out = echo_ran;
+    *echo_r_out = echo_out_r;
+}
+
 static __attribute__((noinline)) void mode4_process_chunk(mode4_preamp_t *m,
                                                            const float target_gain[4],
                                                            const float target_send[4],
@@ -1234,18 +1259,8 @@ static __attribute__((noinline)) void mode4_process_chunk(mode4_preamp_t *m,
     }
 
     bool echo_ran = false;
-    if (fx_on && (echo_has_in || !m->dsp->echo.asleep)) {
-        delay_varispeed_process_block(&m->dsp->echo,
-                                      echo_has_in ? s_m4_echo_in_l : NULL,
-                                      echo_has_in ? s_m4_echo_in_r : NULL,
-                                      s_m4_echo_out_l, s_m4_echo_out_r, n);
-        echo_ran = true;
-    }
-    if (hal_diag_pcm_is_recording(HAL_DIAG_PCM_TAP_ECHO_OUT)) {
-        hal_diag_pcm_tap_stereo(HAL_DIAG_PCM_TAP_ECHO_OUT,
-                                echo_ran ? s_m4_echo_out_l : NULL,
-                                echo_ran ? s_m4_echo_out_r : NULL, n);
-    }
+    float *echo_out_r = s_m4_echo_out_l;
+    mode4_run_echo_and_tap(m, fx_on, echo_has_in, &echo_ran, &echo_out_r, n);
 
     const bool have_dry = xover_run || wu_ran;
     const bool phs_active = phs_on && (have_dry || has_synth || echo_ran || !tpt_fx2_is_asleep(&m->dsp->fx2));
@@ -1255,7 +1270,7 @@ static __attribute__((noinline)) void mode4_process_chunk(mode4_preamp_t *m,
                      sir_run ? s_m4_sir_dry : NULL,
                      syn_run ? s_m4_syn_dry : NULL,
                      echo_ran ? s_m4_echo_out_l : NULL,
-                     echo_ran ? s_m4_echo_out_r : NULL,
+                     echo_ran ? echo_out_r : NULL,
                      ewet, pwet, phs_active,
                      out_l, out_r, n);
 }

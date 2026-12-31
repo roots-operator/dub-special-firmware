@@ -10,7 +10,25 @@
 #include "../dsp/voice_prompt_rom.h"
 #include <string.h>
 
-static const int16_t k_qoa_dequant[16][8] = {
+#if !defined(DUBSPECIAL_HOST_TEST) && defined(__arm__)
+static const int16_t k_qoa_max_delta[16] = {
+    1, 4, 10, 20, 37, 61, 93, 133, 185, 246, 320, 406, 507, 621, 751, 896
+};
+static const int32_t k_qoa_lim16[16] = {
+    32747, 32687, 32567, 32367, 32027, 31547, 30907, 30107,
+    29067, 27847, 26367, 24647, 22627, 20347, 17747, 14847
+};
+static const int32_t k_qoa_limsum[16] = {
+    65455, 65215, 64735, 63935, 62575, 60655, 58095, 54895,
+    50735, 45855, 39935, 33055, 24975, 15855,  5455, -6145
+};
+static const int32_t k_qoa_lim4[16] = {
+    16363, 16303, 16183, 15983, 15643, 15163, 14523, 13723,
+    12683, 11463,  9983,  8263,  6243,  3963,  1363,    -1
+};
+#endif
+
+static const int16_t k_qoa_dequant[16][8] __attribute__((aligned(4))) = {
     {    1,    -1,    3,    -3,    5,    -5,     7,     -7 },
     {    5,    -5,   18,   -18,   32,   -32,    49,    -49 },
     {   16,   -16,   53,   -53,   95,   -95,   147,   -147 },
@@ -109,6 +127,74 @@ void r1_qoa_read_lms_state(const uint8_t in16[16], r1_qoa_lms_t *lms) {
     }
 }
 
+#if !defined(DUBSPECIAL_HOST_TEST) && defined(__arm__)
+static inline uint32_t qoa_pack_i16x2(int32_t a, int32_t b) {
+    return (uint32_t)(uint16_t)a | ((uint32_t)(uint16_t)b << 16);
+}
+
+static inline void qoa_copy_dq16(int16_t dst[8], const int16_t src[8]) {
+    uint32_t *d = (uint32_t *)(void *)dst;
+    const uint32_t *s = (const uint32_t *)(const void *)src;
+    d[0] = s[0];
+    d[1] = s[1];
+    d[2] = s[2];
+    d[3] = s[3];
+}
+
+/* Guarantees |w_i| <= 32767 AND |w0|+|w1|+|w2|+|w3| <= 65535 for all 20 samples
+ * so |sum| <= 65535*32768 < INT32_MAX and SMUAD+SMLAD+asr #13 is 0-LSB bit-exact. */
+static inline bool qoa_w_safe_smuad(uint32_t w01, uint32_t w23, uint32_t sf) {
+    int32_t lim4 = k_qoa_lim4[sf];
+    if (lim4 < 0) return false;
+    int32_t w0 = (int16_t)(w01 & 0xFFFFU);
+    int32_t w1 = (int16_t)(w01 >> 16);
+    int32_t w2 = (int16_t)(w23 & 0xFFFFU);
+    int32_t w3 = (int16_t)(w23 >> 16);
+    uint32_t lim4_x2 = (uint32_t)(lim4 + lim4);
+    if ((uint32_t)(w0 + lim4) <= lim4_x2 &&
+        (uint32_t)(w1 + lim4) <= lim4_x2 &&
+        (uint32_t)(w2 + lim4) <= lim4_x2 &&
+        (uint32_t)(w3 + lim4) <= lim4_x2) {
+        return true;
+    }
+    int32_t lim_sum = k_qoa_limsum[sf];
+    int32_t lim16 = k_qoa_lim16[sf];
+    uint32_t lim16_x2 = (uint32_t)(lim16 + lim16);
+    if ((uint32_t)(w0 + lim16) > lim16_x2) return false;
+    if ((uint32_t)(w1 + lim16) > lim16_x2) return false;
+    if ((uint32_t)(w2 + lim16) > lim16_x2) return false;
+    if ((uint32_t)(w3 + lim16) > lim16_x2) return false;
+    int32_t a0 = (w0 < 0) ? -w0 : w0;
+    int32_t a1 = (w1 < 0) ? -w1 : w1;
+    int32_t a2 = (w2 < 0) ? -w2 : w2;
+    int32_t a3 = (w3 < 0) ? -w3 : w3;
+    return (a0 + a1 + a2 + a3) <= lim_sum;
+}
+
+#define QOA_STEP_SMUAD() \
+    "lsrs    %[dq], %[bits], #29\n\t" \
+    "lsls    %[bits], %[bits], #3\n\t" \
+    "ldrsh   %[dq], [%[dqt], %[dq], lsl #1]\n\t" \
+    "smuad   %[lo], %[w01], %[h01]\n\t" \
+    "smlad   %[lo], %[w23], %[h23], %[lo]\n\t" \
+    "add     %[lo], %[dq], %[lo], asr #13\n\t" \
+    "ssat    %[lo], #16, %[lo]\n\t" \
+    "strh    %[lo], [%[op]], #2\n\t" \
+    "asrs    %[dq], %[dq], #4\n\t" \
+    "pkhbt   %[dq], %[dq], %[dq], lsl #16\n\t" \
+    "ssub16  %[hi], %[zero], %[dq]\n\t" \
+    "sadd16  %[tmp], %[h01], %[zero]\n\t" \
+    "sel     %[tmp], %[dq], %[hi]\n\t" \
+    "sadd16  %[w01], %[w01], %[tmp]\n\t" \
+    "sadd16  %[tmp], %[h23], %[zero]\n\t" \
+    "sel     %[tmp], %[dq], %[hi]\n\t" \
+    "sadd16  %[w23], %[w23], %[tmp]\n\t" \
+    "lsrs    %[h01], %[h01], #16\n\t" \
+    "pkhbt   %[h01], %[h01], %[h23], lsl #16\n\t" \
+    "lsrs    %[h23], %[h23], #16\n\t" \
+    "pkhbt   %[h23], %[h23], %[lo], lsl #16\n\t"
+#endif
+
 __attribute__((noinline)) void r1_qoa_decode_slice(r1_qoa_lms_t *lms,
                                                    const uint8_t slice8[8],
                                                    size_t num_samples,
@@ -133,6 +219,79 @@ __attribute__((noinline)) void r1_qoa_decode_slice(r1_qoa_lms_t *lms,
     /* Unpack 20 x 3-bit residuals from 60-bit [hi:lo] (bits 59..0) with zero gap */
     uint32_t cur_hi = (hi << 4) | (lo >> 28);
     uint32_t cur_lo = lo << 4;
+
+#if !defined(DUBSPECIAL_HOST_TEST) && defined(__arm__)
+    /* Zero-spill Cortex-M4F SMLALD fast path when all 4 weights stay strictly inside
+     * [-32767, +32767] for the entire slice (true for >99.9% of audio slices). */
+    const int32_t max_delta = ((int32_t)k_qoa_max_delta[sf]);
+    const int32_t lim = 32767 - (int32_t)num_samples * max_delta;
+    if (num_samples > 0U && lim >= 0 &&
+        w0 >= -lim && w0 <= lim && w1 >= -lim && w1 <= lim &&
+        w2 >= -lim && w2 <= lim && w3 >= -lim && w3 <= lim) {
+        uint32_t h01 = qoa_pack_i16x2(h0, h1);
+        uint32_t h23 = qoa_pack_i16x2(h2, h3);
+        uint32_t w01 = qoa_pack_i16x2(w0, w1);
+        uint32_t w23 = qoa_pack_i16x2(w2, w3);
+        int16_t dq_ram[8] __attribute__((aligned(4)));
+        qoa_copy_dq16(dq_ram, dq_row);
+        int16_t *out_ptr = out_i16;
+        int16_t *out_end = out_i16 + num_samples;
+        uint32_t acc_lo, acc_hi, dq_reg, tmp_reg;
+        __asm__ volatile (
+            "1:\n\t"
+            "lsrs    %[dq], %[chi], #29\n\t"
+            "lsls    %[chi], %[chi], #3\n\t"
+            "orr     %[chi], %[chi], %[clo], lsr #29\n\t"
+            "lsls    %[clo], %[clo], #3\n\t"
+            "ldrsh   %[dq], [%[dqt], %[dq], lsl #1]\n\t"
+            "movs    %[lo], #0\n\t"
+            "movs    %[hi], #0\n\t"
+            "smlald  %[lo], %[hi], %[w01], %[h01]\n\t"
+            "smlald  %[lo], %[hi], %[w23], %[h23]\n\t"
+            "lsrs    %[lo], %[lo], #13\n\t"
+            "orr     %[lo], %[lo], %[hi], lsl #19\n\t"
+            "add     %[lo], %[lo], %[dq]\n\t"
+            "ssat    %[lo], #16, %[lo]\n\t"
+            "strh    %[lo], [%[op]], #2\n\t"
+            "asrs    %[dq], %[dq], #4\n\t"
+            "rsbs    %[hi], %[dq], #0\n\t"
+            "pkhbt   %[dq], %[dq], %[dq], lsl #16\n\t"
+            "pkhbt   %[hi], %[hi], %[hi], lsl #16\n\t"
+            "movs    %[tmp], #0\n\t"
+            "sadd16  %[tmp], %[h01], %[tmp]\n\t"
+            "sel     %[tmp], %[dq], %[hi]\n\t"
+            "sadd16  %[w01], %[w01], %[tmp]\n\t"
+            "movs    %[tmp], #0\n\t"
+            "sadd16  %[tmp], %[h23], %[tmp]\n\t"
+            "sel     %[tmp], %[dq], %[hi]\n\t"
+            "sadd16  %[w23], %[w23], %[tmp]\n\t"
+            "lsrs    %[h01], %[h01], #16\n\t"
+            "pkhbt   %[h01], %[h01], %[h23], lsl #16\n\t"
+            "lsrs    %[h23], %[h23], #16\n\t"
+            "pkhbt   %[h23], %[h23], %[lo], lsl #16\n\t"
+            "cmp     %[op], %[oe]\n\t"
+            "blo     1b\n\t"
+            : [chi] "+r"(cur_hi), [clo] "+r"(cur_lo),
+              [h01] "+r"(h01),    [h23] "+r"(h23),
+              [w01] "+r"(w01),    [w23] "+r"(w23),
+              [op]  "+r"(out_ptr),
+              [lo]  "=&r"(acc_lo), [hi] "=&r"(acc_hi),
+              [dq]  "=&r"(dq_reg), [tmp] "=&r"(tmp_reg)
+            : [dqt] "r"(dq_ram),  [oe] "r"(out_end)
+            : "cc", "memory"
+        );
+        lms->history[0] = (int16_t)(h01 & 0xFFFFU);
+        lms->history[1] = (int16_t)(h01 >> 16);
+        lms->history[2] = (int16_t)(h23 & 0xFFFFU);
+        lms->history[3] = (int16_t)(h23 >> 16);
+        lms->weights[0] = (int16_t)(w01 & 0xFFFFU);
+        lms->weights[1] = (int16_t)(w01 >> 16);
+        lms->weights[2] = (int16_t)(w23 & 0xFFFFU);
+        lms->weights[3] = (int16_t)(w23 >> 16);
+        return;
+    }
+#endif
+
     for (size_t i = 0U; i < num_samples; i++) {
         uint8_t q = (uint8_t)((cur_hi >> 29) & 0x07U);
         cur_hi = (cur_hi << 3) | (cur_lo >> 29);
@@ -165,6 +324,97 @@ __attribute__((noinline)) void r1_qoa_decode_slice(r1_qoa_lms_t *lms,
     lms->weights[1] = w1;
     lms->weights[2] = w2;
     lms->weights[3] = w3;
+}
+
+__attribute__((noinline)) void r1_qoa_decode_slices_ch(r1_qoa_lms_t *lms,
+                                                       const uint8_t *slices_base,
+                                                       size_t stride_bytes,
+                                                       size_t num_slices,
+                                                       int16_t *out_i16) {
+    if (!lms || !slices_base || !out_i16 || num_slices == 0U) return;
+#if !defined(DUBSPECIAL_HOST_TEST) && defined(__arm__)
+    int16_t dq_ram[8] __attribute__((aligned(4)));
+    uint32_t prev_sf = 0xFFU;
+    const uint32_t zero = 0U;
+    uint32_t h01 = qoa_pack_i16x2(lms->history[0], lms->history[1]);
+    uint32_t h23 = qoa_pack_i16x2(lms->history[2], lms->history[3]);
+    uint32_t w01 = qoa_pack_i16x2(lms->weights[0], lms->weights[1]);
+    uint32_t w23 = qoa_pack_i16x2(lms->weights[2], lms->weights[3]);
+    int16_t *op = out_i16;
+    const uint8_t *sp = slices_base;
+    for (size_t k = 0U; k < num_slices; k++, sp += stride_bytes) {
+        uint32_t hi = rd_be32(sp);
+        uint32_t lo = rd_be32(sp + 4U);
+        uint32_t sf = (hi >> 28) & 0x0FU;
+        if (qoa_w_safe_smuad(w01, w23, sf)) {
+            if (sf != prev_sf) {
+                qoa_copy_dq16(dq_ram, k_qoa_dequant[sf]);
+                prev_sf = sf;
+            }
+            uint32_t bits = (((hi << 4) | (lo >> 28)) & ~3U) | 2U;
+            uint32_t lo_r, hi_r, dq_r, tmp_r;
+            __asm__ volatile (
+                "1:\n\t"
+                QOA_STEP_SMUAD()
+                QOA_STEP_SMUAD()
+                "lsls    %[tmp], %[bits], #1\n\t"
+                "bne     1b\n\t"
+                : [bits] "+r"(bits),
+                  [h01]  "+r"(h01), [h23] "+r"(h23),
+                  [w01]  "+r"(w01), [w23] "+r"(w23),
+                  [op]   "+r"(op),
+                  [lo]   "=&r"(lo_r), [hi] "=&r"(hi_r),
+                  [dq]   "=&r"(dq_r), [tmp] "=&r"(tmp_r)
+                : [dqt] "r"(dq_ram), [zero] "r"(zero)
+                : "cc", "memory"
+            );
+            bits = (lo << 2) | 2U;
+            __asm__ volatile (
+                "1:\n\t"
+                QOA_STEP_SMUAD()
+                QOA_STEP_SMUAD()
+                "lsls    %[tmp], %[bits], #1\n\t"
+                "bne     1b\n\t"
+                : [bits] "+r"(bits),
+                  [h01]  "+r"(h01), [h23] "+r"(h23),
+                  [w01]  "+r"(w01), [w23] "+r"(w23),
+                  [op]   "+r"(op),
+                  [lo]   "=&r"(lo_r), [hi] "=&r"(hi_r),
+                  [dq]   "=&r"(dq_r), [tmp] "=&r"(tmp_r)
+                : [dqt] "r"(dq_ram), [zero] "r"(zero)
+                : "cc", "memory"
+            );
+        } else {
+            lms->history[0] = (int16_t)(h01 & 0xFFFFU);
+            lms->history[1] = (int16_t)(h01 >> 16);
+            lms->history[2] = (int16_t)(h23 & 0xFFFFU);
+            lms->history[3] = (int16_t)(h23 >> 16);
+            lms->weights[0] = (int16_t)(w01 & 0xFFFFU);
+            lms->weights[1] = (int16_t)(w01 >> 16);
+            lms->weights[2] = (int16_t)(w23 & 0xFFFFU);
+            lms->weights[3] = (int16_t)(w23 >> 16);
+            r1_qoa_decode_slice(lms, sp, R1_QOA_SLICE_LEN, op);
+            op += R1_QOA_SLICE_LEN;
+            h01 = qoa_pack_i16x2(lms->history[0], lms->history[1]);
+            h23 = qoa_pack_i16x2(lms->history[2], lms->history[3]);
+            w01 = qoa_pack_i16x2(lms->weights[0], lms->weights[1]);
+            w23 = qoa_pack_i16x2(lms->weights[2], lms->weights[3]);
+        }
+    }
+    lms->history[0] = (int16_t)(h01 & 0xFFFFU);
+    lms->history[1] = (int16_t)(h01 >> 16);
+    lms->history[2] = (int16_t)(h23 & 0xFFFFU);
+    lms->history[3] = (int16_t)(h23 >> 16);
+    lms->weights[0] = (int16_t)(w01 & 0xFFFFU);
+    lms->weights[1] = (int16_t)(w01 >> 16);
+    lms->weights[2] = (int16_t)(w23 & 0xFFFFU);
+    lms->weights[3] = (int16_t)(w23 >> 16);
+#else
+    for (size_t k = 0U; k < num_slices; k++) {
+        r1_qoa_decode_slice(lms, slices_base + k * stride_bytes,
+                            R1_QOA_SLICE_LEN, out_i16 + k * R1_QOA_SLICE_LEN);
+    }
+#endif
 }
 
 void r1_qoa_rom_init(r1_qoa_rom_player_t *p) {

@@ -262,10 +262,14 @@
       }
     }
 
+    const driveName = rootHandle.name || 'DUBSPECIAL';
+    const isLikelySp1Drive = (driveName.toUpperCase() === 'DUBSPECIAL') || Boolean(tracksDir || stemsDir || hasPlaylistJson || hasHowToFormat);
+
     if (hasHowToFormat && !tracksDir && !stemsDir && !hasPlaylistJson && rootAudioEntries.length === 0) {
       emitLog('warn', 'FAT32', `Detected ${howToFormatName} — SP-1 eMMC is not formatted as FAT32 yet`);
       return {
         needsFormat: true,
+        isLikelySp1Drive: true,
         formatDocName: howToFormatName,
         driveName: rootHandle.name || 'SP1 SETUP',
         tracks: [],
@@ -414,10 +418,11 @@
       ordered = discovered;
     }
 
-    emitLog('ok', 'INV', `Read FAT32 drive "${rootHandle.name || 'DUBSPECIAL'}": ${ordered.length} track(s), ${usedBytes} B used`);
+    emitLog('ok', 'INV', `Read FAT32 drive "${driveName}": ${ordered.length} track(s), ${usedBytes} B used`);
     return {
       needsFormat: false,
-      driveName: rootHandle.name || 'DUBSPECIAL',
+      isLikelySp1Drive,
+      driveName,
       tracks: ordered,
       usedBytes,
       capacityBytes: NOMINAL_CAPACITY_BYTES,
@@ -472,23 +477,46 @@
     if (isDir) {
       try {
         await dir.removeEntry(leaf, { recursive: true });
-      } catch (_e) {
-        const sub = await dir.getDirectoryHandle(leaf, { create: false });
-        const children = [];
-        for await (const [cname, ch] of sub.entries()) children.push({ cname, isDir: ch.kind === 'directory' });
-        for (const c of children) await sub.removeEntry(c.cname, { recursive: c.isDir });
-        await dir.removeEntry(leaf);
+      } catch (recErr) {
+        emitLog('warn', 'FAT32', `Recursive delete fallback for ${relPath}: ${recErr.message}`);
+        try {
+          const sub = await dir.getDirectoryHandle(leaf, { create: false });
+          const children = [];
+          for await (const [cname, ch] of sub.entries()) children.push({ cname, isDir: ch.kind === 'directory' });
+          for (const c of children) {
+            try {
+              await sub.removeEntry(c.cname, { recursive: c.isDir });
+            } catch (ce) {
+              emitLog('warn', 'FAT32', `Skipped removing ${relPath}/${c.cname}: ${ce.message}`);
+            }
+          }
+          await dir.removeEntry(leaf);
+        } catch (dirErr) {
+          emitLog('warn', 'FAT32', `Left dotfile remnant for ${relPath}: ${dirErr.message}`);
+        }
       }
     } else {
       await dir.removeEntry(leaf);
     }
   }
 
-  async function writeFileToDir(dirHandle, fileName, data) {
+  async function writeFileToDir(dirHandle, fileName, data, onChunk, checkAbort) {
+    const CHUNK_BYTES = 262144; // 256 KiB chunks for smooth USB MSC progress & cancel responsiveness
     const fh = await dirHandle.getFileHandle(fileName, { create: true });
     const writable = await fh.createWritable();
-    await writable.write(data);
-    await writable.close();
+    const u8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+    try {
+      for (let off = 0; off < u8.byteLength; off += CHUNK_BYTES) {
+        if (checkAbort) checkAbort();
+        const end = Math.min(off + CHUNK_BYTES, u8.byteLength);
+        await writable.write(u8.subarray(off, end));
+        if (onChunk) onChunk(end - off);
+      }
+      await writable.close();
+    } catch (err) {
+      try { await writable.abort(); } catch (_e) {}
+      throw err;
+    }
   }
 
   async function syncToDrive(rootHandle, items, onProgress, opts = {}) {
@@ -516,72 +544,72 @@
       throw new Error(`Track limit exceeded (${kept.length} > ${MAX_TRACKS})`);
     }
 
-    // Compute target paths for every kept item
+    // Reserve all existing drive paths so untouched tracks stay ZERO-COPY in place
+    // (order & edited title/artist are persisted in /playlist.json).
+    const usedPaths = new Set();
+    for (const it of kept) {
+      if (it.origin === 'device-fat32' && it.relPath) {
+        usedPaths.add(it.relPath.toLowerCase());
+      }
+    }
+
+    const pickUniquePath = (prefixDir, baseName, extSuffix) => {
+      let candName = `${baseName}${extSuffix}`;
+      let rel = `${prefixDir}/${candName}`;
+      let n = 2;
+      while (usedPaths.has(rel.toLowerCase())) {
+        candName = `${baseName}_${n}${extSuffix}`;
+        rel = `${prefixDir}/${candName}`;
+        n++;
+      }
+      usedPaths.add(rel.toLowerCase());
+      return { name: candName, relPath: rel };
+    };
+
     const targetPlan = kept.map((it, idx) => {
       const orderNum = idx + 1;
-      if (it.isStem) {
-        const folderName = formatStemFolderName(orderNum, it.artist, it.title);
-        const relPath = `${stemsFolderName}/${folderName}`;
-        const streamNames = (it.origin === 'device-fat32' && it.streamNames && it.streamNames.length === 4)
-          ? it.streamNames
-          : [0, 1, 2, 3].map((si) => formatStemFilename(si, it.ext || it.codec || 'qoa'));
-        return { item: it, relPath, folderName, streamNames, isStem: true };
+      if (it.origin === 'device-fat32' && it.relPath) {
+        return {
+          item: it,
+          relPath: it.relPath,
+          isStem: Boolean(it.isStem),
+          needsWrite: false
+        };
       }
-      const fileName = formatTrackFilename(orderNum, it.artist, it.title, it.ext || it.codec || 'qoa');
-      return { item: it, relPath: `${tracksFolderName}/${fileName}`, fileName, isStem: false };
+      if (it.isStem) {
+        const baseFolder = formatStemFolderName(orderNum, it.artist, it.title);
+        const picked = pickUniquePath(stemsFolderName, baseFolder, '');
+        const streamNames = [0, 1, 2, 3].map((si) => formatStemFilename(si, it.ext || it.codec || 'qoa'));
+        return {
+          item: it,
+          relPath: picked.relPath,
+          folderName: picked.name,
+          streamNames,
+          isStem: true,
+          needsWrite: true
+        };
+      }
+      const ext = it.ext || it.codec || 'qoa';
+      const baseTrack = formatTrackBase(orderNum, it.artist, it.title);
+      const picked = pickUniquePath(tracksFolderName, baseTrack, `.${ext}`);
+      return {
+        item: it,
+        relPath: picked.relPath,
+        fileName: picked.name,
+        isStem: false,
+        needsWrite: true
+      };
     });
 
-    // Step 1: Delete marked tracks
     const toDelete = items.filter((it) => it.origin === 'device-fat32' && it.pendingDelete);
-    for (const del of toDelete) {
-      checkAbort();
-      if (del.relPath) {
-        await removeRelPath(rootHandle, del.relPath, Boolean(del.isStem));
-        emitLog('info', 'FAT32', `Deleted ${del.relPath}`);
-      }
-    }
-
-    // Step 2: Buffer any existing drive tracks whose path changed (prevents swap collisions)
-    const relocatedBuffers = new Map();
-    for (const plan of targetPlan) {
-      checkAbort();
-      const it = plan.item;
-      if (it.origin !== 'device-fat32' || !it.relPath) continue;
-      if (it.relPath.toLowerCase() === plan.relPath.toLowerCase()) continue;
-      if (it.isStem) {
-        const bufs = [];
-        for (const sn of it.streamNames) {
-          bufs.push(await readFileFromRelPath(rootHandle, `${it.relPath}/${sn}`));
-        }
-        relocatedBuffers.set(it, bufs);
-      } else {
-        relocatedBuffers.set(it, [await readFileFromRelPath(rootHandle, it.relPath)]);
-      }
-    }
-    for (const [it] of relocatedBuffers) {
-      checkAbort();
-      await removeRelPath(rootHandle, it.relPath, Boolean(it.isStem));
-      emitLog('info', 'FAT32', `Moving ${it.relPath}`);
-    }
-
-    // Ensure /tracks and /stems directories exist when needed
-    const needTracksDir = targetPlan.some((p) => !p.isStem);
-    const needStemsDir = targetPlan.some((p) => p.isStem);
-    const tracksDirHandle = needTracksDir ? await rootHandle.getDirectoryHandle(tracksFolderName, { create: true }) : null;
-    const stemsDirHandle = needStemsDir ? await rootHandle.getDirectoryHandle(stemsFolderName, { create: true }) : null;
-
-    // Count total bytes to write for progress telemetry
+    const toWrite = targetPlan.filter((p) => p.needsWrite);
     let totalWriteBytes = 0;
-    for (const plan of targetPlan) {
-      if (plan.item.origin === 'local') {
-        totalWriteBytes += (plan.item.encodedStreams || []).reduce((a, b) => a + b.byteLength, 0);
-      } else if (relocatedBuffers.has(plan.item)) {
-        totalWriteBytes += relocatedBuffers.get(plan.item).reduce((a, b) => a + b.byteLength, 0);
-      }
+    for (const plan of toWrite) {
+      totalWriteBytes += (plan.item.encodedStreams || []).reduce((a, b) => a + b.byteLength, 0);
     }
+
     let writtenBytes = 0;
     const t0 = performance.now();
-
     const report = (label) => {
       if (!onProgress) return;
       const elapsedS = Math.max(0.01, (performance.now() - t0) / 1000);
@@ -590,17 +618,30 @@
       onProgress({ done: writtenBytes, total: totalWriteBytes, pct, speedBps, label });
     };
 
-    // Step 3: Write relocated and new tracks
-    for (const plan of targetPlan) {
+    emitLog('info', 'FAT32', `Starting sync to "${rootHandle.name || 'DUBSPECIAL'}": ${toDelete.length} delete(s), ${toWrite.length} new track(s) (${totalWriteBytes} B)`);
+    report('Preparing...');
+
+    // Step 1: Delete marked tracks
+    for (const del of toDelete) {
+      checkAbort();
+      if (del.relPath) {
+        await removeRelPath(rootHandle, del.relPath, Boolean(del.isStem));
+        emitLog('info', 'FAT32', `Deleted ${del.relPath}`);
+      }
+    }
+
+    // Ensure /tracks and /stems directories exist when writing new tracks
+    const needTracksDir = toWrite.some((p) => !p.isStem);
+    const needStemsDir = toWrite.some((p) => p.isStem);
+    const tracksDirHandle = needTracksDir ? await rootHandle.getDirectoryHandle(tracksFolderName, { create: true }) : null;
+    const stemsDirHandle = needStemsDir ? await rootHandle.getDirectoryHandle(stemsFolderName, { create: true }) : null;
+
+    // Step 2: Write only new tracks (256 KiB chunks with live progress)
+    for (const plan of toWrite) {
       checkAbort();
       const it = plan.item;
-      let streams = null;
-      if (it.origin === 'local') {
-        streams = it.encodedStreams;
-      } else if (relocatedBuffers.has(it)) {
-        streams = relocatedBuffers.get(it);
-      }
-      if (!streams) continue;
+      const streams = it.encodedStreams;
+      if (!streams || !streams.length) continue;
 
       if (plan.isStem) {
         const stemSub = await stemsDirHandle.getDirectoryHandle(plan.folderName, { create: true });
@@ -608,21 +649,29 @@
           checkAbort();
           const sName = plan.streamNames[si] || formatStemFilename(si, it.ext || it.codec || 'qoa');
           report(`"${it.title}" (${si + 1}/4)`);
-          await writeFileToDir(stemSub, sName, streams[si]);
-          writtenBytes += streams[si].byteLength;
-          report(`"${it.title}" (${si + 1}/4)`);
+          await writeFileToDir(
+            stemSub,
+            sName,
+            streams[si],
+            (n) => { writtenBytes += n; report(`"${it.title}" (${si + 1}/4)`); },
+            checkAbort
+          );
         }
         emitLog('ok', 'FAT32', `Wrote stem folder ${plan.relPath}/ (${streams.length} stems)`);
       } else {
         report(`"${it.title}"`);
-        await writeFileToDir(tracksDirHandle, plan.fileName, streams[0]);
-        writtenBytes += streams[0].byteLength;
-        report(`"${it.title}"`);
+        await writeFileToDir(
+          tracksDirHandle,
+          plan.fileName,
+          streams[0],
+          (n) => { writtenBytes += n; report(`"${it.title}"`); },
+          checkAbort
+        );
         emitLog('ok', 'FAT32', `Wrote ${plan.relPath} (${streams[0].byteLength} B)`);
       }
     }
 
-    // Step 4: Write compact /playlist.json (< 16,384 B)
+    // Step 3: Write compact /playlist.json (< 16,384 B)
     checkAbort();
     const playlistBytes = buildCompactPlaylistJson(targetPlan.map((p) => ({
       path: p.relPath,
@@ -631,7 +680,7 @@
       artist: p.item.artist,
       bpmX100: p.item.bpmX100 || 0
     })));
-    await writeFileToDir(rootHandle, 'playlist.json', playlistBytes);
+    await writeFileToDir(rootHandle, 'playlist.json', playlistBytes, null, checkAbort);
     emitLog('ok', 'FAT32', `Updated /playlist.json (${playlistBytes.length} B, ${targetPlan.length} track(s))`);
     if (onProgress) onProgress({ done: totalWriteBytes, total: totalWriteBytes, pct: 100, speedBps: 0, label: 'Done' });
     return { writtenTracks: targetPlan.length, playlistBytes: playlistBytes.length };

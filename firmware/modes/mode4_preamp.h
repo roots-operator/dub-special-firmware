@@ -105,6 +105,7 @@ typedef struct {
     uint8_t  param_overlay_pct;
     uint32_t param_overlay_until_ms;
     uint32_t last_update_ms;
+    uint8_t  meter_decim;
 } mode4_preamp_t;
 
 void mode4_init(mode4_preamp_t *m, sp1_dsp_rack_t *dsp);

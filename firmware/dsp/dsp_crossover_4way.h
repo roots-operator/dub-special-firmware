@@ -49,6 +49,10 @@ typedef struct {
     float f2_hz;
     dsp_xover_4way_ch_t ch_l;
     dsp_xover_4way_ch_t ch_r;
+    /* 24 kHz mono-low (< f1) branch state for process_block_monolow */
+    biquad_t ml_s1_lp1, ml_s1_lp2, ml_ap_low_f2;
+    biquad_t ml_s0_lp1, ml_s0_lp2, ml_s0_ap;
+    float ml_prev_sub, ml_prev_bass;
 } dsp_crossover_4way_t;
 
 void dsp_crossover_4way_init(dsp_crossover_4way_t *x,

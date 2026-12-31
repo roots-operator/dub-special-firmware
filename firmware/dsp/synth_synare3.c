@@ -32,23 +32,16 @@ typedef struct {
 } synare_block_cfg_t;
 
 static inline void synare_prepare_block_cfg(const synth_synare3_t *s, synare_block_cfg_t *c) {
-    const float sr = s->sr_int;
-    const float inv_sr = 1.0f / sr;
-    const float thump_tau = 0.018f * sr;
-    const float thump_w = DSP_TWO_PI_F * 58.0f;
-    const float click_tau = 0.0015f * sr;
-    const float lp_w = DSP_TWO_PI_F * 8800.0f;
-
-    c->sr             = sr;
-    c->inv_sr         = inv_sr;
-    c->thump_dec      = thump_tau / (thump_tau + 1.0f);
-    c->thump_lp_alpha = thump_w / (sr + thump_w);
-    c->click_dec      = click_tau / (click_tau + 1.0f);
-    c->dc_alpha       = 1.0f / (1.0f + (DSP_TWO_PI_F * 18.0f) * inv_sr);
-    c->lp_alpha       = lp_w / (sr + lp_w);
-    c->hold_alpha     = inv_sr * (1.0f / 0.14f);
-    c->wob_inc        = s->wobble_rate * inv_sr;
-    c->auto_fade_step = 1.0f / dsp_maxf(1.0f, 0.003f * sr);
+    c->sr             = s->sr_int;
+    c->inv_sr         = s->inv_sr;
+    c->thump_dec      = s->thump_dec;
+    c->thump_lp_alpha = s->thump_lp_alpha;
+    c->click_dec      = s->click_dec;
+    c->dc_alpha       = s->dc_alpha;
+    c->lp_alpha       = s->lp_alpha;
+    c->hold_alpha     = s->hold_alpha;
+    c->wob_inc        = s->wobble_rate * s->inv_sr;
+    c->auto_fade_step = s->auto_fade_step;
 }
 
 #define SYNARE_SUBBLOCK_24K 64u
@@ -329,57 +322,71 @@ static __attribute__((noinline)) void synare_ladder_env_chunk(synare_voice_t *v,
     float thump_lp = v->thump_lp;
     float fade_gain = v->fade_out_gain;
 
-    for (size_t i = 0u; i < n; i++) {
-        if (fade_step > 0.0f) {
-            fade_gain -= fade_step;
-            if (fade_gain <= 0.0f) {
-                v->active = false;
-                fade_gain = 0.0f;
-                break;
+    const float k_fb_in  = 0.85f;
+    const float k_fb_out = 1.17647059f;
+    const float k_comp   = 0.35f;
+    const float k_gain   = 2.10f;
+    const float k_thump  = 0.045f;
+
+    size_t i = 0u;
+    while (i < n && v->active) {
+        size_t sub = n - i;
+        if (sub > 16u) sub = 16u;
+        const float Gc = G;
+        const float G2 = Gc * Gc;
+        const float G3 = G2 * Gc;
+        const float id = inv_den;
+        const size_t end = i + sub;
+
+        for (; i < end; i++) {
+            if (fade_step > 0.0f) {
+                fade_gain -= fade_step;
+                if (fade_gain <= 0.0f) {
+                    v->active = false;
+                    fade_gain = 0.0f;
+                    break;
+                }
             }
-        }
 
-        const float G2 = G * G;
-        const float G3 = G2 * G;
-        const float x = sig_in[i];
-        const float S = G3 * s0 + G2 * s1 + G * s2 + s3;
-        const float fb_sat = fast_softclip_cubic(S * 0.85f) * 1.17647059f;
-        const float u = fast_softclip_cubic((x - res_k * (fb_sat - 0.35f * x)) * inv_den);
+            const float x = sig_in[i];
+            const float S = G3 * s0 + G2 * s1 + Gc * s2 + s3;
+            const float fb_sat = fast_softclip_cubic(S * k_fb_in) * k_fb_out;
+            const float u = fast_softclip_cubic((x - res_k * (fb_sat - k_comp * x)) * id);
 
-        const float y0 = (u  - s0) * G + s0; s0 = 2.0f * y0 - s0;
-        const float y1 = (y0 - s1) * G + s1; s1 = 2.0f * y1 - s1;
-        const float y2 = (y1 - s2) * G + s2; s2 = 2.0f * y2 - s2;
-        const float y3 = (y2 - s3) * G + s3; s3 = 2.0f * y3 - s3;
+            const float y0 = (u  - s0) * Gc + s0; s0 = 2.0f * y0 - s0;
+            const float y1 = (y0 - s1) * Gc + s1; s1 = 2.0f * y1 - s1;
+            const float y2 = (y1 - s2) * Gc + s2; s2 = 2.0f * y2 - s2;
+            const float y3 = (y2 - s3) * Gc + s3; s3 = 2.0f * y3 - s3;
 
-        if (!atk_done) {
-            vca_env += atk_inc;
-            if (vca_env >= vca_peak) {
-                vca_env = vca_peak;
-                atk_done = true;
+            if (!atk_done) {
+                vca_env += atk_inc;
+                if (vca_env >= vca_peak) {
+                    vca_env = vca_peak;
+                    atk_done = true;
+                }
+            } else if (hold_active) {
+                vca_env += (vca_peak * 0.90f - vca_env) * hold_alpha;
+            } else {
+                vca_env *= vca_dec;
             }
-        } else if (hold_active) {
-            vca_env += (vca_peak * 0.90f - vca_env) * hold_alpha;
-        } else {
-            vca_env *= vca_dec;
-        }
 
-        thump_lp += (thump_env - thump_lp) * thump_lp_a;
-        thump_env *= thump_dec;
+            thump_lp += (thump_env - thump_lp) * thump_lp_a;
+            thump_env *= thump_dec;
 
-        const float out = (y3 * 2.10f * vca_env + thump_lp * 0.045f) * fade_gain;
+            const float out = (y3 * k_gain * vca_env + thump_lp * k_thump) * fade_gain;
 #ifdef DUBSPECIAL_HOST_TEST
-        accum[i] += dsp_isfinitef(out) ? out : 0.0f;
+            accum[i] += dsp_isfinitef(out) ? out : 0.0f;
 #else
-        accum[i] += out;
+            accum[i] += out;
 #endif
 
-        /* Trigger smooth 3 ms fade-out at -70 dB instead of pinning CPU until -120 dB */
-        if (atk_done && !v->hold && fade_step == 0.0f && vca_env < 3.0e-4f && thump_lp < 5.0e-4f) {
-            fade_step = auto_fade_step;
+            /* Trigger smooth 3 ms fade-out at -70 dB instead of pinning CPU until -120 dB */
+            if (atk_done && !v->hold && fade_step == 0.0f && vca_env < 3.0e-4f && thump_lp < 5.0e-4f) {
+                fade_step = auto_fade_step;
+            }
         }
-
-        G += g_step;
-        inv_den += inv_den_step;
+        G += g_step * (float)sub;
+        inv_den += inv_den_step * (float)sub;
     }
 
     v->atk_done = atk_done;
@@ -411,28 +418,42 @@ static __attribute__((noinline)) void synare_ladder_vca_chunk(synare_voice_t *v,
         float s0 = v->s0, s1 = v->s1, s2 = v->s2, s3 = v->s3;
         float vca_env = v->vca_env;
 
-        for (size_t i = 0u; i < n; i++) {
-            const float G2 = G * G;
-            const float G3 = G2 * G;
-            const float x = sig_in[i];
-            const float S = G3 * s0 + G2 * s1 + G * s2 + s3;
-            const float fb_sat = fast_softclip_cubic(S * 0.85f) * 1.17647059f;
-            const float u = fast_softclip_cubic((x - res_k * (fb_sat - 0.35f * x)) * inv_den);
+        const float k_fb_in  = 0.85f;
+        const float k_fb_out = 1.17647059f;
+        const float k_comp   = 0.35f;
+        const float k_gain   = 2.10f;
 
-            const float y0 = (u  - s0) * G + s0; s0 = 2.0f * y0 - s0;
-            const float y1 = (y0 - s1) * G + s1; s1 = 2.0f * y1 - s1;
-            const float y2 = (y1 - s2) * G + s2; s2 = 2.0f * y2 - s2;
-            const float y3 = (y2 - s3) * G + s3; s3 = 2.0f * y3 - s3;
+        size_t i = 0u;
+        while (i < n) {
+            size_t sub = n - i;
+            if (sub > 16u) sub = 16u;
+            const float Gc = G;
+            const float G2 = Gc * Gc;
+            const float G3 = G2 * Gc;
+            const float id = inv_den;
+            const size_t end = i + sub;
 
-            vca_env *= vca_dec;
-            const float out = y3 * 2.10f * vca_env;
+            for (; i < end; i++) {
+                const float x = sig_in[i];
+                const float S = G3 * s0 + G2 * s1 + Gc * s2 + s3;
+                const float fb_sat = fast_softclip_cubic(S * k_fb_in) * k_fb_out;
+                const float u = fast_softclip_cubic((x - res_k * (fb_sat - k_comp * x)) * id);
+
+                const float y0 = (u  - s0) * Gc + s0; s0 = 2.0f * y0 - s0;
+                const float y1 = (y0 - s1) * Gc + s1; s1 = 2.0f * y1 - s1;
+                const float y2 = (y1 - s2) * Gc + s2; s2 = 2.0f * y2 - s2;
+                const float y3 = (y2 - s3) * Gc + s3; s3 = 2.0f * y3 - s3;
+
+                vca_env *= vca_dec;
+                const float out = y3 * k_gain * vca_env;
 #ifdef DUBSPECIAL_HOST_TEST
-            accum[i] += dsp_isfinitef(out) ? out : 0.0f;
+                accum[i] += dsp_isfinitef(out) ? out : 0.0f;
 #else
-            accum[i] += out;
+                accum[i] += out;
 #endif
-            G += g_step;
-            inv_den += inv_den_step;
+            }
+            G += g_step * (float)sub;
+            inv_den += inv_den_step * (float)sub;
         }
         if (!v->hold && vca_env < 3.0e-4f) {
             v->fade_out_step = c->auto_fade_step;
@@ -463,7 +484,7 @@ static __attribute__((noinline)) void synare_post_chunk(synth_synare3_t *s,
         dc_out = dc_alpha * (dc_out + lp_state - dc_in);
         dc_in = lp_state;
 
-        float y = 0.94f * fast_tanh(dc_out * 1.06382979f);
+        float y = 0.94f * fast_softclip_cubic(dc_out * 1.06382979f);
 #ifdef DUBSPECIAL_HOST_TEST
         y = dsp_flush_denormalf(y, 1e-15f);
         lp_state = dsp_flush_denormalf(lp_state, 1e-15f);
@@ -487,6 +508,19 @@ static __attribute__((noinline)) void synare_upsample_chunk(synth_synare3_t *s,
     size_t offset = *io_offset;
     const size_t start_off = offset;
     float prev = s->up_prev;
+
+    if (dry_out && !rev_out && (frames - offset) >= n24 * 2u) {
+        for (size_t k = 0u; k < n24; k++) {
+            const float y = y24[k];
+            dry_out[offset]      = 0.5f * (prev + y);
+            dry_out[offset + 1u] = y;
+            offset += 2u;
+            prev = y;
+        }
+        s->up_prev = prev;
+        *io_offset = offset;
+        return;
+    }
 
     for (size_t k = 0u; k < n24; k++) {
         const float y = y24[k];
@@ -609,6 +643,20 @@ void synth_synare3_init(synth_synare3_t *s, float sample_rate) {
     memset(s, 0, sizeof(*s));
     s->sr = (sample_rate > 1000.0f) ? sample_rate : SP1_SAMPLE_RATE;
     s->sr_int = (s->sr >= 32000.0f) ? (s->sr * 0.5f) : s->sr;
+    const float sr_i = s->sr_int;
+    const float inv_sr = 1.0f / sr_i;
+    const float thump_tau = 0.018f * sr_i;
+    const float thump_w = DSP_TWO_PI_F * 58.0f;
+    const float click_tau = 0.0015f * sr_i;
+    const float lp_w = DSP_TWO_PI_F * 8800.0f;
+    s->inv_sr         = inv_sr;
+    s->thump_dec      = thump_tau / (thump_tau + 1.0f);
+    s->thump_lp_alpha = thump_w / (sr_i + thump_w);
+    s->click_dec      = click_tau / (click_tau + 1.0f);
+    s->dc_alpha       = 1.0f / (1.0f + (DSP_TWO_PI_F * 18.0f) * inv_sr);
+    s->lp_alpha       = lp_w / (sr_i + lp_w);
+    s->hold_alpha     = inv_sr * (1.0f / 0.14f);
+    s->auto_fade_step = 1.0f / dsp_maxf(1.0f, 0.003f * sr_i);
     s->seed = 0x51a9e3u;
     s->wobble_rate = 6.5f;
     s->up_prev = 0.0f;

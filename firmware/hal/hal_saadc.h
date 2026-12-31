@@ -38,6 +38,8 @@ typedef struct {
 void hal_saadc_init(void);
 void hal_saadc_calibrate(void);
 bool hal_saadc_scan(hal_saadc_sample_t *out);
+void hal_saadc_start_async(void);
+bool hal_saadc_poll_async(hal_saadc_sample_t *out);
 uint16_t hal_saadc_read_vbat_mv(void);
 uint32_t hal_saadc_decode_ladders(uint16_t l1_raw, uint16_t l2_raw, bool fn_pressed);
 

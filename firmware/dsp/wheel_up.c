@@ -36,9 +36,8 @@ static inline uint8_t wheel_up_encode_ulaw(float x) {
     }
     if (pcm > 32635) pcm = 32635;
     pcm += WHEEL_UP_ULAW_BIAS;
-    uint32_t exp = 7U;
-    for (uint32_t mask = 0x4000U; (pcm & (int32_t)mask) == 0 && exp > 0U; exp--, mask >>= 1) {
-    }
+    /* pcm is strictly in [132 .. 32767]: MSB is in bits 7..14 -> exp = 24 - clz(pcm) in [0..7] */
+    uint32_t exp = (uint32_t)(24 - __builtin_clz((uint32_t)pcm));
     uint32_t mantissa = (uint32_t)(pcm >> (exp + 3U)) & 0x0FU;
     return (uint8_t)~(sign | (exp << 4) | mantissa);
 }
@@ -101,17 +100,29 @@ __attribute__((noinline)) void wheel_up_capture_block(wheel_up_t *w,
     uint8_t cnt = w->cap_count;
     float acc = w->cap_acc;
 
-    for (size_t i = 0U; i < n; i++) {
-        acc += (in_l[i] + in_r[i]);
-        cnt++;
-        if (cnt >= 4U) {
-            w->ring[wr & WHEEL_UP_RING_MASK] = wheel_up_encode_ulaw(acc * 0.125f);
+    if (cnt == 0U && (n & 3U) == 0U) {
+        for (size_t i = 0U; i < n; i += 4U) {
+            float sum = (in_l[i] + in_r[i]) + (in_l[i + 1U] + in_r[i + 1U]) +
+                        (in_l[i + 2U] + in_r[i + 2U]) + (in_l[i + 3U] + in_r[i + 3U]);
+            w->ring[wr & WHEEL_UP_RING_MASK] = wheel_up_encode_ulaw(sum * 0.125f);
             wr++;
             if (cap_n < WHEEL_UP_RING_SIZE) {
                 cap_n++;
             }
-            cnt = 0U;
-            acc = 0.0f;
+        }
+    } else {
+        for (size_t i = 0U; i < n; i++) {
+            acc += (in_l[i] + in_r[i]);
+            cnt++;
+            if (cnt >= 4U) {
+                w->ring[wr & WHEEL_UP_RING_MASK] = wheel_up_encode_ulaw(acc * 0.125f);
+                wr++;
+                if (cap_n < WHEEL_UP_RING_SIZE) {
+                    cap_n++;
+                }
+                cnt = 0U;
+                acc = 0.0f;
+            }
         }
     }
 

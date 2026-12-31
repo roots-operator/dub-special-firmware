@@ -79,6 +79,13 @@ void dsp_crossover_4way_init(dsp_crossover_4way_t *x,
     x->f2_hz = f2_hz;
     xover_ch_configure(&x->ch_l, sr, f0_hz, f1_hz, f2_hz);
     xover_ch_configure(&x->ch_r, sr, f0_hz, f1_hz, f2_hz);
+    const float sr24 = sr * 0.5f;
+    biquad_set_butterworth_lpf(&x->ml_s1_lp1, f1_hz, sr24);
+    biquad_set_butterworth_lpf(&x->ml_s1_lp2, f1_hz, sr24);
+    biquad_set_allpass2(&x->ml_ap_low_f2, f2_hz, sr24);
+    biquad_set_butterworth_lpf(&x->ml_s0_lp1, f0_hz, sr24);
+    biquad_set_butterworth_lpf(&x->ml_s0_lp2, f0_hz, sr24);
+    biquad_set_allpass2(&x->ml_s0_ap, f0_hz, sr24);
     dsp_crossover_4way_reset(x);
 }
 
@@ -86,6 +93,14 @@ void dsp_crossover_4way_reset(dsp_crossover_4way_t *x) {
     if (!x) return;
     xover_ch_reset(&x->ch_l);
     xover_ch_reset(&x->ch_r);
+    biquad_reset(&x->ml_s1_lp1);
+    biquad_reset(&x->ml_s1_lp2);
+    biquad_reset(&x->ml_ap_low_f2);
+    biquad_reset(&x->ml_s0_lp1);
+    biquad_reset(&x->ml_s0_lp2);
+    biquad_reset(&x->ml_s0_ap);
+    x->ml_prev_sub = 0.0f;
+    x->ml_prev_bass = 0.0f;
 }
 
 #define DSP_XOVER_CHUNK 128u
@@ -333,16 +348,51 @@ SP1_RAMFUNC void dsp_crossover_4way_process_block_monolow(dsp_crossover_4way_t *
         size_t n = frames - offset;
         if (n > DSP_XOVER_CHUNK) n = DSP_XOVER_CHUNK;
 
-        /* Mono low branch (< f1 = 500 Hz): Sub+Bass & Low-Mid */
-        for (size_t i = 0u; i < n; i++) {
-            s_xov_low_in[i] = 0.5f * (in_l[offset + i] + in_r[offset + i]);
+        /* Mono low branch (< f1 = 500 Hz) at 24 kHz for even n >= 2 */
+        if (n >= 2u && (n & 1u) == 0u) {
+            const size_t n24 = n >> 1;
+            const float *il = in_l + offset;
+            const float *ir = in_r + offset;
+            for (size_t k = 0u; k < n24; k++) {
+                const size_t j = k * 2u;
+                s_xov_low_in[k] = 0.25f * (il[j] + ir[j] + il[j + 1u] + ir[j + 1u]);
+            }
+            xover_lr4_lpf_ap2_block(&x->ml_s1_lp1, &x->ml_s1_lp1, &x->ml_s1_lp2,
+                                    &x->ml_ap_low_f2, &x->ml_ap_low_f2,
+                                    s_xov_low_in, s_xov_tmp, n24);
+            float *sub24 = s_xov_low_in;
+            float *bass24 = s_xov_low_in + 64u;
+            xover_lr4_split_ap2_block(&x->ml_s0_lp1, &x->ml_s0_lp1, &x->ml_s0_lp2,
+                                      &x->ml_s0_ap, &x->ml_s0_ap,
+                                      s_xov_tmp, sub24, bass24, n24);
+            float ps = x->ml_prev_sub;
+            float pb = x->ml_prev_bass;
+            float *sm = sub_m + offset;
+            float *bm = bass_m + offset;
+            for (size_t k = 0u; k < n24; k++) {
+                const float cs = sub24[k];
+                const float cb = bass24[k];
+                const size_t j = k * 2u;
+                sm[j]      = 0.5f * (ps + cs);
+                sm[j + 1u] = cs;
+                bm[j]      = 0.5f * (pb + cb);
+                bm[j + 1u] = cb;
+                ps = cs;
+                pb = cb;
+            }
+            x->ml_prev_sub = ps;
+            x->ml_prev_bass = pb;
+        } else {
+            for (size_t i = 0u; i < n; i++) {
+                s_xov_low_in[i] = 0.5f * (in_l[offset + i] + in_r[offset + i]);
+            }
+            xover_lr4_lpf_ap2_block(&cl->s1_lp1, &cl->s1_lp1, &cl->s1_lp2,
+                                    &cl->ap_low_f2, &cl->ap_low_f2,
+                                    s_xov_low_in, s_xov_tmp, n);
+            xover_lr4_split_ap2_block(&cl->s0_lp1, &cl->s0_lp1, &cl->s0_lp2,
+                                      &cl->s0_ap, &cl->s0_ap,
+                                      s_xov_tmp, sub_m + offset, bass_m + offset, n);
         }
-        xover_lr4_lpf_ap2_block(&cl->s1_lp1, &cl->s1_lp1, &cl->s1_lp2,
-                                &cl->ap_low_f2, &cl->ap_low_f2,
-                                s_xov_low_in, s_xov_tmp, n);
-        xover_lr4_split_ap2_block(&cl->s0_lp1, &cl->s0_lp1, &cl->s0_lp2,
-                                  &cl->s0_ap, &cl->s0_ap,
-                                  s_xov_tmp, sub_m + offset, bass_m + offset, n);
 
         /* Stereo high branch (> f1 = 500 Hz): Midrange & Tops */
         xover_lr4_hpf_ap2_block(&cl->s1_hp1, &cl->s1_hp1, &cl->s1_hp2,

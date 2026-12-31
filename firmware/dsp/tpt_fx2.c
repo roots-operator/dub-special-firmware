@@ -235,6 +235,63 @@ static __attribute__((noinline)) void tpt_phaser_1ch(float *ap_st,
 #endif
 }
 
+/* Single-pass fused 24 kHz downsample + 4-stage TPT allpass phaser + upsample */
+static __attribute__((noinline)) float tpt_phaser_4st_24k_1ch(float *ap_st,
+                                                              float *fb_io,
+                                                              float *prev_io,
+                                                              const float *ap_a,
+                                                              float fb_gain,
+                                                              const float *in_48k,
+                                                              float *out_48k,
+                                                              size_t n24) {
+    const float a0 = ap_a[0], a1 = ap_a[1], a2 = ap_a[2], a3 = ap_a[3];
+    float s0 = ap_st[0], s1 = ap_st[1], s2 = ap_st[2], s3 = ap_st[3];
+    float fb = *fb_io;
+    float prev = *prev_io;
+    float peak = 0.0f;
+
+    for (size_t i = 0u; i < n24; i++) {
+        const size_t j = i * 2u;
+#ifdef DUBSPECIAL_HOST_TEST
+        const float x0 = dsp_isfinitef(in_48k[j]) ? in_48k[j] : 0.0f;
+        const float x1 = dsp_isfinitef(in_48k[j + 1u]) ? in_48k[j + 1u] : 0.0f;
+        const float x = 0.5f * (x0 + x1);
+#else
+        const float x = 0.5f * (in_48k[j] + in_48k[j + 1u]);
+#endif
+        const float ax = fabsf(x);
+        if (ax > peak) peak = ax;
+
+        float u = x + fast_softclip_cubic(fb * fb_gain);
+        float v, lp;
+        v = (u - s0) * a0; lp = v + s0; s0 = lp + v; u = 2.0f * lp - u;
+        v = (u - s1) * a1; lp = v + s1; s1 = lp + v; u = 2.0f * lp - u;
+        v = (u - s2) * a2; lp = v + s2; s2 = lp + v; u = 2.0f * lp - u;
+        v = (u - s3) * a3; lp = v + s3; s3 = lp + v; u = 2.0f * lp - u;
+        fb = u;
+        float y = fast_softclip_cubic(0.68f * (x + u)) * 0.98f;
+#ifdef DUBSPECIAL_HOST_TEST
+        y = dsp_flush_denormalf(y, 1e-18f);
+#endif
+        out_48k[j]      = 0.5f * (prev + y);
+        out_48k[j + 1u] = y;
+        prev = y;
+    }
+
+#ifdef DUBSPECIAL_HOST_TEST
+    ap_st[0] = dsp_flush_denormalf(s0, 1e-18f);
+    ap_st[1] = dsp_flush_denormalf(s1, 1e-18f);
+    ap_st[2] = dsp_flush_denormalf(s2, 1e-18f);
+    ap_st[3] = dsp_flush_denormalf(s3, 1e-18f);
+    *fb_io = dsp_flush_denormalf(fb, 1e-18f);
+#else
+    ap_st[0] = s0; ap_st[1] = s1; ap_st[2] = s2; ap_st[3] = s3;
+    *fb_io = fb;
+#endif
+    *prev_io = prev;
+    return peak;
+}
+
 /* Single-copy 24 kHz internal quadrature stereo TPT allpass phaser core (Flash I-Code, zero libm, zero per-sample vdiv) */
 static __attribute__((noinline)) float tpt_phaser_process_core(tpt_fx2_t *fx,
                                                                const float *in_l,
@@ -289,7 +346,16 @@ static __attribute__((noinline)) float tpt_phaser_process_core(tpt_fx2_t *fx,
             ap_a_r[st] = gr / (1.0f + gr);
         }
 
-        if (use_24k) {
+        if (use_24k && st_count == 4u) {
+            const float pl = tpt_phaser_4st_24k_1ch(fx->ap_l, &fx->ap_fb_l, &fx->prev_out_l,
+                                                    ap_a_l, fb_gain, in_l + offset, out_l + offset, n_int);
+            if (pl > in_peak) in_peak = pl;
+            if (dst_r != out_l) {
+                const float pr = tpt_phaser_4st_24k_1ch(fx->ap_r, &fx->ap_fb_r, &fx->prev_out_r,
+                                                        ap_a_r, fb_gain, src_r + offset, dst_r + offset, n_int);
+                if (pr > in_peak) in_peak = pr;
+            }
+        } else if (use_24k) {
             const float pl = tpt_phaser_downsample_1ch(in_l + offset, s_phs_24k_in, n_int);
             if (pl > in_peak) in_peak = pl;
             tpt_phaser_1ch(fx->ap_l, &fx->ap_fb_l, ap_a_l, st_count,

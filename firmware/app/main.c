@@ -625,11 +625,13 @@ int main(void) {
             hal_audio_poll_jack();
         }
 
-        if ((uint32_t)(now - last_scan_ms) >= 2U) {
+        if ((uint32_t)(now - last_scan_ms) >= 4U) {
             last_scan_ms = now;
-
+            hal_saadc_start_async();
+        }
+        {
             hal_saadc_sample_t sa;
-            if (hal_saadc_scan(&sa)) {
+            if (hal_saadc_poll_async(&sa)) {
                 last_sa = sa;
                 hal_diag_update_saadc(sa.ladder1_raw,
                                       sa.ladder2_raw,

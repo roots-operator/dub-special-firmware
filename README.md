@@ -6,6 +6,7 @@
 
 <p align="center">
   <a href="https://dubspecial.com"><strong>Interactive 3D Manual &amp; Sample Audio</strong></a> &nbsp;·&nbsp;
+  <a href="https://dubspecial.com/library"><strong>Library</strong></a> &nbsp;·&nbsp;
   <a href="https://dubspecial.com/studio"><strong>Live 3D Hardware Emulator</strong></a> &nbsp;·&nbsp;
   <a href="https://dubspecial.com/engineers"><strong>Engineering Docs</strong></a>
 </p>

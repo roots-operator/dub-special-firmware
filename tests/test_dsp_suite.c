@@ -323,6 +323,46 @@ static void test_delay_varispeed(void) {
         }
     }
     ASSERT_TRUE(digi_peak > 0.98f && digi_peak <= 1.25f, "DIGI mode preserves Q2.14 headroom > 1.0");
+
+    /* Tape 1 mono fast path: exact L==R repeats + glitch-free switch to Ping-Pong mid-tail */
+    delay_varispeed_reset(&echo);
+    delay_varispeed_set_params(&echo, 0.33f, 0.33f, 0.50f, ECHO_MODE_TAPE1, false, true,
+                               220.0f, 3400.0f, 0.85f, 0.0014f, true);
+    float mono_rep_peak = 0.0f;
+    for (int b = 0; b < 200; b++) {
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            float s = (b < 8) ? (0.75f * sinf(DSP_TWO_PI_F * 520.0f * (float)(b * BLOCK_FRAMES + i) / SP1_SAMPLE_RATE)) : 0.0f;
+            in_l[i] = s;
+            in_r[i] = (b < 8) ? (0.50f * s) : 0.0f;
+        }
+        delay_varispeed_process_block(&echo, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            ASSERT_TRUE(dsp_isfinitef(out_l[i]) && dsp_isfinitef(out_r[i]), "Mono tape output finite");
+            ASSERT_TRUE(out_l[i] == out_r[i], "Mono tape produces exact L == R");
+            if (b >= 120 && fabsf(out_l[i]) > mono_rep_peak) mono_rep_peak = fabsf(out_l[i]);
+        }
+    }
+    ASSERT_TRUE(mono_rep_peak > 0.05f, "Mono tape produces audible 330 ms repeat");
+
+    /* Switch to Ping-Pong mid-tail with mirrored buffer/state */
+    delay_varispeed_set_params(&echo, 0.33f, 0.33f, 0.50f, ECHO_MODE_TAPE1, true, true,
+                               220.0f, 3400.0f, 0.85f, 0.0014f, true);
+    memset(in_l, 0, sizeof(in_l));
+    memset(in_r, 0, sizeof(in_r));
+    float pp_sw_peak = 0.0f;
+    for (int b = 0; b < 160; b++) {
+        delay_varispeed_process_block(&echo, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+        for (size_t i = 0; i < BLOCK_FRAMES; i++) {
+            ASSERT_TRUE(dsp_isfinitef(out_l[i]) && dsp_isfinitef(out_r[i]), "Ping-Pong switch output finite");
+            float m = fmaxf(fabsf(out_l[i]), fabsf(out_r[i]));
+            if (m > pp_sw_peak) pp_sw_peak = m;
+        }
+    }
+    ASSERT_TRUE(pp_sw_peak > 0.01f && pp_sw_peak < 1.5f, "Ping-Pong switch mid-tail stays clean and bounded");
+    for (int b = 0; b < 2400; b++) {
+        delay_varispeed_process_block(&echo, in_l, in_r, out_l, out_r, BLOCK_FRAMES);
+    }
+    ASSERT_TRUE(delay_varispeed_is_asleep(&echo), "Mono tape auto-sleeps after tail drain");
 }
 
 static void test_reverb_modal_spring(void) {
