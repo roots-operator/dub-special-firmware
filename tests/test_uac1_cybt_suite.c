@@ -17,7 +17,7 @@
 #include "../firmware/hal/hal_diag.h"
 #include "../firmware/hal/hal_emmc.h"
 #include "../firmware/hal/hal_nvs.h"
-#include "../firmware/hal/hal_usbd_transfer.h"
+#include "../firmware/hal/hal_usbd_msc.h"
 #include "../firmware/hal/hal_usbd_uac1.h"
 #include "../firmware/modes/emmc_r1_index.h"
 #include "../firmware/hal/sp1_build_info.h"
@@ -26,6 +26,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int g_failures = 0;
@@ -894,46 +895,526 @@ static void test_build_info_and_paged_diag(void) {
     ASSERT_TRUE(bp->fault_count == 0U && bp->log_used == 0U, "CLEAR_DIAG(1) clears fault record & log");
 }
 
-static void test_r1tx_and_bt_drain_barrier(void) {
-    /* 1. Reused PID descriptor check (bcdDevice = 0x0102) */
-    size_t dlen = 0U;
-    const uint8_t *dd = hal_usbd_transfer_device_desc(&dlen);
-    ASSERT_TRUE(dd != NULL && dlen == 18U, "Transfer device desc is 18 B");
+static uint32_t read_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) |
+           ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) |
+           (uint32_t)p[3];
+}
+
+static uint32_t read_le32(const uint8_t *p) {
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static void make_cbw(uint8_t cbw[MSC_CBW_LEN],
+                     uint32_t tag,
+                     uint32_t data_len,
+                     uint8_t flags,
+                     uint8_t lun,
+                     uint8_t cb_len,
+                     const uint8_t *cdb) {
+    memset(cbw, 0, MSC_CBW_LEN);
+    cbw[0] = 0x55U; cbw[1] = 0x53U; cbw[2] = 0x42U; cbw[3] = 0x43U; /* "USBC" LE = 0x43425355 */
+    cbw[4] = (uint8_t)(tag & 0xFFU);
+    cbw[5] = (uint8_t)((tag >> 8) & 0xFFU);
+    cbw[6] = (uint8_t)((tag >> 16) & 0xFFU);
+    cbw[7] = (uint8_t)((tag >> 24) & 0xFFU);
+    cbw[8]  = (uint8_t)(data_len & 0xFFU);
+    cbw[9]  = (uint8_t)((data_len >> 8) & 0xFFU);
+    cbw[10] = (uint8_t)((data_len >> 16) & 0xFFU);
+    cbw[11] = (uint8_t)((data_len >> 24) & 0xFFU);
+    cbw[12] = flags;
+    cbw[13] = lun;
+    cbw[14] = cb_len;
+    if (cdb && cb_len > 0U && cb_len <= 16U) {
+        memcpy(&cbw[15], cdb, cb_len);
+    }
+}
+
+static size_t drain_msc_data_in(msc_scsi_t *st, uint8_t *out, size_t cap, bool *out_saw_zlp) {
+    size_t got = 0U;
+    bool zlp_any = false;
+    uint32_t guard = 0U;
+    while (st->phase == MSC_PHASE_DATA_IN && guard++ < 4096U) {
+        uint8_t pkt[64];
+        bool zlp = false;
+        size_t n = msc_scsi_next_data_in(st, pkt, &zlp);
+        if (zlp) zlp_any = true;
+        if (n > 0U) {
+            size_t copy_n = (got + n <= cap) ? n : (cap > got ? cap - got : 0U);
+            if (out && copy_n > 0U) {
+                memcpy(out + got, pkt, copy_n);
+            }
+            got += n;
+        } else if (!zlp) {
+            break;
+        }
+    }
+    if (out_saw_zlp) *out_saw_zlp = zlp_any;
+    return got;
+}
+
+static void expect_csw(msc_scsi_t *st,
+                       uint32_t expected_tag,
+                       uint8_t expected_status,
+                       uint32_t expected_residue,
+                       const char *msg) {
+    uint8_t csw[MSC_CSW_LEN];
+    ASSERT_TRUE(msc_scsi_build_csw(st, csw), msg);
+    ASSERT_TRUE(read_le32(&csw[0]) == MSC_CSW_SIGNATURE, "CSW signature 0x53425355");
+    ASSERT_TRUE(read_le32(&csw[4]) == expected_tag, "CSW tag echoes CBW tag");
+    ASSERT_TRUE(read_le32(&csw[8]) == expected_residue, "CSW residue matches");
+    ASSERT_TRUE(csw[12] == expected_status, msg);
+    ASSERT_TRUE(st->phase == MSC_PHASE_CBW, "Returns to CBW phase after CSW");
+}
+
+static void test_msc_and_bt_drain_barrier(void) {
+    printf("Testing hal_usbd_msc descriptors, Virtual RO, BOT 13-case, coalescing & BT 30 ms drain...\n");
+
+    /* 1. Descriptor assertions: VID 0x1209, PID 0x5352, bcdDevice = 0x0103, bMaxPower = 50 (100 mA),
+     *    IF0 = 0x08/0x06/0x50, EP3 OUT/IN (0x03/0x83), zero WinUSB/BOS descriptors */
+    size_t dlen = 0U, clen = 0U;
+    const uint8_t *dd = hal_usbd_msc_device_desc(&dlen);
+    const uint8_t *cd = hal_usbd_msc_config_desc(&clen);
+    ASSERT_TRUE(dd != NULL && dlen == 18U, "MSC device descriptor is 18 B");
+    ASSERT_TRUE(dd[2] == 0x00U && dd[3] == 0x02U, "MSC bcdUSB == 0x0200 (no BOS/WinUSB)");
+    ASSERT_TRUE(dd[4] == 0x00U && dd[5] == 0x00U && dd[6] == 0x00U, "MSC class at interface level");
     ASSERT_TRUE(dd[8] == 0x09U && dd[9] == 0x12U && dd[10] == 0x52U && dd[11] == 0x53U,
-                "Transfer reuses VID 0x1209 / PID 0x5352");
-    ASSERT_TRUE(dd[12] == 0x02U && dd[13] == 0x01U, "Transfer uses bcdDevice 0x0102");
+                "MSC reuses VID 0x1209 / PID 0x5352");
+    ASSERT_TRUE(dd[12] == 0x03U && dd[13] == 0x01U, "MSC uses bcdDevice 0x0103");
+    ASSERT_TRUE(dd[17] == 1U, "MSC has 1 configuration");
 
-    /* 2. R1TX command sequence (GET_CAP, WRITE_BEGIN/DATA/COMMIT, EXIT) */
-    static uint8_t s_xfer_stage[16384];
-    static uint8_t s_rsp[16384 + R1TX_HDR_BYTES];
-    uint8_t emmc[64 * 512];
-    memset(emmc, 0, sizeof(emmc));
-    hal_emmc_host_set_rw_backing(emmc, sizeof(emmc));
-    r1tx_state_t st;
-    r1tx_init(&st, s_xfer_stage, sizeof(s_xfer_stage));
-    r1tx_frame_hdr_t req = { .magic = R1TX_MAGIC_U16, .cmd = R1TX_CMD_GET_CAP, .flags = 0U, .payload_len = 0U, .crc32_ieee = 0U };
-    size_t rsz = r1tx_handle_command(&st, &req, NULL, s_rsp, sizeof(s_rsp));
-    ASSERT_TRUE(rsz == R1TX_HDR_BYTES + 24U && s_rsp[2] == R1TX_STATUS_OK, "R1TX GET_CAP ok");
+    ASSERT_TRUE(cd != NULL && clen == 32U, "MSC config descriptor is 32 B");
+    ASSERT_TRUE(cd[2] == 32U && cd[3] == 0U && cd[4] == 1U, "MSC config has 1 interface");
+    ASSERT_TRUE(cd[7] == 0x80U && cd[8] == 50U, "MSC bMaxPower = 50 (100 mA)");
+    ASSERT_TRUE(cd[9] == 9U && cd[10] == 0x04U && cd[14] == 0x08U && cd[15] == 0x06U && cd[16] == 0x50U,
+                "MSC IF0 is Mass Storage (0x08) / SCSI Transparent (0x06) / BOT (0x50)");
+    ASSERT_TRUE(cd[18] == 7U && cd[20] == 0x03U && cd[21] == 0x02U && cd[22] == 64U,
+                "MSC EP3 OUT (0x03) Bulk 64 B");
+    ASSERT_TRUE(cd[25] == 7U && cd[27] == 0x83U && cd[28] == 0x02U && cd[29] == 64U,
+                "MSC EP3 IN (0x83) Bulk 64 B");
 
-    uint8_t data512[512];
-    memset(data512, 0x5AU, sizeof(data512));
-    uint32_t dcrc = r1_crc32_ieee(data512, sizeof(data512));
-    uint8_t wb[12] = { 16, 0, 0, 0, 0, 2, 0, 0,
-                       (uint8_t)dcrc, (uint8_t)(dcrc >> 8), (uint8_t)(dcrc >> 16), (uint8_t)(dcrc >> 24) };
-    req.cmd = R1TX_CMD_WRITE_BEGIN; req.payload_len = 12U; req.crc32_ieee = r1_crc32_ieee(wb, 12U);
-    rsz = r1tx_handle_command(&st, &req, wb, s_rsp, sizeof(s_rsp));
-    ASSERT_TRUE(s_rsp[2] == R1TX_STATUS_OK, "R1TX WRITE_BEGIN ok");
-    req.cmd = R1TX_CMD_WRITE_DATA; req.payload_len = 512U; req.crc32_ieee = dcrc;
-    rsz = r1tx_handle_command(&st, &req, data512, s_rsp, sizeof(s_rsp));
-    ASSERT_TRUE(s_rsp[2] == R1TX_STATUS_OK, "R1TX WRITE_DATA ok");
-    req.cmd = R1TX_CMD_WRITE_COMMIT; req.payload_len = 0U; req.crc32_ieee = 0U;
-    rsz = r1tx_handle_command(&st, &req, NULL, s_rsp, sizeof(s_rsp));
-    ASSERT_TRUE(s_rsp[2] == R1TX_STATUS_OK && emmc[16 * 512] == 0x5AU, "R1TX WRITE_COMMIT wrote eMMC");
-    req.cmd = R1TX_CMD_EXIT_TRANSFER;
-    rsz = r1tx_handle_command(&st, &req, NULL, s_rsp, sizeof(s_rsp));
-    ASSERT_TRUE(rsz == R1TX_HDR_BYTES && s_rsp[2] == R1TX_STATUS_OK && st.exit_requested, "R1TX EXIT_TRANSFER returns 12 B OK and sets exit flag");
+    /* 2. Virtual RO drive (HOW_TO_FORMAT.TXT): valid FAT16 geometry, WP=0x80, WRITE(10) -> 0x07/0x27/0x00 */
+    static uint8_t s_stage[16384];
+    hal_emmc_host_set_backing(NULL, 0U);
+    msc_scsi_t st;
+    msc_scsi_init(&st, s_stage, sizeof(s_stage), true, "1234567890ABCDEF");
 
-    /* 3. 30 ms BT disconnect local-mute drain barrier */
+    uint8_t cbw[MSC_CBW_LEN], buf[4096];
+    /* INQUIRY standard 36 B */
+    {
+        const uint8_t cdb[6] = { 0x12U, 0x00U, 0x00U, 0x00U, 36U, 0x00U };
+        make_cbw(cbw, 1U, 36U, 0x80U, 0U, 6U, cdb);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 100U);
+        size_t n = drain_msc_data_in(&st, buf, sizeof(buf), NULL);
+        ASSERT_TRUE(n == 36U && buf[1] == 0x80U &&
+                    memcmp(&buf[8], "dub+spec", 8) == 0 &&
+                    memcmp(&buf[16], "SP-1 Drive      ", 16) == 0 &&
+                    memcmp(&buf[32], "0103", 4) == 0,
+                    "SCSI INQUIRY returns removable dub+spec SP-1 Drive 0103");
+        expect_csw(&st, 1U, MSC_CSW_PASSED, 0U, "INQUIRY CSW PASSED");
+    }
+    /* INQUIRY EVPD 0x80 serial */
+    {
+        const uint8_t cdb[6] = { 0x12U, 0x01U, 0x80U, 0x00U, 20U, 0x00U };
+        make_cbw(cbw, 2U, 20U, 0x80U, 0U, 6U, cdb);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 100U);
+        size_t n = drain_msc_data_in(&st, buf, sizeof(buf), NULL);
+        ASSERT_TRUE(n == 20U && buf[1] == 0x80U && buf[3] == 16U &&
+                    memcmp(&buf[4], "1234567890ABCDEF", 16) == 0,
+                    "SCSI INQUIRY EVPD 0x80 returns 16-char serial");
+        expect_csw(&st, 2U, MSC_CSW_PASSED, 0U, "INQUIRY EVPD CSW PASSED");
+    }
+    /* READ CAPACITY (10) & READ FORMAT CAPACITIES */
+    {
+        const uint8_t cdb_rc[10] = { 0x25U, 0 };
+        make_cbw(cbw, 3U, 8U, 0x80U, 0U, 10U, cdb_rc);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 100U);
+        size_t n = drain_msc_data_in(&st, buf, sizeof(buf), NULL);
+        ASSERT_TRUE(n == 8U && read_be32(&buf[0]) == MSC_VIRTUAL_TOTAL_BLOCKS - 1U && read_be32(&buf[4]) == 512U,
+                    "Virtual RO READ CAPACITY(10) = 32767 last LBA, 512 B");
+        expect_csw(&st, 3U, MSC_CSW_PASSED, 0U, "READ CAPACITY(10) CSW PASSED");
+
+        const uint8_t cdb_rfc[10] = { 0x23U, 0, 0, 0, 0, 0, 0, 0, 12U, 0 };
+        make_cbw(cbw, 4U, 12U, 0x80U, 0U, 10U, cdb_rfc);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 100U);
+        n = drain_msc_data_in(&st, buf, sizeof(buf), NULL);
+        ASSERT_TRUE(n == 12U && read_be32(&buf[4]) == MSC_VIRTUAL_TOTAL_BLOCKS && buf[8] == 0x02U,
+                    "READ FORMAT CAPACITIES reports 32768 formatted blocks");
+        expect_csw(&st, 4U, MSC_CSW_PASSED, 0U, "READ FORMAT CAPACITIES CSW PASSED");
+    }
+    /* Virtual RO FAT16 geometry + HOW_TO_FORMAT.TXT readout */
+    {
+        uint8_t mbr[512], vbr[512], root[512], txt[2048];
+        const uint8_t cdb0[10] = { 0x28U, 0, 0, 0, 0, 0, 0, 0, 1U, 0 };
+        make_cbw(cbw, 5U, 512U, 0x80U, 0U, 10U, cdb0);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 100U);
+        ASSERT_TRUE(drain_msc_data_in(&st, mbr, 512U, NULL) == 512U, "Read Virtual MBR");
+        expect_csw(&st, 5U, MSC_CSW_PASSED, 0U, "Virtual MBR CSW PASSED");
+        uint32_t part_lba = read_le32(&mbr[446U + 8U]);
+        uint32_t part_secs = read_le32(&mbr[446U + 12U]);
+        ASSERT_TRUE(mbr[510] == 0x55U && mbr[511] == 0xAAU &&
+                    mbr[446U + 4U] == 0x06U && part_lba == 2048U && part_secs == 30720U,
+                    "Virtual RO MBR has valid 0x06 FAT16 partition at LBA 2048");
+
+        const uint8_t cdb_vbr[10] = { 0x28U, 0, 0, 0, 0x08U, 0x00U, 0, 0, 1U, 0 };
+        make_cbw(cbw, 6U, 512U, 0x80U, 0U, 10U, cdb_vbr);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 100U);
+        ASSERT_TRUE(drain_msc_data_in(&st, vbr, 512U, NULL) == 512U, "Read Virtual VBR");
+        expect_csw(&st, 6U, MSC_CSW_PASSED, 0U, "Virtual VBR CSW PASSED");
+        uint16_t bps = read_le16(&vbr[11]);
+        uint8_t spc = vbr[13];
+        uint16_t rsvd = read_le16(&vbr[14]);
+        uint8_t nfats = vbr[16];
+        uint16_t root_ent = read_le16(&vbr[17]);
+        uint16_t tot16 = read_le16(&vbr[19]);
+        uint16_t fatsz16 = read_le16(&vbr[22]);
+        uint32_t root_secs = ((uint32_t)root_ent * 32U + 511U) / 512U;
+        uint32_t data_secs = tot16 - (rsvd + (uint32_t)nfats * fatsz16 + root_secs);
+        uint32_t clus_cnt = data_secs / spc;
+        ASSERT_TRUE(bps == 512U && spc == 4U && fatsz16 == 30U && clus_cnt >= 4085U &&
+                    memcmp(&vbr[54], "FAT16   ", 8) == 0,
+                    "Virtual RO has valid FAT16 geometry (SecPerClus=4, FATSz16=30, clusters >= 4085)");
+
+        /* Root dir at LBA 2048 + 1 + 60 = 2109 */
+        const uint8_t cdb_root[10] = { 0x28U, 0, 0, 0, 0x08U, 0x3DU, 0, 0, 1U, 0 };
+        make_cbw(cbw, 7U, 512U, 0x80U, 0U, 10U, cdb_root);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 100U);
+        ASSERT_TRUE(drain_msc_data_in(&st, root, 512U, NULL) == 512U, "Read Virtual Root Dir");
+        expect_csw(&st, 7U, MSC_CSW_PASSED, 0U, "Virtual Root CSW PASSED");
+        ASSERT_TRUE(memcmp(&root[0], "SP1 SETUP  ", 11) == 0 &&
+                    memcmp(&root[96], "HOW_TO~1TXT", 11) == 0,
+                    "Virtual Root contains SP1 SETUP label and HOW_TO_FORMAT.TXT SFN/LFN");
+
+        /* Data at LBA 2141 (0x085D), 4 blocks */
+        const uint8_t cdb_txt[10] = { 0x28U, 0, 0, 0, 0x08U, 0x5DU, 0, 0, 4U, 0 };
+        make_cbw(cbw, 8U, 2048U, 0x80U, 0U, 10U, cdb_txt);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 100U);
+        ASSERT_TRUE(drain_msc_data_in(&st, txt, sizeof(txt), NULL) == 2048U, "Read HOW_TO_FORMAT.TXT");
+        expect_csw(&st, 8U, MSC_CSW_PASSED, 0U, "HOW_TO_FORMAT.TXT CSW PASSED");
+        txt[2047] = '\0';
+        ASSERT_TRUE(strstr((const char *)txt, "T1 + T2") != NULL &&
+                    strstr((const char *)txt, "DUBSPECIAL") != NULL,
+                    "HOW_TO_FORMAT.TXT explains T1 + T2 format and DUBSPECIAL");
+    }
+    /* MODE SENSE(6)/(10) WP=0x80, alloc_len clamping, Caching Page 0x08 */
+    {
+        const uint8_t cdb_ms6_clamp[6] = { 0x1AU, 0x00U, 0x3FU, 0x00U, 4U, 0x00U };
+        make_cbw(cbw, 9U, 255U, 0x80U, 0U, 6U, cdb_ms6_clamp);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 100U);
+        size_t n = drain_msc_data_in(&st, buf, sizeof(buf), NULL);
+        ASSERT_TRUE(n == 4U && buf[2] == 0x80U, "MODE SENSE(6) clamps to alloc_len=4 and sets WP=0x80");
+        expect_csw(&st, 9U, MSC_CSW_PASSED, 251U, "MODE SENSE(6) clamped residue == 251");
+
+        const uint8_t cdb_ms10[10] = { 0x5AU, 0, 0x08U, 0, 0, 0, 0, 0, 28U, 0 };
+        make_cbw(cbw, 10U, 28U, 0x80U, 0U, 10U, cdb_ms10);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 100U);
+        n = drain_msc_data_in(&st, buf, sizeof(buf), NULL);
+        ASSERT_TRUE(n == 28U && buf[3] == 0x80U && buf[8] == 0x08U && buf[10] == 0x00U,
+                    "MODE SENSE(10) RO sets WP=0x80 and Caching Page 0x08 WCE=0");
+        expect_csw(&st, 10U, MSC_CSW_PASSED, 0U, "MODE SENSE(10) CSW PASSED");
+    }
+    /* Virtual RO WRITE(10) rejected with 0x07/0x27/0x00 (DATA PROTECT) */
+    {
+        const uint8_t cdb_wr[10] = { 0x2AU, 0, 0, 0, 0, 10U, 0, 0, 1U, 0 };
+        make_cbw(cbw, 11U, 512U, 0x00U, 0U, 10U, cdb_wr);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 100U);
+        ASSERT_TRUE(st.phase == MSC_PHASE_STALL_OUT && msc_scsi_is_halted(&st, 0x03U),
+                    "Virtual RO WRITE(10) stalls EP3 OUT");
+        ASSERT_TRUE(msc_scsi_clear_halt(&st, 0x03U) && st.phase == MSC_PHASE_CSW,
+                    "CLEAR_FEATURE(0x03) advances STALL_OUT to CSW");
+        expect_csw(&st, 11U, MSC_CSW_FAILED, 512U, "Virtual RO WRITE(10) CSW FAILED with 512 B residue");
+
+        const uint8_t cdb_rs[6] = { 0x03U, 0, 0, 0, 18U, 0 };
+        make_cbw(cbw, 12U, 18U, 0x80U, 0U, 6U, cdb_rs);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 100U);
+        ASSERT_TRUE(drain_msc_data_in(&st, buf, sizeof(buf), NULL) == 18U, "Read sense after WRITE(10) RO");
+        ASSERT_TRUE(buf[2] == 0x07U && buf[12] == 0x27U && buf[13] == 0x00U,
+                    "Virtual RO WRITE(10) sense is DATA PROTECT (0x07/0x27/0x00)");
+        expect_csw(&st, 12U, MSC_CSW_PASSED, 0U, "REQUEST SENSE CSW PASSED");
+    }
+
+    /* 3. RW FAT32 Mode: UNIT ATTENTION, WCE=1, 0-block, LBA overflow, >32-blk coalesced RW,
+     *    non-overlapping READ(10) unconditional flush, VERIFY/SYNC/EJECT, and BOT 13-Case errors */
+    static uint8_t s_rw_emmc[512U * 512U];
+    memset(s_rw_emmc, 0, sizeof(s_rw_emmc));
+    for (uint32_t b = 0U; b < 512U; b++) {
+        s_rw_emmc[b * 512U + 0U] = (uint8_t)(b & 0xFFU);
+        s_rw_emmc[b * 512U + 1U] = (uint8_t)(b >> 8);
+    }
+    hal_emmc_host_set_rw_backing(s_rw_emmc, sizeof(s_rw_emmc));
+    hal_emmc_host_reset_write_stats();
+    msc_scsi_set_rw_fat32(&st, 512U, true);
+
+    /* UNIT ATTENTION (0x06/0x28/0x00) once after mkfs_fat32 transition */
+    {
+        const uint8_t cdb_tur[6] = { 0x00U, 0 };
+        make_cbw(cbw, 20U, 0U, 0x00U, 0U, 6U, cdb_tur);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 200U);
+        expect_csw(&st, 20U, MSC_CSW_FAILED, 0U, "First TUR post-mkfs emits UNIT ATTENTION");
+
+        const uint8_t cdb_rs[6] = { 0x03U, 0, 0, 0, 18U, 0 };
+        make_cbw(cbw, 21U, 18U, 0x80U, 0U, 6U, cdb_rs);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 200U);
+        drain_msc_data_in(&st, buf, sizeof(buf), NULL);
+        ASSERT_TRUE(buf[2] == 0x06U && buf[12] == 0x28U && buf[13] == 0x00U,
+                    "Post-mkfs sense is UNIT ATTENTION (0x06/0x28/0x00)");
+        expect_csw(&st, 21U, MSC_CSW_PASSED, 0U, "SENSE CSW PASSED");
+
+        make_cbw(cbw, 22U, 0U, 0x00U, 0U, 6U, cdb_tur);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 200U);
+        expect_csw(&st, 22U, MSC_CSW_PASSED, 0U, "Second TUR returns GOOD");
+    }
+
+    /* RW MODE SENSE(6) Caching Page 0x08 -> WP=0x00, WCE=1 */
+    {
+        const uint8_t cdb_ms6[6] = { 0x1AU, 0x00U, 0x08U, 0x00U, 24U, 0x00U };
+        make_cbw(cbw, 23U, 24U, 0x80U, 0U, 6U, cdb_ms6);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 200U);
+        size_t n = drain_msc_data_in(&st, buf, sizeof(buf), NULL);
+        ASSERT_TRUE(n == 24U && buf[2] == 0x00U && buf[4] == 0x08U && (buf[6] & 0x04U) != 0U,
+                    "RW MODE SENSE(6) reports WP=0x00 and Caching Page 0x08 WCE=1");
+        expect_csw(&st, 23U, MSC_CSW_PASSED, 0U, "RW MODE SENSE(6) CSW PASSED");
+    }
+
+    /* Overflow-safe LBA bounds & 0-block READ(10)/WRITE(10) */
+    {
+        const uint8_t cdb_ovf[10] = { 0x28U, 0, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0, 0, 1U, 0 };
+        make_cbw(cbw, 24U, 512U, 0x80U, 0U, 10U, cdb_ovf);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 200U);
+        ASSERT_TRUE(st.phase == MSC_PHASE_STALL_IN && msc_scsi_clear_halt(&st, 0x83U),
+                    "LBA=0xFFFFFFFF READ(10) stalls IN cleanly");
+        expect_csw(&st, 24U, MSC_CSW_FAILED, 512U, "LBA=0xFFFFFFFF fails w/ 0x05/0x21/0x00");
+        ASSERT_TRUE(st.sense_key == 0x05U && st.asc == 0x21U, "LBA overflow sets 0x05/0x21");
+
+        const uint8_t cdb_zrd[10] = { 0x28U, 0, 0, 0, 0, 5U, 0, 0, 0U, 0 };
+        make_cbw(cbw, 25U, 0U, 0x00U, 0U, 10U, cdb_zrd);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 200U);
+        expect_csw(&st, 25U, MSC_CSW_PASSED, 0U, "0-block READ(10) returns GOOD immediately");
+
+        const uint8_t cdb_zwr[10] = { 0x2AU, 0, 0, 0, 0, 5U, 0, 0, 0U, 0 };
+        make_cbw(cbw, 26U, 0U, 0x00U, 0U, 10U, cdb_zwr);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 200U);
+        expect_csw(&st, 26U, MSC_CSW_PASSED, 0U, "0-block WRITE(10) returns GOOD immediately");
+    }
+
+    /* > 32-block (128 blocks = 64 KB) coalesced WRITE(10) + READ(10) */
+    {
+        uint8_t *big_tx = calloc(1U, 65536U);
+        uint8_t *big_rx = calloc(1U, 65536U);
+        ASSERT_TRUE(big_tx && big_rx, "Alloc 64 KB MSC streaming buffers");
+        for (size_t i = 0U; i < 65536U; i++) {
+            big_tx[i] = (uint8_t)((i * 13U + 7U) & 0xFFU);
+        }
+        uint32_t wr_before = hal_emmc_host_write_count();
+        const uint8_t cdb_w64[10] = { 0x2AU, 0, 0, 0, 0, 32U, 0, 0, 128U, 0 };
+        make_cbw(cbw, 27U, 65536U, 0x00U, 0U, 10U, cdb_w64);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 300U);
+        for (size_t off = 0U; off < 65536U; off += 64U) {
+            ASSERT_TRUE(msc_scsi_feed_data_out(&st, big_tx + off, 64U, 300U), "Feed 64 B WRITE(10) chunk");
+        }
+        expect_csw(&st, 27U, MSC_CSW_PASSED, 0U, "64 KB WRITE(10) CSW PASSED");
+        ASSERT_TRUE(hal_emmc_host_write_count() == wr_before + 128U,
+                    "128-block WRITE(10) flushed 4 x 32-block coalesced bursts");
+
+        const uint8_t cdb_r64[10] = { 0x28U, 0, 0, 0, 0, 32U, 0, 0, 128U, 0 };
+        make_cbw(cbw, 28U, 65536U, 0x80U, 0U, 10U, cdb_r64);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 300U);
+        size_t rn = drain_msc_data_in(&st, big_rx, 65536U, NULL);
+        expect_csw(&st, 28U, MSC_CSW_PASSED, 0U, "64 KB READ(10) CSW PASSED");
+        ASSERT_TRUE(rn == 65536U && memcmp(big_tx, big_rx, 65536U) == 0,
+                    "64 KB READ(10) matches 64 KB WRITE(10) bit-for-bit");
+        free(big_tx);
+        free(big_rx);
+    }
+
+    /* READ(10) unconditional flush of non-overlapping dirty staging_16k */
+    {
+        uint8_t blk10[512];
+        memset(blk10, 0xA5U, sizeof(blk10));
+        uint32_t wr_before = hal_emmc_host_write_count();
+        const uint8_t cdb_w1[10] = { 0x2AU, 0, 0, 0, 0, 10U, 0, 0, 1U, 0 };
+        make_cbw(cbw, 29U, 512U, 0x00U, 0U, 10U, cdb_w1);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 400U);
+        for (size_t off = 0U; off < 512U; off += 64U) {
+            msc_scsi_feed_data_out(&st, blk10 + off, 64U, 400U);
+        }
+        expect_csw(&st, 29U, MSC_CSW_PASSED, 0U, "1-blk WRITE(10) buffered in staging_16k");
+        ASSERT_TRUE(st.wr_dirty && hal_emmc_host_write_count() == wr_before,
+                    "1-blk WRITE(10) stays coalesced/dirty before flush");
+
+        /* Issue non-overlapping READ(10) at LBA 200 */
+        uint8_t blk200[512];
+        const uint8_t cdb_r200[10] = { 0x28U, 0, 0, 0, 0, 200U, 0, 0, 1U, 0 };
+        make_cbw(cbw, 30U, 512U, 0x80U, 0U, 10U, cdb_r200);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 401U);
+        ASSERT_TRUE(!st.wr_dirty && hal_emmc_host_write_count() == wr_before + 1U,
+                    "Non-overlapping READ(10) unconditionally flushes dirty staging_16k first");
+        ASSERT_TRUE(s_rw_emmc[10U * 512U] == 0xA5U && s_rw_emmc[10U * 512U + 511U] == 0xA5U,
+                    "Flushed LBA 10 data preserved intact in eMMC");
+        ASSERT_TRUE(drain_msc_data_in(&st, blk200, 512U, NULL) == 512U && blk200[0] == 200U,
+                    "Non-overlapping READ(10) reads LBA 200 cleanly");
+        expect_csw(&st, 30U, MSC_CSW_PASSED, 0U, "Non-overlapping READ(10) CSW PASSED");
+    }
+
+    /* VERIFY(10), SYNCHRONIZE CACHE(10), PREVENT ALLOW MEDIUM REMOVAL, START STOP UNIT LoEj=0 vs LoEj=1 */
+    {
+        const uint8_t cdb_ver[10] = { 0x2FU, 0, 0, 0, 0, 0U, 0, 0, 16U, 0 };
+        make_cbw(cbw, 31U, 0U, 0x00U, 0U, 10U, cdb_ver);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 500U);
+        expect_csw(&st, 31U, MSC_CSW_PASSED, 0U, "VERIFY(10) BytChk=0 PASSED");
+
+        const uint8_t cdb_ver_bad[10] = { 0x2FU, 0x02U, 0, 0, 0, 0U, 0, 0, 1U, 0 };
+        make_cbw(cbw, 32U, 0U, 0x00U, 0U, 10U, cdb_ver_bad);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 500U);
+        expect_csw(&st, 32U, MSC_CSW_FAILED, 0U, "VERIFY(10) BytChk=1 unsupported");
+
+        uint32_t fl_before = hal_emmc_host_flush_count();
+        const uint8_t cdb_sync[10] = { 0x35U, 0 };
+        make_cbw(cbw, 33U, 0U, 0x00U, 0U, 10U, cdb_sync);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 500U);
+        expect_csw(&st, 33U, MSC_CSW_PASSED, 0U, "SYNCHRONIZE CACHE(10) PASSED");
+        ASSERT_TRUE(hal_emmc_host_flush_count() == fl_before + 1U, "SYNCHRONIZE CACHE(10) flushes eMMC cache");
+
+        const uint8_t cdb_prev[6] = { 0x1EU, 0, 0, 0, 0x01U, 0 };
+        make_cbw(cbw, 34U, 0U, 0x00U, 0U, 6U, cdb_prev);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 500U);
+        expect_csw(&st, 34U, MSC_CSW_PASSED, 0U, "PREVENT MEDIUM REMOVAL PASSED");
+        ASSERT_TRUE(st.prevent_removal, "prevent_removal set");
+
+        const uint8_t cdb_ssu_stay[6] = { 0x1BU, 0, 0, 0, 0x00U, 0 }; /* LoEj=0, Start=0 */
+        make_cbw(cbw, 35U, 0U, 0x00U, 0U, 6U, cdb_ssu_stay);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 500U);
+        expect_csw(&st, 35U, MSC_CSW_PASSED, 0U, "START STOP UNIT LoEj=0 PASSED");
+        ASSERT_TRUE(!st.eject_requested, "LoEj=0 does NOT trigger eject/disconnect");
+
+        const uint8_t cdb_ssu_eject[6] = { 0x1BU, 0, 0, 0, 0x02U, 0 }; /* LoEj=1, Start=0 */
+        make_cbw(cbw, 36U, 0U, 0x00U, 0U, 6U, cdb_ssu_eject);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 500U);
+        expect_csw(&st, 36U, MSC_CSW_PASSED, 0U, "START STOP UNIT LoEj=1,Start=0 PASSED");
+        ASSERT_TRUE(st.eject_requested, "LoEj=1 && Start=0 sets eject_requested");
+
+        /* Gate 2 regression: dirty staging_16k flush failure on SYNCHRONIZE CACHE (0x35) & START STOP UNIT (0x1B) */
+        st.eject_requested = false;
+        uint8_t blk_dirty[512];
+        memset(blk_dirty, 0x5AU, sizeof(blk_dirty));
+        const uint8_t cdb_w12[10] = { 0x2AU, 0, 0, 0, 0, 12U, 0, 0, 1U, 0 };
+        make_cbw(cbw, 37U, 512U, 0x00U, 0U, 10U, cdb_w12);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 510U);
+        for (size_t off = 0U; off < 512U; off += 64U) {
+            ASSERT_TRUE(msc_scsi_feed_data_out(&st, blk_dirty + off, 64U, 510U), "Feed 1-blk dirty WRITE(10)");
+        }
+        expect_csw(&st, 37U, MSC_CSW_PASSED, 0U, "1-blk WRITE(10) LBA 12 buffered dirty in staging_16k");
+        ASSERT_TRUE(st.wr_dirty, "staging_16k marked dirty before RO backing injection");
+
+        /* Switch to read-only backing so hal_emmc_write_blocks() fails while card remains ready */
+        hal_emmc_host_set_backing(s_rw_emmc, sizeof(s_rw_emmc));
+        make_cbw(cbw, 38U, 0U, 0x00U, 0U, 10U, cdb_sync);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 520U);
+        expect_csw(&st, 38U, MSC_CSW_FAILED, 0U, "SYNCHRONIZE CACHE(10) returns CSW FAILED on eMMC write error");
+        ASSERT_TRUE(st.sense_key == 0x03U && st.asc == 0x0CU && st.ascq == 0x00U,
+                    "SYNCHRONIZE CACHE(10) write error sets WRITE ERROR sense (0x03/0x0C/0x00)");
+
+        /* Re-dirty staging_16k under RW backing, re-inject write failure, and verify START STOP UNIT (0x1B) */
+        hal_emmc_host_set_rw_backing(s_rw_emmc, sizeof(s_rw_emmc));
+        const uint8_t cdb_w13[10] = { 0x2AU, 0, 0, 0, 0, 13U, 0, 0, 1U, 0 };
+        make_cbw(cbw, 39U, 512U, 0x00U, 0U, 10U, cdb_w13);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 530U);
+        for (size_t off = 0U; off < 512U; off += 64U) {
+            ASSERT_TRUE(msc_scsi_feed_data_out(&st, blk_dirty + off, 64U, 530U), "Feed 1-blk dirty WRITE(10) LBA 13");
+        }
+        expect_csw(&st, 39U, MSC_CSW_PASSED, 0U, "1-blk WRITE(10) LBA 13 buffered dirty");
+        ASSERT_TRUE(st.wr_dirty, "staging_16k dirty before START STOP UNIT write-failure test");
+
+        hal_emmc_host_set_backing(s_rw_emmc, sizeof(s_rw_emmc));
+        make_cbw(cbw, 40U, 0U, 0x00U, 0U, 6U, cdb_ssu_eject);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 540U);
+        expect_csw(&st, 40U, MSC_CSW_FAILED, 0U, "START STOP UNIT(0x1B) returns CSW FAILED on flush error");
+        ASSERT_TRUE(st.sense_key == 0x03U && st.asc == 0x0CU && st.ascq == 0x00U && !st.eject_requested,
+                    "START STOP UNIT(0x1B) write error sets WRITE ERROR sense (0x03/0x0C/0x00) without ejecting");
+
+        /* Restore RW backing and clear any residual dirty/eject state */
+        hal_emmc_host_set_rw_backing(s_rw_emmc, sizeof(s_rw_emmc));
+        st.eject_requested = false;
+        if (st.wr_dirty) {
+            make_cbw(cbw, 41U, 0U, 0x00U, 0U, 10U, cdb_sync);
+            msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 550U);
+            expect_csw(&st, 41U, MSC_CSW_PASSED, 0U, "Clean SYNCHRONIZE CACHE(10) succeeds after RW restore");
+        }
+    }
+
+    /* BOT 13-Case Phase Errors, ZLP, & Reset Recovery */
+    {
+        /* ZLP when dev_len < cbw_data_len and dev_len % 64 == 0 (512 < 1024) */
+        bool saw_zlp = false;
+        const uint8_t cdb_rd1[10] = { 0x28U, 0, 0, 0, 0, 0U, 0, 0, 1U, 0 };
+        make_cbw(cbw, 40U, 1024U, 0x80U, 0U, 10U, cdb_rd1);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 600U);
+        ASSERT_TRUE(drain_msc_data_in(&st, buf, sizeof(buf), &saw_zlp) == 512U && saw_zlp,
+                    "Short 512 B IN on 1024 B CBW emits ZLP");
+        expect_csw(&st, 40U, MSC_CSW_PASSED, 512U, "Short IN residue == 512");
+
+        /* Case 4 (Hi > Dn) & Case 9 (Ho > Dn) */
+        const uint8_t cdb_tur[6] = { 0x00U, 0 };
+        make_cbw(cbw, 41U, 64U, 0x80U, 0U, 6U, cdb_tur);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 600U);
+        ASSERT_TRUE(st.phase == MSC_PHASE_STALL_IN && msc_scsi_clear_halt(&st, 0x83U), "Case 4 stalls IN");
+        expect_csw(&st, 41U, MSC_CSW_PASSED, 64U, "Case 4 CSW PASSED w/ residue=64");
+
+        make_cbw(cbw, 42U, 64U, 0x00U, 0U, 6U, cdb_tur);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 600U);
+        ASSERT_TRUE(st.phase == MSC_PHASE_STALL_OUT && msc_scsi_clear_halt(&st, 0x03U), "Case 9 stalls OUT");
+        expect_csw(&st, 42U, MSC_CSW_PASSED, 64U, "Case 9 CSW PASSED w/ residue=64");
+
+        /* Case 10 (Ho != Di): Phase Error -> dual EP stall -> CLEAR_FEATURE refused -> BOT Reset */
+        make_cbw(cbw, 43U, 512U, 0x00U, 0U, 10U, cdb_rd1);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 600U);
+        ASSERT_TRUE(st.phase == MSC_PHASE_RESET_RECOVERY && st.need_reset_recovery &&
+                    msc_scsi_is_halted(&st, 0x83U) && msc_scsi_is_halted(&st, 0x03U),
+                    "Case 10 (Ho != Di) triggers Reset Recovery with dual EP stall");
+        ASSERT_TRUE(!msc_scsi_clear_halt(&st, 0x83U) && msc_scsi_is_halted(&st, 0x83U),
+                    "CLEAR_FEATURE refused until BOT_MASS_STORAGE_RESET");
+        msc_scsi_on_bot_reset(&st);
+        ASSERT_TRUE(!st.need_reset_recovery && st.phase == MSC_PHASE_CBW,
+                    "BOT reset clears need_reset_recovery");
+        ASSERT_TRUE(msc_scsi_clear_halt(&st, 0x83U) && msc_scsi_clear_halt(&st, 0x03U),
+                    "CLEAR_FEATURE succeeds after BOT reset");
+
+        /* Case 8 (Hi != Do) & Case 13 (Ho < Do) */
+        const uint8_t cdb_wr2[10] = { 0x2AU, 0, 0, 0, 0, 1U, 0, 0, 2U, 0 };
+        make_cbw(cbw, 44U, 1024U, 0x80U, 0U, 10U, cdb_wr2);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 600U);
+        ASSERT_TRUE(st.phase == MSC_PHASE_RESET_RECOVERY && st.csw_status == MSC_CSW_PHASE_ERROR,
+                    "Case 8 (Hi != Do) emits PHASE ERROR (0x02)");
+        msc_scsi_on_bot_reset(&st);
+        msc_scsi_clear_halt(&st, 0x83U);
+        msc_scsi_clear_halt(&st, 0x03U);
+
+        make_cbw(cbw, 45U, 512U, 0x00U, 0U, 10U, cdb_wr2);
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 600U);
+        ASSERT_TRUE(st.phase == MSC_PHASE_RESET_RECOVERY && st.csw_status == MSC_CSW_PHASE_ERROR,
+                    "Case 13 (Ho < Do) emits PHASE ERROR (0x02)");
+        msc_scsi_on_bot_reset(&st);
+        msc_scsi_clear_halt(&st, 0x83U);
+        msc_scsi_clear_halt(&st, 0x03U);
+
+        /* Bad CBW signature -> Reset Recovery */
+        make_cbw(cbw, 46U, 0U, 0x00U, 0U, 6U, cdb_tur);
+        cbw[0] = 0x00U;
+        msc_scsi_handle_cbw(&st, cbw, sizeof(cbw), 600U);
+        ASSERT_TRUE(st.phase == MSC_PHASE_RESET_RECOVERY && st.need_reset_recovery,
+                    "Invalid CBW signature enters Reset Recovery");
+        msc_scsi_on_bus_reset(&st);
+        ASSERT_TRUE(st.phase == MSC_PHASE_CBW && !st.ep_in_halted && !st.ep_out_halted,
+                    "USB Bus Reset clears halts and returns to CBW");
+    }
+
+    hal_emmc_host_set_rw_backing(NULL, 0U);
+
+    /* 4. 30 ms BT disconnect local-mute drain barrier (preserved) */
     hal_cybt_a2dp_host_reset();
     hal_audio_set_bt_out_mute(false);
     hal_cybt_a2dp_toggle(100U);
@@ -965,7 +1446,7 @@ int main(void) {
     test_hal_diag_pcm_sampler();
     test_sp1_live_state_hid_and_diag();
     test_build_info_and_paged_diag();
-    test_r1tx_and_bt_drain_barrier();
+    test_msc_and_bt_drain_barrier();
 
     if (g_failures == 0) {
         printf("ALL UAC1 & CYBT A2DP SUITE TESTS PASSED (0 failures)\n");

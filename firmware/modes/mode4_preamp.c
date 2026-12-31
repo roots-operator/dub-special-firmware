@@ -290,7 +290,7 @@ static void mode4_service_wheel_up(mode4_preamp_t *m) {
         emmc_stream_deck_service_io(&m->deck);
     }
     if (wheel_up_consume_drop(wu)) {
-        if (wu->is_emmc_target && m->deck.album.valid) {
+        if (wu->is_emmc_target && emmc_album_is_valid(&m->deck.album)) {
             mode4_set_playing(m, true);
         }
         m->xover_idle_blocks = 0U;
@@ -307,7 +307,7 @@ void mode4_service_io(mode4_preamp_t *m) {
 void mode4_select_song(mode4_preamp_t *m, uint32_t song_idx, bool auto_play) {
     if (!m) return;
     emmc_stream_deck_select_song(&m->deck, song_idx, auto_play);
-    if (auto_play && m->deck.album.valid) {
+    if (auto_play && emmc_album_is_valid(&m->deck.album)) {
         m->xover_idle_blocks = 0U;
     }
 }
@@ -541,7 +541,7 @@ void mode4_handle_controls(mode4_preamp_t *m,
             m->echo_warp_active = false;
             m->echo_warp_dir = 0;
             m->echo_warp_offset = 0.0f;
-            bool is_emmc = m->deck.album.valid && m->deck.album.num_songs > 0U &&
+            bool is_emmc = emmc_album_is_valid(&m->deck.album) && m->deck.album.num_songs > 0U &&
                            (m->deck.playing || !hal_usbd_uac1_is_streaming());
             if (is_emmc && m->deck.playing) {
                 m->deck.playing = false;
@@ -572,7 +572,7 @@ void mode4_handle_controls(mode4_preamp_t *m,
         m->rwd_tap_pending = false;
         /* Classic CDJ rule on eMMC only (no-op on USB-C audio stream) */
         bool usb_only = !m->deck.playing && hal_usbd_uac1_is_streaming();
-        if (!usb_only && m->deck.album.valid && m->deck.album.num_songs > 0U) {
+        if (!usb_only && emmc_album_is_valid(&m->deck.album) && m->deck.album.num_songs > 0U) {
             if (emmc_stream_deck_elapsed_frames(&m->deck) > (3U * (uint32_t)SP1_SAMPLE_RATE)) {
                 mode4_select_song(m, m->deck.song_idx, m->deck.playing);
             } else {
@@ -610,11 +610,11 @@ void mode4_handle_controls(mode4_preamp_t *m,
             if (m->dsp && wheel_up_is_muting_dry(&m->dsp->wheel_up)) {
                 bool was_emmc = m->dsp->wheel_up.is_emmc_target;
                 wheel_up_cancel(&m->dsp->wheel_up);
-                if (was_emmc && m->deck.album.valid) {
+                if (was_emmc && emmc_album_is_valid(&m->deck.album)) {
                     mode4_set_playing(m, true);
                 }
                 m->xover_idle_blocks = 0U;
-            } else if (m->deck.album.valid) {
+            } else if (emmc_album_is_valid(&m->deck.album)) {
                 mode4_set_playing(m, !m->deck.playing);
             }
         }
@@ -1450,7 +1450,7 @@ void mode4_apply_ctrl_cmd(mode4_preamp_t *m,
                 mode4_set_playing(m, true);
             } else if (cmd->arg0 == 2U) {
                 mode4_set_playing(m, !m->deck.playing);
-            } else if (cmd->arg0 == 3U && m->deck.album.valid && m->deck.album.num_songs > 0U) {
+            } else if (cmd->arg0 == 3U && emmc_album_is_valid(&m->deck.album) && m->deck.album.num_songs > 0U) {
                 mode4_select_song(m, (uint32_t)(cmd->val_u16 % m->deck.album.num_songs), true);
             }
             break;

@@ -16,7 +16,9 @@
 
 #include "hal_host_sim.h"
 #include "../firmware/hal/hal_usbd_uac1.h"
-#include "../firmware/hal/hal_usbd_transfer.h"
+#include "../firmware/hal/hal_usbd_msc.h"
+#include "../firmware/hal/sp1_live_state.h"
+#include "../firmware/modes/emmc_fat32_reader.h"
 #include "../firmware/modes/emmc_stock_reader.h"
 #include "../firmware/modes/mode_dsp_rack.h"
 #include "../firmware/modes/mode1_stem_deck.h"
@@ -240,7 +242,7 @@ static void test_mode1_emmc_gating_clock_and_trs_guard(void) {
 
     /* 1. No album loaded -> 1-click Play Siren & FWD/RWD Synare active immediately */
     mode1_init(m1, dsp);
-    ASSERT_TRUE(!m1->deck.album.valid, "No eMMC album initially");
+    ASSERT_TRUE(!emmc_album_is_valid(&m1->deck.album), "No eMMC album initially");
     ASSERT_TRUE(!hal_trs_midi_is_enabled(), "TRS MIDI OFF by default in Mode 2");
     ASSERT_TRUE(!hal_audio_is_hp_midi_guarded(), "CS42L42 HP guard OFF by default in Mode 2");
     ASSERT_TRUE(bsp_gpio_read(SP1_PIN_TRS_MIDI_RING), "P0.23 Ring PNP disabled (HIGH) by default");
@@ -302,7 +304,7 @@ static void test_mode1_emmc_gating_clock_and_trs_guard(void) {
 
     hal_emmc_host_set_backing(emmc_img, img_len);
     ASSERT_TRUE(mode1_reload_album(m1), "mode1_reload_album parses ALBUM_PRESENT");
-    ASSERT_TRUE(m1->deck.album.valid && m1->deck.album.num_songs == 2U, "Album has 2 songs");
+    ASSERT_TRUE(emmc_album_is_valid(&m1->deck.album) && m1->deck.album.num_songs == 2U, "Album has 2 songs");
     ASSERT_TRUE(strcmp(m1->deck.album.active_meta.title, "Oil Lamp") == 0, "Song 0 title matches");
 
     /* Verify exact BLOCK_ORDER {0,2,1,3} 24-bit unpack on Sector 1 frame 3 */
@@ -1935,7 +1937,7 @@ static void test_mode4_preamp(void) {
     uint8_t *emmc_img = calloc(1U, img_cap);
     size_t img_len = hal_host_sim_build_stock_emmc(emmc_img, img_cap, "Preamp 12in", specs, 2U);
     hal_emmc_host_set_backing(emmc_img, img_len);
-    ASSERT_TRUE(mode4_reload_album(&m4) && m4.deck.album.valid && m4.deck.album.num_songs == 2U,
+    ASSERT_TRUE(mode4_reload_album(&m4) && emmc_album_is_valid(&m4.deck.album) && m4.deck.album.num_songs == 2U,
                 "Mode 1 reloads stock eMMC album");
 
     /* ••+Play tap starts local eMMC; drains UAC1 cleanly without overflowing */
@@ -2121,14 +2123,13 @@ static void test_hardening_regressions(void) {
     emmc_img[0] = 0xAAU; emmc_img[1] = 0x55U; emmc_img[2] = 0x01U;
     hal_emmc_host_set_backing(emmc_img, emmc_bytes);
     mode1_init(m1, dsp);
-    m1->deck.album.valid = true;
+    m1->deck.album.album_flags = EMMC_ALBUM_FLAG_VALID | EMMC_ALBUM_FLAG_STEMS | EMMC_ALBUM_FLAG_STOCK;
     m1->deck.album.num_songs = 1U;
     m1->deck.album.songs[0].stream_lba512[0] = 16U * HAL_EMMC_BLOCKS_PER_8K;
     m1->deck.album.songs[0].stream_bytes[0] = 32U * EMMC_STOCK_SECTOR_SIZE;
     m1->deck.album.songs[0].total_frames = 32U * EMMC_STOCK_FRAMES_PER_SECTOR;
     m1->deck.album.songs[0].codec = R1_CODEC_STOCK;
     m1->deck.album.songs[0].stream_count = 4U;
-    m1->deck.album.has_stem_songs = true;
     m1->deck.has_playable_song = true;
     m1->deck.active_codec = R1_CODEC_STOCK;
     m1->deck.ring_head = 0U; m1->deck.ring_tail = 0U; m1->deck.next_sector_rel = 0U;
@@ -2338,7 +2339,7 @@ static void test_async_emmc_deck_and_mode1_warp_grab(void) {
 
     emmc_stream_deck_t *deck = &m4->deck;
     mode4_init(m4, dsp);
-    ASSERT_TRUE(deck->album.valid && deck->album.num_songs == 1U, "Async deck loaded 1-song album");
+    ASSERT_TRUE(emmc_album_is_valid(&deck->album) && deck->album.num_songs == 1U, "Async deck loaded 1-song album");
 
     /* 1. Start playing -> prebuffers 4 sectors, service_io fills ring & wraps seamlessly */
     mode4_set_playing(m4, true);
@@ -3093,7 +3094,7 @@ static void test_r1_index_sp1f_mode2_voice_and_glitch(void) {
     memset(&ua, 0, sizeof(ua));
     uint8_t s512[512];
     ASSERT_TRUE(emmc_r1_index_mount_append(&ua, s512), "Mount recovers from Backup when Primary is corrupt");
-    ASSERT_TRUE(ua.num_songs == 1U && !ua.has_stem_songs, "Recovered 1 stereo song");
+    ASSERT_TRUE(ua.num_songs == 1U && !emmc_album_has_stems(&ua), "Recovered 1 stereo song");
     ASSERT_TRUE(emmc_r1_index_read_song_meta(&ua, 0U, s512, &ua.active_meta), "On-demand active meta read");
     ASSERT_TRUE(strcmp(ua.active_meta.artist, "Tubby") == 0 && strcmp(ua.active_meta.title, "Stereo Dub") == 0,
                 "Active meta artist/title match");
@@ -3102,7 +3103,7 @@ static void test_r1_index_sp1f_mode2_voice_and_glitch(void) {
     sp1_dsp_rack_t *dsp = calloc(1U, sizeof(*dsp));
     mode1_stem_deck_t *m1 = calloc(1U, sizeof(*m1));
     mode1_init(m1, dsp);
-    ASSERT_TRUE(m1->deck.album.valid && !m1->deck.album.has_stem_songs && !m1->deck.has_playable_song,
+    ASSERT_TRUE(emmc_album_is_valid(&m1->deck.album) && !emmc_album_has_stems(&m1->deck.album) && !m1->deck.has_playable_song,
                 "Mode 2 rejects stereo-only song cleanly (Option B)");
     button_ladder_t bl;
     button_ladder_events_t ev;
@@ -3206,7 +3207,7 @@ static void test_r1_index_sp1f_mode2_voice_and_glitch(void) {
     dsp = calloc(1U, sizeof(*dsp));
     m1 = calloc(1U, sizeof(*m1));
     mode1_init(m1, dsp);
-    ASSERT_TRUE(m1->deck.album.valid && m1->deck.album.has_stem_songs && m1->deck.has_playable_song,
+    ASSERT_TRUE(emmc_album_is_valid(&m1->deck.album) && emmc_album_has_stems(&m1->deck.album) && m1->deck.has_playable_song,
                 "Mode 2 mounts 4-stem QOA track from SP1R1IDX");
     ASSERT_TRUE(emmc_stream_deck_set_playing(&m1->deck, true), "Start 4-stem QOA playback");
     float cv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -3272,65 +3273,1080 @@ static void test_r1_codec_optimizations(void) {
     ASSERT_TRUE(ist.step_idx <= 88U, "IMA step_idx remains clamped <= 88");
 }
 
-static void test_r1tx_sector0_wipe_invalidation(void) {
-    const uint32_t total_blks = (uint32_t)(R1_SUPERBLOCK_BACKUP_LBA + R1_SUPERBLOCK_BLOCKS_512 + 16U);
-    uint8_t *img = calloc(total_blks, 512U);
-    ASSERT_TRUE(img != NULL, "Alloc sparse R1TX wipe test image");
-    hal_emmc_host_set_rw_backing(img, (size_t)total_blks * 512U);
+static void wr_le16_t(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+}
 
-    /* Seed a stock "ALBUM_PRESENT" header at Sector 0 (16 8K sectors long) */
-    memcpy(img, "ALBUM_PRESENT", 13U);
-    uint32_t stock_len = 16U;
-    memcpy(img + 13U, &stock_len, 4U);
+static void wr_le32_t(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
 
-    sp1_r1_superblock_t *sb = calloc(1U, sizeof(*sb));
+static uint16_t rd_le16_t(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t rd_le32_t(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+typedef struct {
+    uint8_t *img;
+    uint32_t total_blocks;
+    uint8_t  spc;
+    uint32_t part_lba;
+    uint32_t rsvd_secs;
+    uint32_t fat_sz32;
+    uint32_t fat1_lba;
+    uint32_t fat2_lba;
+    uint32_t data_lba;
+    uint32_t root_clus;
+    uint32_t total_clusters;
+    uint32_t next_free_clus;
+    uint32_t sfn_seq;
+} fat32_sim_t;
+
+static void fat32_sim_set_fat(fat32_sim_t *f, uint32_t clus, uint32_t val) {
+    uint32_t sec = clus / 128U;
+    uint32_t off = (clus % 128U) * 4U;
+    wr_le32_t(&f->img[(f->fat1_lba + sec) * 512U + off], val);
+    wr_le32_t(&f->img[(f->fat2_lba + sec) * 512U + off], val);
+}
+
+static uint32_t fat32_sim_get_fat(const fat32_sim_t *f, uint32_t clus) {
+    uint32_t sec = clus / 128U;
+    uint32_t off = (clus % 128U) * 4U;
+    return rd_le32_t(&f->img[(f->fat1_lba + sec) * 512U + off]) & 0x0FFFFFFFUL;
+}
+
+static uint8_t *fat32_sim_clus_ptr(fat32_sim_t *f, uint32_t clus) {
+    uint32_t lba = f->data_lba + (clus - 2U) * (uint32_t)f->spc;
+    return &f->img[lba * 512U];
+}
+
+static void fat32_sim_init(fat32_sim_t *f,
+                           uint8_t *img,
+                           uint32_t total_blocks,
+                           bool superfloppy,
+                           uint8_t spc,
+                           uint32_t root_clus) {
+    memset(f, 0, sizeof(*f));
+    memset(img, 0, (size_t)total_blocks * 512U);
+    f->img = img;
+    f->total_blocks = total_blocks;
+    f->spc = spc;
+    f->part_lba = superfloppy ? 0U : 2048U;
+    f->rsvd_secs = 32U;
+    uint32_t part_secs = total_blocks - f->part_lba;
+    uint32_t tmp1 = part_secs - f->rsvd_secs;
+    uint32_t tmp2 = (256U * (uint32_t)spc + 2U) / 2U;
+    f->fat_sz32 = (tmp1 + tmp2 - 1U) / tmp2;
+    f->fat1_lba = f->part_lba + f->rsvd_secs;
+    f->fat2_lba = f->fat1_lba + f->fat_sz32;
+    f->data_lba = f->fat1_lba + 2U * f->fat_sz32;
+    f->total_clusters = (part_secs - f->rsvd_secs - 2U * f->fat_sz32) / (uint32_t)spc;
+    f->root_clus = root_clus;
+    f->next_free_clus = (root_clus >= 3U) ? 3U : 3U;
+
+    if (!superfloppy) {
+        uint8_t *mbr = &img[0];
+        mbr[446U + 4U] = 0x0CU;
+        wr_le32_t(&mbr[446U + 8U], f->part_lba);
+        wr_le32_t(&mbr[446U + 12U], part_secs);
+        mbr[510U] = 0x55U;
+        mbr[511U] = 0xAAU;
+    }
+
+    uint8_t *vbr = &img[f->part_lba * 512U];
+    vbr[0] = 0xEBU; vbr[1] = 0x58U; vbr[2] = 0x90U;
+    memcpy(&vbr[3], "MSWIN4.1", 8U);
+    wr_le16_t(&vbr[11], 512U);
+    vbr[13] = spc;
+    wr_le16_t(&vbr[14], (uint16_t)f->rsvd_secs);
+    vbr[16] = 2U;
+    vbr[21] = 0xF8U;
+    wr_le32_t(&vbr[28], f->part_lba);
+    wr_le32_t(&vbr[32], part_secs);
+    wr_le32_t(&vbr[36], f->fat_sz32);
+    wr_le32_t(&vbr[44], root_clus);
+    wr_le16_t(&vbr[48], 1U);
+    wr_le16_t(&vbr[50], 6U);
+    vbr[64] = 0x80U;
+    vbr[66] = 0x29U;
+    memcpy(&vbr[71], "DUBSPECIAL ", 11U);
+    memcpy(&vbr[82], "FAT32   ", 8U);
+    vbr[510] = 0x55U;
+    vbr[511] = 0xAAU;
+
+    fat32_sim_set_fat(f, 0U, 0x0FFFFFF8UL);
+    fat32_sim_set_fat(f, 1U, 0x0FFFFFFFUL);
+    fat32_sim_set_fat(f, root_clus, 0x0FFFFFFFUL);
+}
+
+static uint32_t fat32_sim_alloc_chain(fat32_sim_t *f, uint32_t n_clus, uint32_t stride) {
+    uint32_t first = 0U, prev = 0U;
+    for (uint32_t i = 0U; i < n_clus; i++) {
+        while (f->next_free_clus < f->total_clusters + 2U &&
+               (f->next_free_clus == f->root_clus || fat32_sim_get_fat(f, f->next_free_clus) != 0U)) {
+            f->next_free_clus++;
+        }
+        uint32_t c = f->next_free_clus;
+        f->next_free_clus += stride;
+        if (c >= f->total_clusters + 2U) return 0U;
+        if (first == 0U) first = c;
+        if (prev != 0U) fat32_sim_set_fat(f, prev, c);
+        fat32_sim_set_fat(f, c, 0x0FFFFFFFUL);
+        prev = c;
+    }
+    return first;
+}
+
+static void fat32_sim_write_chain(fat32_sim_t *f, uint32_t first_clus, const uint8_t *data, size_t len) {
+    size_t clus_bytes = (size_t)f->spc * 512U;
+    size_t off = 0U;
+    uint32_t c = first_clus;
+    while (off < len && c >= 2U && c < f->total_clusters + 2U) {
+        size_t take = len - off;
+        if (take > clus_bytes) take = clus_bytes;
+        uint8_t *dst = fat32_sim_clus_ptr(f, c);
+        memset(dst, 0, clus_bytes);
+        memcpy(dst, data + off, take);
+        off += take;
+        c = fat32_sim_get_fat(f, c);
+    }
+}
+
+static uint8_t fat32_sim_sfn_sum(const uint8_t sfn[11]) {
+    uint8_t s = 0U;
+    for (int i = 0; i < 11; i++) {
+        s = (uint8_t)(((s & 1U) ? 0x80U : 0U) + (s >> 1) + sfn[i]);
+    }
+    return s;
+}
+
+static size_t fat32_sim_utf8_to_u16(const char *s, uint16_t *u16, size_t cap) {
+    size_t n = 0U;
+    const uint8_t *p = (const uint8_t *)s;
+    while (*p && n + 1U < cap) {
+        uint32_t cp = 0U;
+        if (*p < 0x80U) {
+            cp = *p++;
+        } else if ((*p & 0xE0U) == 0xC0U && (p[1] & 0xC0U) == 0x80U) {
+            cp = ((uint32_t)(p[0] & 0x1FU) << 6) | (p[1] & 0x3FU);
+            p += 2;
+        } else if ((*p & 0xF0U) == 0xE0U && (p[1] & 0xC0U) == 0x80U && (p[2] & 0xC0U) == 0x80U) {
+            cp = ((uint32_t)(p[0] & 0x0FU) << 12) | ((uint32_t)(p[1] & 0x3FU) << 6) | (p[2] & 0x3FU);
+            p += 3;
+        } else if ((*p & 0xF8U) == 0xF0U && (p[1] & 0xC0U) == 0x80U && (p[2] & 0xC0U) == 0x80U && (p[3] & 0xC0U) == 0x80U) {
+            cp = ((uint32_t)(p[0] & 0x07U) << 18) | ((uint32_t)(p[1] & 0x3FU) << 12) |
+                 ((uint32_t)(p[2] & 0x3FU) << 6) | (p[3] & 0x3FU);
+            p += 4;
+        } else {
+            p++;
+            continue;
+        }
+        if (cp >= 0x10000UL && n + 2U < cap) {
+            cp -= 0x10000UL;
+            u16[n++] = (uint16_t)(0xD800U + (cp >> 10));
+            u16[n++] = (uint16_t)(0xDC00U + (cp & 0x3FFU));
+        } else {
+            u16[n++] = (uint16_t)cp;
+        }
+    }
+    return n;
+}
+
+static uint8_t *fat32_sim_alloc_dir_slots(fat32_sim_t *f, uint32_t dir_clus, size_t n_slots) {
+    /* Simplified: walk directory chain and reserve contiguous slots or extend dir chain */
+    size_t clus_bytes = (size_t)f->spc * 512U;
+    size_t slots_per_clus = clus_bytes / 32U;
+    uint32_t c = dir_clus;
+    for (;;) {
+        uint8_t *base = fat32_sim_clus_ptr(f, c);
+        size_t used = 0U;
+        while (used < slots_per_clus && base[used * 32U] != 0x00U) {
+            used++;
+        }
+        if (used + n_slots <= slots_per_clus) {
+            return &base[used * 32U];
+        }
+        uint32_t nxt = fat32_sim_get_fat(f, c);
+        if (nxt >= 0x0FFFFFF8UL || nxt < 2U) {
+            uint32_t nc = fat32_sim_alloc_chain(f, 1U, 1U);
+            memset(fat32_sim_clus_ptr(f, nc), 0, clus_bytes);
+            /* Mark remaining tail slots in old cluster as 0xE5 deleted so scan continues to next cluster */
+            for (size_t k = used; k < slots_per_clus; k++) {
+                base[k * 32U] = 0xE5U;
+            }
+            fat32_sim_set_fat(f, c, nc);
+            c = nc;
+        } else {
+            c = nxt;
+        }
+    }
+}
+
+static void fat32_sim_add_entry_ex(fat32_sim_t *f,
+                                     uint32_t dir_clus,
+                                     const char *lfn,
+                                     const char *sfn_override,
+                                     uint8_t attr,
+                                     uint8_t nt_res,
+                                     uint32_t first_clus,
+                                     uint32_t file_size,
+                                     bool corrupt_cksum,
+                                     bool orphan_only) {
+    uint8_t sfn[11];
+    if (sfn_override) {
+        memcpy(sfn, sfn_override, 11U);
+    } else {
+        memset(sfn, ' ', 11U);
+        uint32_t id = ++f->sfn_seq;
+        sfn[0] = 'F';
+        sfn[1] = (uint8_t)('0' + ((id / 1000U) % 10U));
+        sfn[2] = (uint8_t)('0' + ((id / 100U) % 10U));
+        sfn[3] = (uint8_t)('0' + ((id / 10U) % 10U));
+        sfn[4] = (uint8_t)('0' + (id % 10U));
+        if ((attr & 0x10U) == 0U && lfn) {
+            const char *dot = strrchr(lfn, '.');
+            if (dot && dot[1] != '\0') {
+                for (int i = 0; i < 3 && dot[1 + i] != '\0'; i++) {
+                    char ch = dot[1 + i];
+                    if (ch >= 'a' && ch <= 'z') ch = (char)(ch - ('a' - 'A'));
+                    sfn[8 + i] = (uint8_t)ch;
+                }
+            }
+        }
+    }
+
+    uint16_t u16[260];
+    size_t ulen = lfn ? fat32_sim_utf8_to_u16(lfn, u16, 255U) : 0U;
+    size_t n_lfn = lfn ? ((ulen + 12U) / 13U) : 0U;
+    if (n_lfn > 20U) n_lfn = 20U;
+    size_t total_slots = n_lfn + (orphan_only ? 0U : 1U);
+    if (total_slots == 0U) return;
+
+    uint8_t *dst = fat32_sim_alloc_dir_slots(f, dir_clus, total_slots);
+    uint8_t cksum = fat32_sim_sfn_sum(sfn);
+    if (corrupt_cksum) cksum ^= 0x55U;
+
+    static const uint8_t lfn_off[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
+    for (size_t i = 0U; i < n_lfn; i++) {
+        size_t ord = n_lfn - i;
+        uint8_t *le = &dst[i * 32U];
+        memset(le, 0, 32U);
+        le[0] = (uint8_t)(ord | ((i == 0U) ? 0x40U : 0x00U));
+        le[11] = 0x0FU;
+        le[13] = cksum;
+        size_t base = (ord - 1U) * 13U;
+        for (size_t k = 0U; k < 13U; k++) {
+            uint16_t ch = 0xFFFFU;
+            if (base + k < ulen) ch = u16[base + k];
+            else if (base + k == ulen) ch = 0x0000U;
+            wr_le16_t(&le[lfn_off[k]], ch);
+        }
+    }
+
+    if (!orphan_only) {
+        uint8_t *se = &dst[n_lfn * 32U];
+        memset(se, 0, 32U);
+        memcpy(se, sfn, 11U);
+        se[11] = attr;
+        se[12] = nt_res;
+        wr_le16_t(&se[20], (uint16_t)(first_clus >> 16));
+        wr_le16_t(&se[26], (uint16_t)(first_clus & 0xFFFFU));
+        wr_le32_t(&se[28], file_size);
+    }
+}
+
+static uint32_t fat32_sim_mkdir(fat32_sim_t *f, uint32_t parent_clus, const char *name, const char *sfn11) {
+    uint32_t c = fat32_sim_alloc_chain(f, 1U, 1U);
+    memset(fat32_sim_clus_ptr(f, c), 0, (size_t)f->spc * 512U);
+    fat32_sim_add_entry_ex(f, parent_clus, name, sfn11, 0x10U, 0x00U, c, 0U, false, false);
+    return c;
+}
+
+static uint32_t fat32_sim_add_file(fat32_sim_t *f,
+                                   uint32_t dir_clus,
+                                   const char *lfn,
+                                   const char *sfn11,
+                                   uint8_t attr,
+                                   uint8_t nt_res,
+                                   const uint8_t *data,
+                                   size_t len,
+                                   uint32_t stride) {
+    size_t clus_bytes = (size_t)f->spc * 512U;
+    uint32_t fc = 0U;
+    if (len > 0U) {
+        uint32_t nc = (uint32_t)((len + clus_bytes - 1U) / clus_bytes);
+        fc = fat32_sim_alloc_chain(f, nc, stride);
+        fat32_sim_write_chain(f, fc, data, len);
+    } else {
+        fc = fat32_sim_alloc_chain(f, 1U, 1U);
+    }
+    fat32_sim_add_entry_ex(f, dir_clus, lfn, sfn11, attr, nt_res, fc, (uint32_t)len, false, false);
+    return fc;
+}
+
+static size_t sim_make_pcm16_wav(uint8_t *out, uint16_t ch, uint32_t sr, uint32_t frames, int16_t amp) {
+    uint32_t dsz = frames * ch * 2U;
+    memcpy(out, "RIFF", 4U);
+    wr_le32_t(out + 4U, 36U + dsz);
+    memcpy(out + 8U, "WAVEfmt ", 8U);
+    wr_le32_t(out + 16U, 16U);
+    wr_le16_t(out + 20U, 1U);
+    wr_le16_t(out + 22U, ch);
+    wr_le32_t(out + 24U, sr);
+    wr_le32_t(out + 28U, sr * ch * 2U);
+    wr_le16_t(out + 32U, (uint16_t)(ch * 2U));
+    wr_le16_t(out + 34U, 16U);
+    memcpy(out + 36U, "data", 4U);
+    wr_le32_t(out + 40U, dsz);
+    int16_t *pcm = (int16_t *)(out + 44U);
+    for (uint32_t i = 0U; i < frames; i++) {
+        int16_t v = (int16_t)((double)amp * sin(2.0 * 3.141592653589793 * 440.0 * (double)i / (double)sr));
+        for (uint16_t c = 0U; c < ch; c++) {
+            pcm[i * ch + c] = v;
+        }
+    }
+    return 44U + dsz;
+}
+
+static size_t sim_make_ima_wav(uint8_t *out, uint16_t ch, uint32_t sr, uint32_t n_blocks) {
+    uint16_t blk_align = 512U;
+    uint16_t spb = (uint16_t)(1U + ((blk_align - 4U * ch) * 2U) / ch);
+    uint32_t dsz = n_blocks * blk_align;
+    memcpy(out, "RIFF", 4U);
+    wr_le32_t(out + 4U, 40U + dsz);
+    memcpy(out + 8U, "WAVEfmt ", 8U);
+    wr_le32_t(out + 16U, 20U);
+    wr_le16_t(out + 20U, 0x0011U);
+    wr_le16_t(out + 22U, ch);
+    wr_le32_t(out + 24U, sr);
+    wr_le32_t(out + 28U, (sr * blk_align) / spb);
+    wr_le16_t(out + 32U, blk_align);
+    wr_le16_t(out + 34U, 4U);
+    wr_le16_t(out + 36U, 2U);
+    wr_le16_t(out + 38U, spb);
+    memcpy(out + 40U, "data", 4U);
+    wr_le32_t(out + 44U, dsz);
+    for (uint32_t b = 0U; b < n_blocks; b++) {
+        uint8_t *blk = out + 48U + b * blk_align;
+        for (uint16_t c = 0U; c < ch; c++) {
+            wr_le16_t(blk + c * 4U, 0x2000U); /* initial pred 8192 */
+            blk[c * 4U + 2U] = 25U;           /* step_idx */
+            blk[c * 4U + 3U] = 0U;
+        }
+        memset(blk + ch * 4U, 0x3BU, blk_align - ch * 4U);
+    }
+    return 48U + dsz;
+}
+
+static size_t sim_make_qoa_file(uint8_t *out, uint8_t ch, uint32_t sr, uint32_t n_frames) {
+    uint16_t fs = 512U;
+    uint16_t slices = (uint16_t)((fs + 19U) / 20U); /* 26 */
+    uint16_t fz = (uint16_t)(8U + (uint16_t)ch * (16U + slices * 8U));
+    uint32_t total = n_frames * fs;
+    memcpy(out, "qoaf", 4U);
+    out[4] = (uint8_t)(total >> 24);
+    out[5] = (uint8_t)(total >> 16);
+    out[6] = (uint8_t)(total >> 8);
+    out[7] = (uint8_t)(total & 0xFFU);
+    size_t pos = 8U;
+    for (uint32_t f = 0U; f < n_frames; f++) {
+        uint8_t *fr = out + pos;
+        memset(fr, 0, fz);
+        fr[0] = ch;
+        fr[1] = (uint8_t)(sr >> 16);
+        fr[2] = (uint8_t)(sr >> 8);
+        fr[3] = (uint8_t)(sr & 0xFFU);
+        fr[4] = (uint8_t)(fs >> 8);
+        fr[5] = (uint8_t)(fs & 0xFFU);
+        fr[6] = (uint8_t)(fz >> 8);
+        fr[7] = (uint8_t)(fz & 0xFFU);
+        for (uint8_t c = 0U; c < ch; c++) {
+            uint8_t *lms = fr + 8U + c * 16U;
+            for (int k = 0; k < 4; k++) {
+                lms[k * 2] = 0x1FU; lms[k * 2 + 1] = 0x40U; /* 8000 */
+            }
+            lms[14] = 0x20U; lms[15] = 0x00U; /* 8192 */
+        }
+        pos += fz;
+    }
+    return pos;
+}
+
+static size_t sim_make_flac_file(uint8_t *out, uint8_t ch, uint32_t sr, uint16_t bs, uint32_t n_frames) {
+    memcpy(out, "fLaC", 4U);
+    out[4] = 0x80U; out[5] = 0x00U; out[6] = 0x00U; out[7] = 0x22U;
+    uint8_t *si = out + 8U;
+    memset(si, 0, 34U);
+    si[0] = (uint8_t)(bs >> 8); si[1] = (uint8_t)(bs & 0xFFU);
+    si[2] = (uint8_t)(bs >> 8); si[3] = (uint8_t)(bs & 0xFFU);
+    si[10] = (uint8_t)(sr >> 12);
+    si[11] = (uint8_t)((sr >> 4) & 0xFFU);
+    si[12] = (uint8_t)(((sr & 0x0FU) << 4) | (((ch - 1U) & 0x07U) << 1));
+    si[13] = (uint8_t)(15U << 4); /* 16-bit (bps-1 = 15) */
+    uint32_t tot = bs * n_frames;
+    si[14] = (uint8_t)(tot >> 24);
+    si[15] = (uint8_t)(tot >> 16);
+    si[16] = (uint8_t)(tot >> 8);
+    si[17] = (uint8_t)(tot & 0xFFU);
+
+    uint8_t bs_code = (bs == 512U) ? 9U : ((bs == 4608U) ? 5U : 8U);
+    size_t pos = 42U;
+    for (uint32_t f = 0U; f < n_frames; f++) {
+        size_t fstart = pos;
+        out[pos++] = 0xFFU;
+        out[pos++] = 0xF8U;
+        out[pos++] = (uint8_t)((bs_code << 4) | 0x0AU); /* 48 kHz */
+        out[pos++] = (uint8_t)(((ch - 1U) << 4) | (4U << 1)); /* 16-bit */
+        /* UTF-8 coded frame number (1 byte for 0..127, 2 bytes for 128..2047) */
+        if (f < 0x80U) {
+            out[pos++] = (uint8_t)f;
+        } else {
+            out[pos++] = (uint8_t)(0xC0U | (f >> 6));
+            out[pos++] = (uint8_t)(0x80U | (f & 0x3FU));
+        }
+        out[pos] = r1_flac_crc8(out + fstart, pos - fstart);
+        pos++;
+        for (uint8_t c = 0U; c < ch; c++) {
+            out[pos++] = 0x00U; /* CONSTANT subframe (0 << 7 | 0 << 1 | 0) */
+            int16_t v = (c == 0U) ? 8192 : -8192;
+            out[pos++] = (uint8_t)((uint16_t)v >> 8);
+            out[pos++] = (uint8_t)((uint16_t)v & 0xFFU);
+        }
+        uint16_t crc16 = r1_flac_crc16(out + fstart, pos - fstart);
+        out[pos++] = (uint8_t)(crc16 >> 8);
+        out[pos++] = (uint8_t)(crc16 & 0xFFU);
+    }
+    return pos;
+}
+
+typedef struct {
+    const uint8_t *img;
+    uint32_t       total_blocks;
+    uint32_t       data_lba;
+    bool           track_reads;
+    uint32_t       fat_reads_during_audio;
+    uint32_t       total_reads_during_audio;
+} fat32_spy_ctx_t;
+
+static bool fat32_spy_read_cb(uint32_t lba_512, uint32_t count, void *dst, void *ctx_v) {
+    fat32_spy_ctx_t *ctx = (fat32_spy_ctx_t *)ctx_v;
+    if (!ctx || !ctx->img || lba_512 >= ctx->total_blocks || count > (ctx->total_blocks - lba_512)) {
+        return false;
+    }
+    if (ctx->track_reads) {
+        ctx->total_reads_during_audio += count;
+        if (lba_512 < ctx->data_lba) {
+            ctx->fat_reads_during_audio += count;
+        }
+    }
+    memcpy(dst, ctx->img + (size_t)lba_512 * 512U, (size_t)count * 512U);
+    return true;
+}
+
+static void test_mkfs_fat32_and_album_preservation(void) {
+    printf("Testing mkfs_fat32, adaptive cluster scaling, stale R1 wipe, and ALBUM_PRESENT preservation...\n");
     uint8_t *staging = calloc(1U, 16384U);
-    uint8_t rsp[64];
-    ASSERT_TRUE(sb != NULL && staging != NULL, "Alloc R1TX buffers");
+    ASSERT_TRUE(staging != NULL, "Alloc 16 KB staging");
 
-    memcpy(sb->hdr.magic, R1_SUPERBLOCK_MAGIC_STR, R1_SUPERBLOCK_MAGIC_LEN);
-    sb->hdr.version = R1_SUPERBLOCK_VERSION;
-    sb->hdr.flags = R1_SB_FLAG_HAS_STOCK_SECTOR0;
-    sb->hdr.seq_gen = 1U;
-    sb->hdr.data_base_lba512 = 16U * 16U;
-    sb->hdr.data_next_lba512 = 16U * 16U;
-    sb->hdr.num_songs = 0U;
-    sb->hdr.crc32_ieee = r1_superblock_compute_crc((const uint8_t *)sb);
+    /* 1. ALBUM_PRESENT preservation: Virtual RO rejects WRITE(10) and msc_probe_fat32_volume returns false */
+    {
+        uint8_t *stk_img = calloc(64U, 512U);
+        ASSERT_TRUE(stk_img != NULL, "Alloc small stock preservation buffer");
+        memcpy(stk_img, "ALBUM_PRESENT", 13U);
+        hal_emmc_host_set_rw_backing(stk_img, 64U * 512U);
+        uint8_t scratch[512];
+        ASSERT_TRUE(!msc_probe_fat32_volume(scratch), "ALBUM_PRESENT is NOT misidentified as FAT32");
 
-    r1tx_state_t st;
-    r1tx_init(&st, staging, 16384U);
+        msc_scsi_t scsi;
+        msc_scsi_init(&scsi, staging, 16384U, true, "0123456789ABCDEF");
+        uint8_t cbw[MSC_CBW_LEN] = {
+            0x55,0x53,0x42,0x43, 1,0,0,0, 0x00,0x02,0x00,0x00, 0x00, 0, 10,
+            0x2A, 0, 0,0,0,0, 0, 0,1, 0
+        };
+        msc_scsi_handle_cbw(&scsi, cbw, sizeof(cbw), 100U);
+        ASSERT_TRUE(scsi.phase == MSC_PHASE_STALL_OUT && scsi.sense_key == 0x07U && scsi.asc == 0x27U,
+                    "Virtual RO blocks host WRITE(10) with DATA PROTECT");
+        ASSERT_TRUE(memcmp(stk_img, "ALBUM_PRESENT", 13U) == 0,
+                    "ALBUM_PRESENT Sector 0 preserved untouched");
+        free(stk_img);
+    }
 
-    /* 1. Preserve flag (0x01) MUST keep Sector 0 "ALBUM_PRESENT" intact
-     *    (also pass staging as req_payload to mirror hal_usbd_transfer_run() aliasing). */
-    memcpy(staging, sb, R1_SUPERBLOCK_BYTES);
-    r1tx_frame_hdr_t hdr = {
-        .magic = R1TX_MAGIC_U16,
-        .cmd = R1TX_CMD_WRITE_SUPERBLOCK,
-        .flags = 0x01U,
-        .payload_len = R1_SUPERBLOCK_BYTES,
-        .crc32_ieee = r1_crc32_ieee(staging, R1_SUPERBLOCK_BYTES)
-    };
-    size_t rlen = r1tx_handle_command(&st, &hdr, staging, rsp, sizeof(rsp));
-    ASSERT_TRUE(rlen >= R1TX_HDR_BYTES && rsp[2] == R1TX_STATUS_OK, "Preserve superblock commit OK");
-    ASSERT_TRUE(memcmp(img, "ALBUM_PRESENT", 13U) == 0, "Preserve keeps Sector 0 intact");
+    /* 2. Reject < 34 MB images cleanly */
+    {
+        uint8_t *tiny = calloc(65536U, 512U);
+        ASSERT_TRUE(tiny != NULL, "Alloc 32 MB tiny image");
+        hal_emmc_host_set_rw_backing(tiny, 65536U * 512U);
+        ASSERT_TRUE(!mkfs_fat32(staging, 16384U), "mkfs_fat32 fails cleanly on < 34 MB image");
+        free(tiny);
+    }
 
-    /* 2. Wipe flag (0x00) MUST invalidate Sector 0 so ghost factory tracks never mount */
-    sb->hdr.flags = R1_SB_FLAG_WIPED_STOCK;
-    sb->hdr.seq_gen = 2U;
-    sb->hdr.data_base_lba512 = R1_DATA_BASE_WIPED_LBA;
-    sb->hdr.data_next_lba512 = R1_DATA_BASE_WIPED_LBA;
-    sb->hdr.crc32_ieee = 0U;
-    sb->hdr.crc32_ieee = r1_superblock_compute_crc((const uint8_t *)sb);
-    memcpy(staging, sb, R1_SUPERBLOCK_BYTES);
-    hdr.flags = 0x00U;
-    hdr.crc32_ieee = r1_crc32_ieee(staging, R1_SUPERBLOCK_BYTES);
-    rlen = r1tx_handle_command(&st, &hdr, staging, rsp, sizeof(rsp));
-    ASSERT_TRUE(rlen >= R1TX_HDR_BYTES && rsp[2] == R1TX_STATUS_OK, "Wipe superblock commit OK");
-    ASSERT_TRUE(memcmp(img, "ALBUM_PRESENT", 13U) != 0 && img[0] == 0U,
-                "Wipe invalidates Sector 0 ALBUM_PRESENT header");
+    /* 3. Adaptive cluster scaling on < 2.1 GB image (140,000 blocks ~ 70 MB) */
+    {
+        const uint32_t sm_blocks = 140000U;
+        uint8_t *sm = calloc(sm_blocks, 512U);
+        ASSERT_TRUE(sm != NULL, "Alloc 70 MB test image");
+        hal_emmc_host_set_rw_backing(sm, (size_t)sm_blocks * 512U);
+        hal_emmc_host_reset_write_stats();
+        ASSERT_TRUE(mkfs_fat32(staging, 16384U), "mkfs_fat32 succeeds on 70 MB image");
+        ASSERT_TRUE(!hal_emmc_host_write_cache_enabled(), "Write cache disabled on exit");
+        const uint8_t *vbr = &sm[2048U * 512U];
+        uint8_t spc = vbr[13];
+        uint32_t fsz = rd_le32_t(&vbr[36]);
+        uint32_t part_secs = rd_le32_t(&vbr[32]);
+        uint32_t clusters = (part_secs - 32U - 2U * fsz) / (uint32_t)spc;
+        ASSERT_TRUE(spc < 64U && clusters >= 65525U,
+                    "Small < 2.1 GB image scales SecPerClus so CountOfClusters >= 65525");
+        free(sm);
+    }
+
+    /* 4. Full 4 GB production-geometry mkfs_fat32 (>= 4,260,000 blocks): 32 KB clusters, 2 FATs,
+     *    FSInfo 0xAA550000 + FSI_Nxt_Free=5, /tracks/ & /stems/, stale SP1R1IDX zeroed */
+    {
+        const uint32_t total_blks = (uint32_t)(R1_SUPERBLOCK_BACKUP_LBA + R1_SUPERBLOCK_BLOCKS_512 + 16U);
+        uint8_t *big = calloc(total_blks, 512U);
+        ASSERT_TRUE(big != NULL, "Alloc sparse 4 GB eMMC test image");
+        memcpy(&big[R1_SUPERBLOCK_PRIMARY_LBA * 512U], "SP1R1IDX", 8U);
+        memcpy(&big[R1_SUPERBLOCK_BACKUP_LBA * 512U], "SP1R1IDX", 8U);
+        hal_emmc_host_set_rw_backing(big, (size_t)total_blks * 512U);
+        hal_emmc_host_reset_write_stats();
+
+        ASSERT_TRUE(mkfs_fat32(staging, 16384U), "mkfs_fat32 succeeds on 4 GB eMMC image");
+        ASSERT_TRUE(!hal_emmc_host_write_cache_enabled(), "hal_emmc_host_write_cache_enabled() == false on exit");
+        ASSERT_TRUE(hal_emmc_host_flush_count() >= 1U, "mkfs_fat32 flushes cache on exit");
+
+        /* MBR checks */
+        ASSERT_TRUE(big[510] == 0x55U && big[511] == 0xAAU &&
+                    big[446U + 4U] == 0x0CU &&
+                    rd_le32_t(&big[446U + 8U]) == 2048U &&
+                    rd_le32_t(&big[446U + 12U]) == total_blks - 2048U,
+                    "MBR has 0x55AA, LBA 2048, type 0x0C, full partition size");
+
+        /* BPB + Backup BPB checks */
+        const uint8_t *bpb = &big[2048U * 512U];
+        const uint8_t *bk  = &big[2054U * 512U];
+        ASSERT_TRUE(memcmp(bpb, bk, 512U) == 0, "Backup BPB at 2054 matches Primary BPB");
+        ASSERT_TRUE(rd_le16_t(&bpb[11]) == 512U && bpb[13] == 64U &&
+                    rd_le16_t(&bpb[14]) == 32U && bpb[16] == 2U &&
+                    memcmp(&bpb[71], "DUBSPECIAL ", 11U) == 0 &&
+                    memcmp(&bpb[82], "FAT32   ", 8U) == 0 &&
+                    bpb[510] == 0x55U && bpb[511] == 0xAAU,
+                    "BPB: 512 B, 32 KB clusters (spc=64), 2 FATs, DUBSPECIAL, FAT32");
+
+        /* FSInfo + Backup FSInfo */
+        const uint8_t *fsi = &big[2049U * 512U];
+        const uint8_t *fsibk = &big[2055U * 512U];
+        ASSERT_TRUE(memcmp(fsi, fsibk, 512U) == 0 &&
+                    rd_le32_t(&fsi[0]) == 0x41615252UL &&
+                    rd_le32_t(&fsi[484]) == 0x61417272UL &&
+                    rd_le32_t(&fsi[492]) == 5U &&
+                    rd_le32_t(&fsi[508]) == 0xAA550000UL,
+                    "FSInfo: 0xAA550000 trailing sig and FSI_Nxt_Free == 5");
+
+        /* FAT clusters 0..4 & Root Dir /tracks/ + /stems/ */
+        uint32_t fsz32 = rd_le32_t(&bpb[36]);
+        uint32_t fat1 = 2048U + 32U;
+        uint32_t data = fat1 + 2U * fsz32;
+        ASSERT_TRUE(rd_le32_t(&big[fat1 * 512U + 8U]) == 0x0FFFFFFFUL &&
+                    rd_le32_t(&big[fat1 * 512U + 12U]) == 0x0FFFFFFFUL &&
+                    rd_le32_t(&big[fat1 * 512U + 16U]) == 0x0FFFFFFFUL,
+                    "FAT1 allocates clusters 2 (/), 3 (/tracks/), 4 (/stems/)");
+        const uint8_t *root = &big[data * 512U];
+        ASSERT_TRUE(memcmp(&root[0],  "DUBSPECIAL ", 11U) == 0 &&
+                    memcmp(&root[32], "TRACKS     ", 11U) == 0 &&
+                    memcmp(&root[64], "STEMS      ", 11U) == 0,
+                    "Root Dir has DUBSPECIAL label + /tracks/ + /stems/");
+
+        /* Stale SP1R1IDX zeroed */
+        ASSERT_TRUE(big[R1_SUPERBLOCK_PRIMARY_LBA * 512U] == 0U &&
+                    big[R1_SUPERBLOCK_BACKUP_LBA * 512U] == 0U,
+                    "Stale SP1R1IDX primary and backup superblocks zeroed");
+
+        uint8_t probe512[512];
+        ASSERT_TRUE(msc_probe_fat32_volume(probe512), "msc_probe_fat32_volume detects formatted FAT32");
+
+        emmc_stream_deck_t *deck = calloc(1U, sizeof(*deck));
+        ASSERT_TRUE(deck != NULL, "Alloc deck");
+        emmc_stream_deck_init(deck);
+        ASSERT_TRUE(emmc_stream_deck_reload_album(deck) &&
+                    emmc_album_is_fat32(&deck->album) &&
+                    deck->album.num_songs == 0U,
+                    "Empty formatted FAT32 mounts cleanly with 0 songs");
+
+        /* Seed a valid SP1R1IDX superblock at 0x75F000 while FAT32 is present -> Priority 2 FAT32 wins */
+        sp1_r1_superblock_t *r1sb = calloc(1U, sizeof(*r1sb));
+        ASSERT_TRUE(r1sb != NULL, "Alloc R1 superblock for priority check");
+        memcpy(r1sb->hdr.magic, R1_SUPERBLOCK_MAGIC_STR, R1_SUPERBLOCK_MAGIC_LEN);
+        r1sb->hdr.version = R1_SUPERBLOCK_VERSION;
+        r1sb->hdr.seq_gen = 1U;
+        r1sb->hdr.num_songs = 1U;
+        r1sb->songs[0].codec = R1_CODEC_WAV;
+        r1sb->songs[0].stream_count = 1U;
+        r1sb->songs[0].stream_lba512[0] = 5000U;
+        r1sb->songs[0].stream_bytes[0] = 1024U;
+        r1sb->hdr.crc32_ieee = r1_superblock_compute_crc((const uint8_t *)r1sb);
+        memcpy(&big[R1_SUPERBLOCK_PRIMARY_LBA * 512U], r1sb, R1_SUPERBLOCK_BYTES);
+        ASSERT_TRUE(emmc_stream_deck_reload_album(deck) &&
+                    emmc_album_is_fat32(&deck->album) &&
+                    !emmc_album_has_r1(&deck->album) &&
+                    deck->album.num_songs == 0U,
+                    "Priority 2 FAT32 beats Priority 3 SP1R1IDX");
+        free(r1sb);
+        free(deck);
+        free(big);
+    }
 
     hal_emmc_host_set_rw_backing(NULL, 0U);
-    free(staging); free(sb); free(img);
+    free(staging);
+}
+
+static void test_fat32_reader_and_stream_deck(void) {
+    printf("Testing emmc_fat32_reader + emmc_stream_deck (LFN, ._* AppleDouble, 4-codec fragmented playback, >1532 guard)...\n");
+
+    emmc_stream_deck_t *deck = calloc(1U, sizeof(*deck));
+    ASSERT_TRUE(deck != NULL, "Alloc emmc_stream_deck_t");
+    ASSERT_TRUE(sizeof(emmc_deck_arena_t) == 65536U, "Arena fixed at 65,536 B");
+    ASSERT_TRUE(sizeof(emmc_fat32_ext_table_t) == 12288U, "Extent table fixed at 12,288 B");
+
+    /* 1. Superfloppy FAT32 + root_clus >= 65536 + SP1F > FAT32 priority */
+    {
+        const uint32_t blks = 300000U; /* ~150 MB */
+        uint8_t *img = calloc(blks, 512U);
+        uint8_t *wav_buf = calloc(1U, 16384U);
+        ASSERT_TRUE(img && wav_buf, "Alloc superfloppy test buffers");
+
+        fat32_sim_t f;
+        fat32_sim_init(&f, img, blks, true, 4U, 70000U); /* superfloppy, root_clus=70000 >= 65536 */
+        size_t wlen = sim_make_pcm16_wav(wav_buf, 2U, 48000U, 1024U, 12000);
+        fat32_sim_add_file(&f, 70000U, "Superfloppy - Root65k.wav", NULL, 0x20U, 0x00U, wav_buf, wlen, 1U);
+
+        hal_emmc_host_set_backing(img, (size_t)blks * 512U);
+        emmc_stream_deck_init(deck);
+        ASSERT_TRUE(emmc_stream_deck_reload_album(deck) &&
+                    emmc_album_is_fat32(&deck->album) &&
+                    deck->album.num_songs == 1U,
+                    "Superfloppy FAT32 with root_clus >= 65536 mounts cleanly");
+        ASSERT_TRUE(strcmp(deck->album.active_meta.artist, "Superfloppy") == 0 &&
+                    strcmp(deck->album.active_meta.title, "Root65k") == 0,
+                    "O(1) active_meta parses Artist/Title on superfloppy");
+
+        /* Priority 1 (SP1F) beats Priority 2 (FAT32) if LBA 0 has SP1F magic */
+        uint32_t sp1f_magic = SP1F_MAGIC_U32, sp1f_ver = 3U;
+        memcpy(&img[0], &sp1f_magic, 4U);
+        memcpy(&img[4], &sp1f_ver, 4U);
+        uint8_t *sp1f_ent = &img[512U + 32U];
+        strcpy((char *)sp1f_ent, "SP1F Priority");
+        uint32_t bstart = 16U, bcnt = 17U;
+        memcpy(sp1f_ent + 24, &bstart, 4U);
+        memcpy(sp1f_ent + 28, &bcnt, 4U);
+        ASSERT_TRUE(emmc_stream_deck_reload_album(deck) && emmc_album_is_sp1f(&deck->album),
+                    "Priority 1 SP1F beats FAT32");
+
+        free(wav_buf);
+        free(img);
+    }
+
+    /* 2. Full MBR FAT32 integration:
+     *    - Priority FAT32 > Stock+R1TX (seed SP1R1IDX, confirm ignored)
+     *    - >63 B LFN, UTF-8 codepoint-safe 27 B truncation, orphan/corrupt LFN non-bleed
+     *    - ._* AppleDouble 4 KB, .Spotlight-V100, .Trashes, .DS_Store, HIDDEN|SYSTEM, 0-byte, ch>2 rejected
+     *    - /stems/: 4 valid + 4 ._* accepted; 3 stems / 5 stems / mixed codecs / Profile-B FLAC rejected
+     *    - Fragmented multi-extent playback across all 4 codecs (WAV, IMA, QOA, FLAC) in M1 & M2, 0 FAT reads
+     *    - /playlist.json overrides + Feature Page 4 (0x57) + malformed / >16 KB fallback
+     *    - >1,532 extent overflow fails closed */
+    {
+        const uint32_t total_blks = 262144U; /* 128 MB, spc=4 (2 KB clusters) */
+        uint8_t *img = calloc(total_blks, 512U);
+        uint8_t *abuf = calloc(1U, 65536U);
+        ASSERT_TRUE(img && abuf, "Alloc FAT32 full suite image");
+
+        fat32_sim_t f;
+        fat32_sim_init(&f, img, total_blks, false, 4U, 2U);
+        f.next_free_clus = 5U;
+        fat32_sim_set_fat(&f, 3U, 0x0FFFFFFFUL);
+        fat32_sim_set_fat(&f, 4U, 0x0FFFFFFFUL);
+        fat32_sim_add_entry_ex(&f, 2U, NULL, "TRACKS     ", 0x10U, 0x00U, 3U, 0U, false, false);
+        fat32_sim_add_entry_ex(&f, 2U, NULL, "STEMS      ", 0x10U, 0x00U, 4U, 0U, false, false);
+
+        uint8_t apple_double[4096];
+        memset(apple_double, 0, sizeof(apple_double));
+        apple_double[0] = 0x00U; apple_double[1] = 0x05U; apple_double[2] = 0x16U; apple_double[3] = 0x07U;
+
+        /* Junk entries */
+        (void)fat32_sim_mkdir(&f, 2U, ".Spotlight-V100", ".SPOTL~1   ");
+        (void)fat32_sim_mkdir(&f, 2U, ".Trashes", ".TRASH~1   ");
+        fat32_sim_add_file(&f, 2U, ".DS_Store", ".DS_ST~1   ", 0x22U, 0x00U, apple_double, 4096U, 1U);
+        fat32_sim_add_file(&f, 3U, "._01_AppleDouble.qoa", "._01_A~1QOA", 0x20U, 0x00U, apple_double, 4096U, 1U);
+
+        size_t w2len = sim_make_pcm16_wav(abuf, 2U, 48000U, 2048U, 14000); /* 8236 B -> 5 clusters */
+        fat32_sim_add_file(&f, 3U, "00_Zero.wav", NULL, 0x20U, 0x00U, abuf, 0U, 1U);
+        fat32_sim_add_file(&f, 3U, "00_Hidden.wav", NULL, 0x22U, 0x00U, abuf, w2len, 1U);
+        fat32_sim_add_file(&f, 3U, "00_Sys.wav", NULL, 0x24U, 0x00U, abuf, w2len, 1U);
+        size_t w4len = sim_make_pcm16_wav(abuf, 4U, 48000U, 512U, 10000);
+        fat32_sim_add_file(&f, 3U, "00_Quad.wav", NULL, 0x20U, 0x00U, abuf, w4len, 1U);
+        size_t f4len = sim_make_flac_file(abuf, 4U, 48000U, 512U, 2U);
+        fat32_sim_add_file(&f, 3U, "00_Quad.flac", NULL, 0x20U, 0x00U, abuf, f4len, 1U);
+
+        /* Orphan LFN + corrupt LFN checksum on valid SFN file */
+        fat32_sim_add_entry_ex(&f, 3U, "OrphanBleedTest.wav", "ORPHAN~1WAV", 0x20U, 0x00U, 99U, 100U, false, true);
+        uint32_t sfn_fc = fat32_sim_alloc_chain(&f, 5U, 1U);
+        fat32_sim_write_chain(&f, sfn_fc, abuf, w2len);
+        /* Wait: abuf currently holds f4len! Rewrite w2len into abuf first */
+        w2len = sim_make_pcm16_wav(abuf, 2U, 48000U, 2048U, 14000);
+        fat32_sim_write_chain(&f, sfn_fc, abuf, w2len);
+        fat32_sim_add_entry_ex(&f, 3U, "CorruptLFNShouldNotBleed.wav", "01_SFN  WAV", 0x20U, 0x18U,
+                               sfn_fc, (uint32_t)w2len, true, false);
+
+        /* Song 1: Fragmented WAV (stride=2 -> 5 separate extents!) with >63 B LFN */
+        fat32_sim_add_file(&f, 3U,
+                           "02_Lee Scratch Perry & The Upsetters Extended Artist Name - Blackboard Jungle Dubplate Mix.wav",
+                           NULL, 0x20U, 0x00U, abuf, w2len, 2U);
+
+        /* Song 2: Fragmented IMA-ADPCM (stride=2) with multi-byte UTF-8 truncation test */
+        size_t ilen = sim_make_ima_wav(abuf, 2U, 48000U, 12U); /* ~6192 B -> 4 extents */
+        fat32_sim_add_file(&f, 3U,
+                           "03_日本語アーティスト名あいうえおかき - テスト曲名さしすせそたちつてと.ima.wav",
+                           NULL, 0x20U, 0x00U, abuf, ilen, 2U);
+
+        /* Song 3: Fragmented QOA (stride=2) */
+        size_t qlen = sim_make_qoa_file(abuf, 2U, 48000U, 12U); /* ~5480 B -> 3 extents */
+        fat32_sim_add_file(&f, 3U, "04_King Tubby - Fragmented QOA.qoa", NULL, 0x20U, 0x00U, abuf, qlen, 2U);
+
+        /* Song 4: Fragmented FLAC Profile B (bs=4608, 400 frames = ~6014 B -> 3 extents!) */
+        size_t flen_b = sim_make_flac_file(abuf, 2U, 48000U, 4608U, 400U);
+        fat32_sim_add_file(&f, 3U, "05_Scientist - Profile B FLAC.flac", NULL, 0x20U, 0x00U, abuf, flen_b, 2U);
+
+        /* /stems/: Valid 4-stem QOA + 4 ._* AppleDouble files */
+        uint32_t st_ok_qoa = fat32_sim_mkdir(&f, 4U, "06_Tubby - Stems QOA", NULL);
+        size_t q4len = sim_make_qoa_file(abuf, 2U, 48000U, 12U);
+        fat32_sim_add_file(&f, st_ok_qoa, "1_Drums.qoa", NULL, 0x20U, 0x00U, abuf, q4len, 2U);
+        fat32_sim_add_file(&f, st_ok_qoa, "2_Bass.qoa", NULL, 0x20U, 0x00U, abuf, q4len, 2U);
+        fat32_sim_add_file(&f, st_ok_qoa, "3_Melody.qoa", NULL, 0x20U, 0x00U, abuf, q4len, 2U);
+        fat32_sim_add_file(&f, st_ok_qoa, "4_Vox.qoa", NULL, 0x20U, 0x00U, abuf, q4len, 2U);
+        fat32_sim_add_file(&f, st_ok_qoa, "._1_Drums.qoa", "._1_DR~1QOA", 0x20U, 0x00U, apple_double, 4096U, 1U);
+        fat32_sim_add_file(&f, st_ok_qoa, "._2_Bass.qoa", "._2_BA~1QOA", 0x20U, 0x00U, apple_double, 4096U, 1U);
+        fat32_sim_add_file(&f, st_ok_qoa, "._3_Melody.qoa", "._3_ME~1QOA", 0x20U, 0x00U, apple_double, 4096U, 1U);
+        fat32_sim_add_file(&f, st_ok_qoa, "._4_Vox.qoa", "._4_VO~1QOA", 0x20U, 0x00U, apple_double, 4096U, 1U);
+
+        /* /stems/: Valid 4-stem FLAC Profile A (bs=512, 400 frames = ~6014 B -> 3 extents!) */
+        uint32_t st_ok_flac = fat32_sim_mkdir(&f, 4U, "07_Stems FLAC ProfA", NULL);
+        size_t flen_a = sim_make_flac_file(abuf, 2U, 48000U, 512U, 400U);
+        fat32_sim_add_file(&f, st_ok_flac, "1_Drums.flac", NULL, 0x20U, 0x00U, abuf, flen_a, 2U);
+        fat32_sim_add_file(&f, st_ok_flac, "2_Bass.flac", NULL, 0x20U, 0x00U, abuf, flen_a, 2U);
+        fat32_sim_add_file(&f, st_ok_flac, "3_Melody.flac", NULL, 0x20U, 0x00U, abuf, flen_a, 2U);
+        fat32_sim_add_file(&f, st_ok_flac, "4_Vox.flac", NULL, 0x20U, 0x00U, abuf, flen_a, 2U);
+
+        /* /stems/: Valid 4-stem WAV & IMA-ADPCM */
+        uint32_t st_ok_wav = fat32_sim_mkdir(&f, 4U, "08_Stems WAV", NULL);
+        fat32_sim_add_file(&f, st_ok_wav, "1.wav", NULL, 0x20U, 0x00U, abuf,
+                           sim_make_pcm16_wav(abuf, 2U, 48000U, 2048U, 10000), 2U);
+        fat32_sim_add_file(&f, st_ok_wav, "2.wav", NULL, 0x20U, 0x00U, abuf, w2len, 2U);
+        fat32_sim_add_file(&f, st_ok_wav, "3.wav", NULL, 0x20U, 0x00U, abuf, w2len, 2U);
+        fat32_sim_add_file(&f, st_ok_wav, "4.wav", NULL, 0x20U, 0x00U, abuf, w2len, 2U);
+
+        uint32_t st_ok_ima = fat32_sim_mkdir(&f, 4U, "09_Stems IMA", NULL);
+        ilen = sim_make_ima_wav(abuf, 2U, 48000U, 12U);
+        fat32_sim_add_file(&f, st_ok_ima, "1.ima.wav", NULL, 0x20U, 0x00U, abuf, ilen, 2U);
+        fat32_sim_add_file(&f, st_ok_ima, "2.ima.wav", NULL, 0x20U, 0x00U, abuf, ilen, 2U);
+        fat32_sim_add_file(&f, st_ok_ima, "3.ima.wav", NULL, 0x20U, 0x00U, abuf, ilen, 2U);
+        fat32_sim_add_file(&f, st_ok_ima, "4.ima.wav", NULL, 0x20U, 0x00U, abuf, ilen, 2U);
+
+        /* /stems/ invalid folders: 3 stems, 5 stems, mixed codecs, Profile B FLAC */
+        uint32_t st_3 = fat32_sim_mkdir(&f, 4U, "Bad_3Stems", NULL);
+        fat32_sim_add_file(&f, st_3, "1.qoa", NULL, 0x20U, 0x00U, abuf, q4len, 1U);
+        /* Wait: abuf had ilen! Use sim_make_qoa_file again */
+        q4len = sim_make_qoa_file(abuf, 2U, 48000U, 8U);
+        uint32_t st_3_real = fat32_sim_mkdir(&f, 4U, "Bad_3StemsQoa", NULL);
+        fat32_sim_add_file(&f, st_3_real, "1.qoa", NULL, 0x20U, 0x00U, abuf, q4len, 1U);
+        fat32_sim_add_file(&f, st_3_real, "2.qoa", NULL, 0x20U, 0x00U, abuf, q4len, 1U);
+        fat32_sim_add_file(&f, st_3_real, "3.qoa", NULL, 0x20U, 0x00U, abuf, q4len, 1U);
+
+        uint32_t st_5 = fat32_sim_mkdir(&f, 4U, "Bad_5StemsQoa", NULL);
+        for (int k = 1; k <= 5; k++) {
+            char nm[16] = { (char)('0' + k), '.','q','o','a','\0' };
+            fat32_sim_add_file(&f, st_5, nm, NULL, 0x20U, 0x00U, abuf, q4len, 1U);
+        }
+
+        uint32_t st_mix = fat32_sim_mkdir(&f, 4U, "Bad_MixedCodecs", NULL);
+        fat32_sim_add_file(&f, st_mix, "1.qoa", NULL, 0x20U, 0x00U, abuf, q4len, 1U);
+        fat32_sim_add_file(&f, st_mix, "2.qoa", NULL, 0x20U, 0x00U, abuf, q4len, 1U);
+        w2len = sim_make_pcm16_wav(abuf, 2U, 48000U, 1024U, 10000);
+        fat32_sim_add_file(&f, st_mix, "3.wav", NULL, 0x20U, 0x00U, abuf, w2len, 1U);
+        fat32_sim_add_file(&f, st_mix, "4.wav", NULL, 0x20U, 0x00U, abuf, w2len, 1U);
+
+        uint32_t st_profb = fat32_sim_mkdir(&f, 4U, "Bad_ProfBFlac", NULL);
+        flen_b = sim_make_flac_file(abuf, 2U, 48000U, 4608U, 1U);
+        for (int k = 1; k <= 4; k++) {
+            char nm[16] = { (char)('0' + k), '.','f','l','a','c','\0' };
+            fat32_sim_add_file(&f, st_profb, nm, NULL, 0x20U, 0x00U, abuf, flen_b, 1U);
+        }
+
+        /* /playlist.json: reorder QOA first, override artist/title/bpm, ignore missing path */
+        static const char pl_good[] =
+            "{\"tracks\":["
+            "{\"path\":\"tracks/DoesNotExist.wav\",\"title\":\"Ghost\"},"
+            "{\"path\":\"tracks/04_King Tubby - Fragmented QOA.qoa\",\"artist\":\"Tubby Master\",\"title\":\"Playlist First\",\"bpm\":135.5},"
+            "{\"path\":\"stems/06_Tubby - Stems QOA\",\"artist\":\"Stem King\",\"title\":\"Stem Override\",\"bpm\":128}"
+            "]}";
+        uint32_t pl_fc = fat32_sim_add_file(&f, 2U, "playlist.json", "PLAYLI~1JSO", 0x20U, 0x00U,
+                                            (const uint8_t *)pl_good, sizeof(pl_good) - 1U, 1U);
+        (void)pl_fc;
+
+        fat32_spy_ctx_t spy = { .img = img, .total_blocks = total_blks, .data_lba = f.data_lba, .track_reads = false };
+        hal_emmc_host_set_read_cb(fat32_spy_read_cb, &spy, total_blks);
+
+        /* Mode 1 (stem_only = false): expects 5 stereo + 4 stem = 9 valid songs */
+        emmc_stream_deck_init(deck);
+        emmc_stream_deck_set_stem_only(deck, false);
+        ASSERT_TRUE(emmc_stream_deck_reload_album(deck) &&
+                    emmc_album_is_valid(&deck->album) &&
+                    emmc_album_is_fat32(&deck->album) &&
+                    !emmc_album_has_r1(&deck->album) &&
+                    deck->album.num_songs == 9U,
+                    "Mode 1 mounts exactly 9 valid FAT32 tracks (rejecting ._* / hidden / 0B / ch>2 / bad stems)");
+
+        /* Song 0 is playlist-promoted QOA track with overrides & Feature Page 4 metadata */
+        ASSERT_TRUE(strcmp(deck->album.active_meta.artist, "Tubby Master") == 0 &&
+                    strcmp(deck->album.active_meta.title, "Playlist First") == 0 &&
+                    deck->album.active_meta.bpm_x100 == 13550U,
+                    "Song 0 uses /playlist.json override (artist, title, bpm_x100=13550)");
+
+        /* Feature Page 4 (0x57) sp1_track_info_pkt_t population check */
+        {
+            sp1_track_info_pkt_t p4;
+            memset(&p4, 0, sizeof(p4));
+            p4.magic_ver = SP1_TRACK_INFO_MAGIC_VER;
+            p4.sub_page = 0U;
+            p4.song_idx = (uint8_t)deck->song_idx;
+            p4.song_count = deck->album.num_songs;
+            p4.payload.meta.codec = deck->album.active_meta.codec;
+            p4.payload.meta.stream_count = deck->album.active_meta.stream_count;
+            p4.payload.meta.sample_rate = deck->album.active_meta.sample_rate;
+            p4.payload.meta.duration_ms = deck->album.active_meta.duration_ms;
+            p4.payload.meta.bpm_x100 = deck->album.active_meta.bpm_x100;
+            sp1_live_state_set_feature_page(SP1_FEATURE_PAGE_TRACK, (const uint8_t *)&p4);
+            uint8_t feat[32];
+            sp1_live_state_get_feature(feat);
+            const sp1_track_info_pkt_t *rx = (const sp1_track_info_pkt_t *)feat;
+            ASSERT_TRUE(rx->magic_ver == SP1_TRACK_INFO_MAGIC_VER &&
+                        rx->payload.meta.codec == R1_CODEC_QOA &&
+                        rx->payload.meta.bpm_x100 == 13550U,
+                        "Feature Page 4 (0x57) reflects FAT32 active_meta");
+        }
+
+        /* Verify SFN-only file did NOT inherit orphan or corrupt-cksum LFN */
+        bool saw_sfn = false, saw_long = false, saw_utf8 = false;
+        for (uint32_t i = 0U; i < deck->album.num_songs; i++) {
+            emmc_stream_deck_select_song(deck, i, false);
+            const char *t = deck->album.active_meta.title;
+            const char *a = deck->album.active_meta.artist;
+            if (strcmp(t, "sfn") == 0) saw_sfn = true;
+            if (strstr(t, "Blackboard Jungle") != NULL &&
+                strncmp(a, "Lee Scratch Perry", 17U) == 0) {
+                saw_long = true;
+            }
+            if (strncmp(a, "日本語", 9U) == 0) {
+                /* Verify UTF-8 27-byte truncation landed cleanly on codepoint boundary */
+                size_t al = strlen(a);
+                size_t tl = strlen(t);
+                ASSERT_TRUE(al <= 27U && tl <= 27U, "UTF-8 artist/title <= 27 B");
+                /* Walk UTF-8 bytes to prove zero broken multi-byte tail */
+                bool valid_u8 = true;
+                for (size_t p = 0U; p < al; ) {
+                    uint8_t b = (uint8_t)a[p];
+                    size_t w = (b < 0x80U) ? 1U : ((b & 0xE0U) == 0xC0U ? 2U : ((b & 0xF0U) == 0xE0U ? 3U : 4U));
+                    if (p + w > al) { valid_u8 = false; break; }
+                    for (size_t k = 1U; k < w; k++) if (((uint8_t)a[p + k] & 0xC0U) != 0x80U) valid_u8 = false;
+                    p += w;
+                }
+                ASSERT_TRUE(valid_u8, "27 B UTF-8 truncation preserves valid codepoint boundary");
+                saw_utf8 = true;
+            }
+        }
+        ASSERT_TRUE(saw_sfn, "Corrupt/orphan LFN does not bleed; falls back cleanly to 01_sfn.wav");
+        ASSERT_TRUE(saw_long, ">63 B LFN decoded and split on ' - ' before 27 B truncation");
+        ASSERT_TRUE(saw_utf8, "Multi-byte UTF-8 LFN decoded & truncated cleanly");
+
+        /* Play all 9 fragmented songs in Mode 1 (read_unity + service_io) and assert 0 FAT reads across ring refills */
+        float ol[128], orr[128];
+        for (uint32_t i = 0U; i < deck->album.num_songs; i++) {
+            emmc_stream_deck_select_song(deck, i, true);
+            ASSERT_TRUE(deck->has_playable_song && deck->playing, "Fragmented FAT32 song playable");
+            spy.fat_reads_during_audio = 0U;
+            spy.total_reads_during_audio = 0U;
+            spy.track_reads = true;
+            float pk = 0.0f;
+            for (int b = 0; b < 64 || (b < 16384 && spy.total_reads_during_audio == 0U); b++) {
+                emmc_stream_deck_service_io(deck);
+                bool stv = emmc_stream_deck_read_unity(deck, ol, orr, 128U);
+                ASSERT_TRUE(!stv, "Mode 1 FAT32 read_unity does not starve");
+                for (int k = 0; k < 128; k++) {
+                    float a = fabsf(ol[k]);
+                    if (a > pk) pk = a;
+                }
+            }
+            spy.track_reads = false;
+            ASSERT_TRUE(spy.fat_reads_during_audio == 0U && spy.total_reads_during_audio > 0U,
+                        "Mode 1 FAT32 audio playback refills ring across extents with 0 FAT reads");
+            ASSERT_TRUE(pk > 0.01f, "Mode 1 FAT32 fragmented codec produces audible output");
+        }
+
+        /* Mode 2 (stem_only = true): mounts 4 stem tracks, plays all 4 codecs via read_stems_mix with 0 FAT reads */
+        emmc_stream_deck_set_stem_only(deck, true);
+        ASSERT_TRUE(emmc_stream_deck_reload_album(deck) && deck->album.num_songs == 4U,
+                    "Mode 2 FAT32 mounts only the 4 valid 4-stem tracks");
+        ASSERT_TRUE(strcmp(deck->album.active_meta.artist, "Stem King") == 0 &&
+                    strcmp(deck->album.active_meta.title, "Stem Override") == 0 &&
+                    deck->album.active_meta.bpm_x100 == 12800U,
+                    "4-stem track receives /playlist.json artist/title/bpm override");
+
+        float cv[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        const float tv[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        float ce[4] = { 0 }, te[4] = { 0 }, cr[4] = { 0 }, tr[4] = { 0 };
+        bool any_e = false, clk = false;
+        for (uint32_t i = 0U; i < deck->album.num_songs; i++) {
+            emmc_stream_deck_select_song(deck, i, true);
+            ASSERT_TRUE(deck->has_playable_song && deck->playing, "Mode 2 fragmented 4-stem track playable");
+            spy.fat_reads_during_audio = 0U;
+            spy.total_reads_during_audio = 0U;
+            spy.track_reads = true;
+            float pk = 0.0f;
+            for (int b = 0; b < 64 || (b < 16384 && spy.total_reads_during_audio == 0U); b++) {
+                emmc_stream_deck_service_io(deck);
+                bool stv = emmc_stream_deck_read_stems_mix(deck, 128U, cv, tv, ce, te, cr, tr,
+                                                          1.0f, true, ol, orr, NULL, NULL, &any_e, &clk);
+                ASSERT_TRUE(!stv, "Mode 2 FAT32 read_stems_mix does not starve");
+                for (int k = 0; k < 128; k++) {
+                    float a = fabsf(ol[k]);
+                    if (a > pk) pk = a;
+                }
+            }
+            spy.track_reads = false;
+            ASSERT_TRUE(spy.fat_reads_during_audio == 0U && spy.total_reads_during_audio > 0U && pk > 0.01f,
+                        "Mode 2 4-stem fragmented codec refills ring with 0 FAT reads and outputs real audio");
+        }
+
+        /* Corrupt /playlist.json fallback (overwrite in place with invalid JSON) */
+        const char bad_json[] = "{not valid json [[";
+        fat32_sim_write_chain(&f, pl_fc, (const uint8_t *)bad_json, sizeof(bad_json) - 1U);
+        emmc_stream_deck_set_stem_only(deck, false);
+        ASSERT_TRUE(emmc_stream_deck_reload_album(deck) && deck->album.num_songs == 9U,
+                    "Malformed /playlist.json falls back cleanly to natural directory sort");
+
+        /* > 16 KB /playlist.json fallback */
+        uint32_t big_pl_fc = fat32_sim_alloc_chain(&f, 10U, 1U); /* 20 KB */
+        memset(abuf, ' ', 20480U);
+        memcpy(abuf, "{\"tracks\":[]}", 13U);
+        fat32_sim_write_chain(&f, big_pl_fc, abuf, 20480U);
+        /* Point root dir playlist.json entry to big_pl_fc with size 20480 */
+        uint8_t *root_p = fat32_sim_clus_ptr(&f, 2U);
+        for (size_t e = 0U; e < 64U; e++) {
+            if (memcmp(&root_p[e * 32U], "PLAYLI~1JSO", 11U) == 0) {
+                wr_le16_t(&root_p[e * 32U + 20U], (uint16_t)(big_pl_fc >> 16));
+                wr_le16_t(&root_p[e * 32U + 26U], (uint16_t)(big_pl_fc & 0xFFFFU));
+                wr_le32_t(&root_p[e * 32U + 28U], 20480U);
+            }
+        }
+        ASSERT_TRUE(emmc_stream_deck_reload_album(deck) && deck->album.num_songs == 9U,
+                    "> 16 KB /playlist.json falls back cleanly");
+
+        /* > 1,532 extent overflow fails closed (has_playable_song = false, 0 OOB write) */
+        uint32_t frag_fc = fat32_sim_alloc_chain(&f, 1540U, 2U); /* 1,540 non-contiguous clusters! */
+        ASSERT_TRUE(frag_fc >= 2U, "Allocated 1,540 fragmented extents");
+        w2len = sim_make_pcm16_wav(abuf, 2U, 48000U, 1024U, 8000);
+        fat32_sim_write_chain(&f, frag_fc, abuf, w2len);
+        /* Add as a 10th track in /tracks/ with size = 1540 * 2048 */
+        fat32_sim_add_entry_ex(&f, 3U, "99_OverFrag1540.wav", NULL, 0x20U, 0x00U,
+                               frag_fc, 1540U * 2048U, false, false);
+        ASSERT_TRUE(emmc_stream_deck_reload_album(deck) && deck->album.num_songs == 10U,
+                    "Mount finds 99_OverFrag1540.wav");
+        emmc_stream_deck_select_song(deck, deck->album.num_songs - 1U, true);
+        ASSERT_TRUE(!deck->has_playable_song && !deck->playing,
+                    "> 1,532 extent overflow fails closed with has_playable_song = false");
+
+        free(abuf);
+        free(img);
+    }
+
+    /* 3. Multi-cluster directory (> 100 entries) + Cyclic FAT chain termination */
+    {
+        const uint32_t total_blks = 65536U; /* 32 MB, spc=1 (512 B clusters so dir spans many clusters!) */
+        uint8_t *img = calloc(total_blks, 512U);
+        uint8_t *wbuf = calloc(1U, 4096U);
+        ASSERT_TRUE(img && wbuf, "Alloc multi-cluster dir & cycle test image");
+        fat32_sim_t f;
+        fat32_sim_init(&f, img, total_blks, false, 1U, 2U);
+        f.next_free_clus = 5U;
+        fat32_sim_set_fat(&f, 3U, 0x0FFFFFFFUL);
+        fat32_sim_add_entry_ex(&f, 2U, NULL, "TRACKS     ", 0x10U, 0x00U, 3U, 0U, false, false);
+
+        size_t wlen = sim_make_pcm16_wav(wbuf, 2U, 48000U, 128U, 5000);
+        uint32_t shared_wav_fc = fat32_sim_alloc_chain(&f, 2U, 1U);
+        fat32_sim_write_chain(&f, shared_wav_fc, wbuf, wlen);
+
+        for (int i = 0; i < 105; i++) {
+            char lfn[48];
+            snprintf(lfn, sizeof(lfn), "Track_%03d_MultiClusterLongName.wav", i);
+            fat32_sim_add_entry_ex(&f, 3U, lfn, NULL, 0x20U, 0x00U, shared_wav_fc, (uint32_t)wlen, false, false);
+        }
+
+        /* Add a file with a non-contiguous cyclic FAT chain (cyc_a -> cyc_b -> cyc_a) exceeding 1532 extents */
+        uint32_t cyc_a = fat32_sim_alloc_chain(&f, 1U, 2U);
+        uint32_t cyc_b = fat32_sim_alloc_chain(&f, 1U, 2U); /* non-adjacent to cyc_a */
+        fat32_sim_write_chain(&f, cyc_a, wbuf, 512U);
+        fat32_sim_set_fat(&f, cyc_a, cyc_b);
+        fat32_sim_set_fat(&f, cyc_b, cyc_a); /* Cycle! */
+        fat32_sim_add_entry_ex(&f, 3U, "CyclicTrack.wav", NULL, 0x20U, 0x00U, cyc_a, 800000U, false, false);
+
+        /* Also add a file whose chain hits BAD_CLUSTER (0x0FFFFFF7) at cluster 6 (after 2 KB probe) */
+        uint32_t bad_c = fat32_sim_alloc_chain(&f, 5U, 1U);
+        fat32_sim_write_chain(&f, bad_c, wbuf, wlen);
+        /* Set the 5th cluster's FAT entry to BAD_CLUSTER (0x0FFFFFF7) */
+        uint32_t bad_tail = bad_c;
+        for (int s = 0; s < 4; s++) bad_tail = fat32_sim_get_fat(&f, bad_tail);
+        fat32_sim_set_fat(&f, bad_tail, 0x0FFFFFF7UL);
+        fat32_sim_add_entry_ex(&f, 3U, "BadClusterTrack.wav", NULL, 0x20U, 0x00U, bad_c, 8192U, false, false);
+
+        hal_emmc_host_set_backing(img, (size_t)total_blks * 512U);
+        emmc_stream_deck_init(deck);
+        ASSERT_TRUE(emmc_stream_deck_reload_album(deck) && deck->album.num_songs == 107U,
+                    "Multi-cluster directory (>100 LFN entries) mounts all 107 entries cleanly");
+
+        /* Select cyclic track & bad-cluster track -> build_extents terminates cleanly and fails closed */
+        bool found_cyc = false, found_bad = false;
+        for (uint32_t i = 0U; i < deck->album.num_songs; i++) {
+            if (deck->album.songs[i].stream_lba512[0] == cyc_a) {
+                emmc_stream_deck_select_song(deck, i, true);
+                ASSERT_TRUE(!deck->has_playable_song, "Cyclic FAT chain terminates & fails closed");
+                found_cyc = true;
+            } else if (deck->album.songs[i].stream_lba512[0] == bad_c) {
+                emmc_stream_deck_select_song(deck, i, true);
+                ASSERT_TRUE(!deck->has_playable_song, "BAD_CLUSTER (0x0FFFFFF7) chain fails closed");
+                found_bad = true;
+            }
+        }
+        ASSERT_TRUE(found_cyc && found_bad, "Located cyclic & bad-cluster tracks for extent checks");
+
+        /* Also test cyclic directory FAT chain termination on root/sub-dir */
+        uint32_t dir_cyc = fat32_sim_alloc_chain(&f, 1U, 1U);
+        fat32_sim_set_fat(&f, dir_cyc, dir_cyc); /* Self-loop dir cluster! */
+        fat32_sim_add_entry_ex(&f, 4U, "LoopDir", NULL, 0x10U, 0x00U, dir_cyc, 0U, false, false);
+        fat32_sim_set_fat(&f, 4U, 0x0FFFFFFFUL);
+        fat32_sim_add_entry_ex(&f, 2U, NULL, "STEMS      ", 0x10U, 0x00U, 4U, 0U, false, false);
+        ASSERT_TRUE(emmc_stream_deck_reload_album(deck), "Cyclic directory FAT chain terminates without hanging");
+
+        free(wbuf);
+        free(img);
+    }
+
+    hal_emmc_host_set_backing(NULL, 0U);
+    free(deck);
 }
 
 int main(void) {
@@ -3354,7 +4370,8 @@ int main(void) {
     test_wheel_up_and_cdj_rwd();
     test_r1_index_sp1f_mode2_voice_and_glitch();
     test_r1_codec_optimizations();
-    test_r1tx_sector0_wipe_invalidation();
+    test_mkfs_fat32_and_album_preservation();
+    test_fat32_reader_and_stream_deck();
 
     if (g_failures == 0) {
         printf("ALL MODES SUITE TESTS PASSED (0 failures)\n");

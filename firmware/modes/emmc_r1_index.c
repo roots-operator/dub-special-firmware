@@ -158,7 +158,7 @@ bool emmc_r1_index_mount_append(emmc_unified_album_t *album, uint8_t scratch512[
         return false;
     }
 
-    album->has_r1_index = true;
+    album->album_flags |= EMMC_ALBUM_FLAG_R1;
     album->r1_active_sb_lba = chosen_lba;
     album->r1_seq_gen = chosen_seq;
 
@@ -189,14 +189,14 @@ bool emmc_r1_index_mount_append(emmc_unified_album_t *album, uint8_t scratch512[
         dst->origin = R1_SONG_ORIGIN_R1;
         dst->origin_idx = (uint8_t)i;
         if (emmc_unified_song_is_4stem(dst)) {
-            album->has_stem_songs = true;
+            album->album_flags |= EMMC_ALBUM_FLAG_STEMS;
         }
         album->num_songs++;
         added++;
     }
     album->r1_count = added;
     if (album->num_songs > 0U) {
-        album->valid = true;
+        album->album_flags |= EMMC_ALBUM_FLAG_VALID;
     }
     return true;
 }
@@ -205,7 +205,7 @@ bool emmc_r1_index_read_song_meta(const emmc_unified_album_t *album,
                                   uint8_t r1_slot_idx,
                                   uint8_t scratch512[512],
                                   emmc_active_track_meta_t *out_meta) {
-    if (!album || !album->has_r1_index || !scratch512 || !out_meta) {
+    if (!album || !emmc_album_has_r1(album) || !scratch512 || !out_meta) {
         return false;
     }
     sp1_r1_disk_entry_t ent;

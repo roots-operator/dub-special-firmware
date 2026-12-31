@@ -70,13 +70,13 @@ All firmware, BSP, HAL, and DSP components in `firmware/` are clean-room C11 imp
 
 ---
 
-## 8. Multi-Format Audio Codecs & Read-Only Community Storage Specs
+## 8. Multi-Format Audio Codecs & Community Storage Specs
 - **QOA (Quite OK Audio):** Format specification by Dominic Szablewski (`https://qoaformat.org/`, MIT License). Clean-room C11 decoder (`firmware/modes/r1_codec_qoa.{c,h}`).
 - **FLAC (Free Lossless Audio Codec):** Open bitstream specification by Xiph.Org (`RFC 9639` / public-domain specification). Clean-room Subset Integer FLAC decoder (`firmware/modes/r1_codec_flac.{c,h}`).
 - **IMA-ADPCM (DVI/IMA `0x0011`):** Standard public specification implemented in clean-room C11 (`firmware/modes/r1_codec_ima.{c,h}`).
-- **Read-Only `SP1F` v1–v3 Compatibility:** Read-only auto-mount support (`firmware/modes/emmc_sp1f_reader.{c,h}`) supporting 8-channel planar IMA-ADPCM layouts without reformatting.
+- **Standard FAT32 Drive + Read-Only `SP1F` v1–v3 Compatibility:** Clean-room FAT32 reader (`firmware/modes/emmc_fat32_reader.{c,h}`) and USB Mass Storage BOT+SCSI target (`firmware/hal/hal_usbd_msc.{c,h}`, `•• + Vol−` USB Drive Mode) supporting `/tracks/` & `/stems/<TrackName>/` folders, plus read-only `SP1F` v1–v3 (`firmware/modes/emmc_sp1f_reader.{c,h}`), legacy `R1TX`, and stock `ALBUM_PRESENT` auto-mount without reformatting.
 
 ---
 
 ## 9. USB Vendor / Product ID Notice (`0x1209 / 0x5350–0x5352`)
-- `VID 0x1209` / `PID 0x5350` (`"dub+special SP-1 #1"`), `PID 0x5351` (`"dub+special SP-1 #2"`), and `PID 0x5352` (`"dub+special SP-1 FX"` UAC1 audio in Modes 1 & 3) used in `firmware/hal/hal_usbd_midi1.h` and `firmware/hal/hal_usbd_uac1.h` are **local development IDs ONLY** and are **NOT yet officially registered on `pid.codes`**. Before any public hardware distribution or prebuilt binary release, obtain officially assigned PIDs or replace them with valid registered IDs.
+- `VID 0x1209` / `PID 0x5350` (`"dub+special SP-1 #1"`), `PID 0x5351` (`"dub+special SP-1 #2"`), and `PID 0x5352` (`"dub+special SP-1 FX"` UAC1 audio in Modes 1 & 3, and `"dub+special SP-1 Drive"` `bcdDevice 0x0103` USB Mass Storage BOT+SCSI in `•• + Vol−` USB Drive Mode via `firmware/hal/hal_usbd_msc.h`) used in `firmware/hal/hal_usbd_midi1.h`, `firmware/hal/hal_usbd_uac1.h`, and `firmware/hal/hal_usbd_msc.h` are **local development IDs ONLY** and are **NOT yet officially registered on `pid.codes`**. Before any public hardware distribution or prebuilt binary release, obtain officially assigned PIDs or replace them with valid registered IDs.

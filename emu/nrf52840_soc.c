@@ -274,6 +274,7 @@ bool nrf_emmc_default_read512_cb(void *ctx, uint32_t lba_512, uint8_t out512[512
 
 void nrf_attach_emmc(nrf52840_t *s, nrf_emmc_read512_cb_t cb, void *ctx, uint32_t total_blocks_512) {
     s->emmc_read_cb = cb;
+    s->emmc_write_cb = NULL;
     s->emmc_ctx = ctx;
     s->emmc_total_blocks = total_blocks_512;
     s->emmc_data_mode = 0U;
@@ -292,6 +293,15 @@ void nrf_attach_emmc(nrf52840_t *s, nrf_emmc_read512_cb_t cb, void *ctx, uint32_
     for (uint32_t i = 0; i < 128U; i++) s->emmc_ovl_valid[i] = 0U;
     nrf_set_ext_pin(s, 0U, 7U, true); /* DAT0 idle HIGH */
     nrf_set_ext_pin(s, 0U, 8U, true); /* CMD idle HIGH */
+}
+
+void nrf_attach_emmc_rw(nrf52840_t *s,
+                        nrf_emmc_read512_cb_t rcb,
+                        nrf_emmc_write512_cb_t wcb,
+                        void *ctx,
+                        uint32_t total_blocks_512) {
+    nrf_attach_emmc(s, rcb, ctx, total_blocks_512);
+    s->emmc_write_cb = wcb;
 }
 
 /* =========================================================================
@@ -349,10 +359,12 @@ static void emmc_fill_ext_csd(nrf52840_t *s, uint8_t out512[512]) {
 }
 
 static bool emmc_read_block(nrf52840_t *s, uint32_t lba, uint8_t out512[512]) {
-    for (uint32_t i = 0; i < 128U; i++) {
-        if (s->emmc_ovl_valid[i] && s->emmc_ovl_lba[i] == lba) {
-            for (uint32_t j = 0; j < 512U; j++) out512[j] = s->emmc_ovl_data[i][j];
-            return true;
+    if (!s->emmc_write_cb) {
+        for (uint32_t i = 0; i < 128U; i++) {
+            if (s->emmc_ovl_valid[i] && s->emmc_ovl_lba[i] == lba) {
+                for (uint32_t j = 0; j < 512U; j++) out512[j] = s->emmc_ovl_data[i][j];
+                return true;
+            }
         }
     }
     if (s->emmc_read_cb) return s->emmc_read_cb(s->emmc_ctx, lba, out512);
@@ -360,6 +372,11 @@ static bool emmc_read_block(nrf52840_t *s, uint32_t lba, uint8_t out512[512]) {
 }
 
 static void emmc_write_block(nrf52840_t *s, uint32_t lba, const uint8_t in512[512]) {
+    if (s->emmc_write_cb) {
+        (void)s->emmc_write_cb(s->emmc_ctx, lba, in512);
+        s->emmc_blocks_written++;
+        return;
+    }
     uint32_t slot = 0xFFFFFFFFU;
     for (uint32_t i = 0; i < 128U; i++) {
         if (s->emmc_ovl_valid[i] && s->emmc_ovl_lba[i] == lba) { slot = i; break; }
@@ -697,6 +714,7 @@ static void usbh_send_setup(nrf52840_t *s, uint8_t bmReq, uint8_t bReq,
 }
 
 static void usbh_parse_cfg_desc(nrf52840_t *s, uint16_t total) {
+    s->usbh_max_power_ma = 0U;
     s->usbh_has_uac1 = 0U;
     s->usbh_has_uac_out = 0U;
     s->usbh_has_uac_in = 0U;
@@ -712,6 +730,9 @@ static void usbh_parse_cfg_desc(nrf52840_t *s, uint16_t total) {
     s->usbh_cdc_ctrl_if = 0U;
     s->usbh_cdc_in_ep = 0U;
     s->usbh_cdc_out_ep = 0U;
+    s->usbh_has_msc = 0U;
+    s->usbh_msc_in_ep = 0U;
+    s->usbh_msc_out_ep = 0U;
     uint8_t cur_if = 0U, cur_alt = 0U, cur_cls = 0U, cur_sub = 0U, cur_proto = 0U;
     bool in_as_alt = false, as_is_uac2 = false;
     uint8_t as_ch = 2U, as_subslot = 2U;
@@ -720,7 +741,9 @@ static void usbh_parse_cfg_desc(nrf52840_t *s, uint16_t total) {
         uint8_t len = s->usbh_cfg_desc[pos];
         uint8_t dt  = s->usbh_cfg_desc[pos + 1U];
         if (len < 2U || pos + len > total) break;
-        if (dt == 0x04U && len >= 9U) {
+        if (dt == 0x02U && len >= 9U) {
+            s->usbh_max_power_ma = (uint16_t)s->usbh_cfg_desc[pos + 8U] * 2U;
+        } else if (dt == 0x04U && len >= 9U) {
             cur_if    = s->usbh_cfg_desc[pos + 2U];
             cur_alt   = s->usbh_cfg_desc[pos + 3U];
             uint8_t nep = s->usbh_cfg_desc[pos + 4U];
@@ -742,6 +765,8 @@ static void usbh_parse_cfg_desc(nrf52840_t *s, uint16_t total) {
             } else if (cur_cls == 0x02U && cur_sub == 0x02U) {
                 s->usbh_has_cdc = 1U;
                 s->usbh_cdc_ctrl_if = cur_if;
+            } else if (cur_cls == 0x08U && cur_sub == 0x06U && cur_proto == 0x50U) {
+                s->usbh_has_msc = 1U;
             }
         } else if (dt == 0x24U && len >= 3U) {
             uint8_t sub_type = s->usbh_cfg_desc[pos + 2U];
@@ -801,10 +826,202 @@ static void usbh_parse_cfg_desc(nrf52840_t *s, uint16_t total) {
                 s->usbh_has_cdc = 1U;
                 if (is_in) s->usbh_cdc_in_ep = ep_num;
                 else       s->usbh_cdc_out_ep = ep_num;
+            } else if (cur_cls == 0x08U && cur_sub == 0x06U && cur_proto == 0x50U && bm_attr == 2U) {
+                if (is_in) s->usbh_msc_in_ep = ep_num;
+                else       s->usbh_msc_out_ep = ep_num;
             }
         }
         pos += len;
     }
+}
+
+static void usbh_msc_send_cbw(nrf52840_t *s, uint32_t dlen, uint8_t flags, uint8_t cblen,
+                              const uint8_t *cdb, uint16_t in_want) {
+    uint32_t ep = s->usbh_msc_out_ep;
+    uint8_t *p = s->usbh_msc_rx_pkt;
+    for (uint32_t i = 0U; i < 31U; i++) p[i] = 0U;
+    s->usbh_msc_tag++;
+    le32_put(&p[0], 0x43425355UL);
+    le32_put(&p[4], s->usbh_msc_tag);
+    le32_put(&p[8], dlen);
+    p[12] = flags;
+    p[13] = 0U;
+    p[14] = cblen;
+    for (uint8_t i = 0U; i < cblen && i < 16U; i++) p[15U + i] = cdb[i];
+    s->usbh_msc_in_len = 0U;
+    s->usbh_msc_in_want = in_want;
+    s->usbh_msc_csw_len = 0U;
+    s->usbh_msc_sub = 1U;
+    s->usbh_msc_rx_len = 31U;
+    s->usbd_size_epout[ep] = 31U;
+    s->usbd_epdatastatus |= (1U << (16U + ep));
+    s->usbd_ev_epdata = 1U;
+    usbd_sync_irq(s);
+}
+
+static void usbh_msc_tick(nrf52840_t *s) {
+    if (!s->usbh_has_msc || s->usbh_msc_out_ep == 0U || s->usbh_msc_out_ep >= 8U ||
+        s->usbh_msc_in_ep == 0U || s->usbh_msc_in_ep >= 8U) {
+        return;
+    }
+    if (s->usbh_msc_sub != 0U || s->usbh_msc_step >= 8U) {
+        return;
+    }
+    uint32_t ep = s->usbh_msc_out_ep;
+    if ((s->usbd_epouten & (1U << ep)) == 0U || s->usbd_size_epout[ep] != 0U || s->usbh_msc_rx_len != 0U) {
+        return;
+    }
+    if (s->usbh_msc_step == 0U) {
+        const uint8_t cdb[6] = { 0x00U, 0U, 0U, 0U, 0U, 0U }; /* TEST UNIT READY */
+        usbh_msc_send_cbw(s, 0U, 0x00U, 6U, cdb, 0U);
+    } else if (s->usbh_msc_step == 1U) {
+        const uint8_t cdb[6] = { 0x12U, 0U, 0U, 0U, 36U, 0U }; /* INQUIRY */
+        usbh_msc_send_cbw(s, 36U, 0x80U, 6U, cdb, 36U);
+    } else if (s->usbh_msc_step == 2U) {
+        const uint8_t cdb[10] = { 0x25U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U }; /* READ CAPACITY(10) */
+        usbh_msc_send_cbw(s, 8U, 0x80U, 10U, cdb, 8U);
+    } else if (s->usbh_msc_step == 3U) {
+        const uint8_t cdb[10] = { 0x28U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 1U, 0U }; /* READ(10) LBA 0 */
+        usbh_msc_send_cbw(s, 512U, 0x80U, 10U, cdb, 512U);
+    } else if (s->usbh_msc_step == 4U) {
+        uint32_t lba = s->usbh_msc_part_lba;
+        const uint8_t cdb[10] = {
+            0x28U, 0U,
+            (uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
+            0U, 0U, 1U, 0U
+        };
+        usbh_msc_send_cbw(s, 512U, 0x80U, 10U, cdb, 512U);
+    } else if (s->usbh_msc_step == 5U) {
+        uint32_t lba = s->usbh_msc_root_lba;
+        const uint8_t cdb[10] = {
+            0x28U, 0U,
+            (uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
+            0U, 0U, 1U, 0U
+        };
+        usbh_msc_send_cbw(s, 512U, 0x80U, 10U, cdb, 512U);
+    } else if (s->usbh_msc_step == 6U) {
+        uint32_t lba = s->usbh_msc_file_lba;
+        const uint8_t cdb[10] = {
+            0x28U, 0U,
+            (uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
+            0U, 0U, 1U, 0U
+        };
+        usbh_msc_send_cbw(s, 512U, 0x80U, 10U, cdb, 512U);
+    }
+}
+
+static void usbh_msc_on_csw(nrf52840_t *s) {
+    uint32_t sig = (uint32_t)s->usbh_msc_csw[0] |
+                   ((uint32_t)s->usbh_msc_csw[1] << 8) |
+                   ((uint32_t)s->usbh_msc_csw[2] << 16) |
+                   ((uint32_t)s->usbh_msc_csw[3] << 24);
+    uint8_t status = s->usbh_msc_csw[12];
+    if (sig != 0x53425355UL) {
+        s->usbh_msc_csw_err++;
+        s->usbh_msc_step = 8U;
+        s->usbh_msc_sub = 0U;
+        return;
+    }
+    if (s->usbh_msc_step == 0U) {
+        if (status == 0U) {
+            s->usbh_msc_tur_ok = 1U;
+            s->usbh_msc_step = 1U;
+        } else if (s->usbh_msc_csw_err < 2U) {
+            /* Clear UNIT ATTENTION and retry TEST UNIT READY */
+            s->usbh_msc_csw_err++;
+        } else {
+            s->usbh_msc_step = 8U;
+        }
+    } else if (s->usbh_msc_step == 1U) {
+        if (status == 0U && s->usbh_msc_in_len >= 36U) {
+            for (uint32_t i = 0U; i < 36U; i++) s->usbh_msc_inquiry[i] = s->usbh_msc_in_buf[i];
+            s->usbh_msc_step = 2U;
+        } else {
+            s->usbh_msc_step = 8U;
+        }
+    } else if (s->usbh_msc_step == 2U) {
+        if (status == 0U && s->usbh_msc_in_len >= 8U) {
+            s->usbh_msc_last_lba = ((uint32_t)s->usbh_msc_in_buf[0] << 24) |
+                                   ((uint32_t)s->usbh_msc_in_buf[1] << 16) |
+                                   ((uint32_t)s->usbh_msc_in_buf[2] << 8) |
+                                   (uint32_t)s->usbh_msc_in_buf[3];
+            s->usbh_msc_blk_bytes = ((uint32_t)s->usbh_msc_in_buf[4] << 24) |
+                                    ((uint32_t)s->usbh_msc_in_buf[5] << 16) |
+                                    ((uint32_t)s->usbh_msc_in_buf[6] << 8) |
+                                    (uint32_t)s->usbh_msc_in_buf[7];
+            s->usbh_msc_step = 3U;
+        } else {
+            s->usbh_msc_step = 8U;
+        }
+    } else if (s->usbh_msc_step == 3U) {
+        if (status == 0U && s->usbh_msc_in_len >= 512U &&
+            s->usbh_msc_in_buf[510] == 0x55U && s->usbh_msc_in_buf[511] == 0xAAU) {
+            uint32_t plba = (uint32_t)s->usbh_msc_in_buf[446U + 8U] |
+                            ((uint32_t)s->usbh_msc_in_buf[446U + 9U] << 8) |
+                            ((uint32_t)s->usbh_msc_in_buf[446U + 10U] << 16) |
+                            ((uint32_t)s->usbh_msc_in_buf[446U + 11U] << 24);
+            if (plba > 0U && plba <= s->usbh_msc_last_lba) {
+                s->usbh_msc_part_lba = plba;
+                s->usbh_msc_step = 4U;
+            } else {
+                s->usbh_msc_read_ok = 1U;
+                s->usbh_msc_step = 8U;
+            }
+        } else {
+            s->usbh_msc_step = 8U;
+        }
+    } else if (s->usbh_msc_step == 4U) {
+        if (status == 0U && s->usbh_msc_in_len >= 512U &&
+            s->usbh_msc_in_buf[510] == 0x55U && s->usbh_msc_in_buf[511] == 0xAAU) {
+            uint8_t  spc   = s->usbh_msc_in_buf[13];
+            uint16_t rsvd  = (uint16_t)s->usbh_msc_in_buf[14] | ((uint16_t)s->usbh_msc_in_buf[15] << 8);
+            uint8_t  nfats = s->usbh_msc_in_buf[16];
+            uint16_t rent  = (uint16_t)s->usbh_msc_in_buf[17] | ((uint16_t)s->usbh_msc_in_buf[18] << 8);
+            uint16_t fsz16 = (uint16_t)s->usbh_msc_in_buf[22] | ((uint16_t)s->usbh_msc_in_buf[23] << 8);
+            if (fsz16 > 0U && rent > 0U && spc > 0U) {
+                s->usbh_msc_spc = spc;
+                s->usbh_msc_root_lba = s->usbh_msc_part_lba + rsvd + (uint32_t)nfats * fsz16;
+                s->usbh_msc_data_lba = s->usbh_msc_root_lba + (((uint32_t)rent * 32U + 511U) / 512U);
+                s->usbh_msc_step = 5U;
+            } else {
+                /* RW FAT32 partition verified */
+                s->usbh_msc_read_ok = 1U;
+                s->usbh_msc_step = 8U;
+            }
+        } else {
+            s->usbh_msc_step = 8U;
+        }
+    } else if (s->usbh_msc_step == 5U) {
+        if (status == 0U && s->usbh_msc_in_len >= 512U) {
+            uint32_t fc = 0U;
+            for (uint32_t e = 0U; e < 16U; e++) {
+                const uint8_t *de = &s->usbh_msc_in_buf[e * 32U];
+                if (de[0] == 0x00U) break;
+                if (de[11] == 0x0FU || de[0] == 0xE5U) continue;
+                if (de[0] == 'H' && de[1] == 'O' && de[2] == 'W' && de[8] == 'T' && de[9] == 'X' && de[10] == 'T') {
+                    fc = (uint32_t)de[26] | ((uint32_t)de[27] << 8);
+                    break;
+                }
+            }
+            if (fc >= 2U) {
+                s->usbh_msc_file_lba = s->usbh_msc_data_lba + (fc - 2U) * s->usbh_msc_spc;
+                s->usbh_msc_step = 6U;
+            } else {
+                s->usbh_msc_step = 8U;
+            }
+        } else {
+            s->usbh_msc_step = 8U;
+        }
+    } else if (s->usbh_msc_step == 6U) {
+        if (status == 0U && s->usbh_msc_in_len >= 512U) {
+            for (uint32_t i = 0U; i < 512U; i++) {
+                s->usbh_msc_sample_buf[i] = s->usbh_msc_in_buf[i];
+            }
+            s->usbh_msc_read_ok = 1U;
+        }
+        s->usbh_msc_step = 8U;
+    }
+    s->usbh_msc_sub = 0U;
 }
 
 static void usbh_handle_ep0_status(nrf52840_t *s) {
@@ -833,6 +1050,11 @@ static void usbh_tick(nrf52840_t *s, uint32_t cyc) {
     if (!s->usbd_enable || !s->usbd_pullup || !s->usb_vbus) {
         s->usbh_state = 0U;
         s->usbh_wait_status = 0U;
+        s->usbh_msc_step = 0U;
+        s->usbh_msc_sub = 0U;
+        s->usbh_msc_rx_len = 0U;
+        s->usbh_msc_in_len = 0U;
+        s->usbh_msc_csw_len = 0U;
         return;
     }
     if (s->usbh_state == 0U) {
@@ -900,7 +1122,10 @@ static void usbh_tick(nrf52840_t *s, uint32_t cyc) {
         return;
     }
 
-    /* State 7: Configured & Ready -> deliver pending CDC RX bulk packet & generate 1 ms SOF ticks */
+    /* State 7: Configured & Ready -> drive MSC BOT+SCSI host, CDC RX, & 1 ms SOF ticks */
+    if (s->usbh_has_msc) {
+        usbh_msc_tick(s);
+    }
     if (s->usbh_has_cdc && s->usbh_cdc_out_ep && s->usbh_cdc_out_ep < 8U &&
         s->usbd_cdc_out_len == 0U && s->usbd_cdc_rx_head != s->usbd_cdc_rx_tail) {
         uint32_t ep = s->usbh_cdc_out_ep;
@@ -987,6 +1212,9 @@ static void usbh_handle_epin_start(nrf52840_t *s, uint32_t ep) {
                 s->usbh_vid = (uint16_t)(s->usbh_dev_desc[8] | (s->usbh_dev_desc[9] << 8));
                 s->usbh_pid = (uint16_t)(s->usbh_dev_desc[10] | (s->usbh_dev_desc[11] << 8));
             }
+            if (s->usbh_ep0_len >= 14U) {
+                s->usbh_bcd = (uint16_t)(s->usbh_dev_desc[12] | (s->usbh_dev_desc[13] << 8));
+            }
         } else if (s->usbh_state == 4U) {
             for (uint32_t i = 0; i < cnt && s->usbh_ep0_len + i < sizeof(s->usbh_cfg_desc); i++) {
                 s->usbh_cfg_desc[s->usbh_ep0_len + i] = dma_rd8(s, ptr + i);
@@ -1009,6 +1237,20 @@ static void usbh_handle_epin_start(nrf52840_t *s, uint32_t ep) {
             s->usbd_hid_in_count++;
         } else if (s->usbh_has_cdc && ep == s->usbh_cdc_in_ep && cnt > 0U) {
             for (uint32_t i = 0; i < cnt; i++) usbd_cdc_tx_push(s, dma_rd8(s, ptr + i));
+        } else if (s->usbh_has_msc && ep == s->usbh_msc_in_ep) {
+            for (uint32_t i = 0; i < cnt; i++) {
+                uint8_t b = dma_rd8(s, ptr + i);
+                if (s->usbh_msc_in_len < s->usbh_msc_in_want) {
+                    if (s->usbh_msc_in_len < sizeof(s->usbh_msc_in_buf)) {
+                        s->usbh_msc_in_buf[s->usbh_msc_in_len++] = b;
+                    }
+                } else if (s->usbh_msc_csw_len < sizeof(s->usbh_msc_csw)) {
+                    s->usbh_msc_csw[s->usbh_msc_csw_len++] = b;
+                }
+            }
+            if (s->usbh_msc_sub == 1U && s->usbh_msc_csw_len == 13U) {
+                usbh_msc_on_csw(s);
+            }
         }
         s->usbd_epdatastatus |= (1U << ep);
         s->usbd_ev_epdata = 1U;
@@ -2189,6 +2431,14 @@ static void mmio_write32(nrf52840_t *s, uint32_t addr, uint32_t val) {
                     s->usbd_epout_amount[ep] = n;
                     s->usbd_cdc_out_len = 0U;
                     s->usbd_size_epout[ep] = 0U;
+                } else if (s->usbh_has_msc && ep == s->usbh_msc_out_ep) {
+                    uint32_t n = s->usbd_epout_maxcnt[ep];
+                    if (s->usbh_msc_rx_len < n) n = s->usbh_msc_rx_len;
+                    for (uint32_t i = 0U; i < n; i++) {
+                        dma_wr8(s, s->usbd_epout_ptr[ep] + i, s->usbh_msc_rx_pkt[i]);
+                    }
+                    s->usbd_epout_amount[ep] = n;
+                    s->usbh_msc_rx_len = 0U;
                 } else {
                     s->usbd_epout_amount[ep] = s->usbd_epout_maxcnt[ep];
                 }
@@ -2316,6 +2566,8 @@ static void mmio_write32(nrf52840_t *s, uint32_t addr, uint32_t val) {
                 uint8_t blk[512];
                 for (uint32_t i = 0; i < 512U; i++) blk[i] = dma_rd8(s, s->spim3_txd_ptr + 1U + i);
                 emmc_write_block(s, s->emmc_cur_lba, blk);
+                s->emmc_wr_state = 2U;
+                s->emmc_wr_status_pos = 0U;
                 if (s->emmc_data_mode == 5U) s->emmc_cur_lba++;
                 else s->emmc_data_mode = 0U;
                 for (uint32_t i = 0; i < s->spim3_rxd_maxcnt; i++) dma_wr8(s, s->spim3_rxd_ptr + i, 0xE5U);

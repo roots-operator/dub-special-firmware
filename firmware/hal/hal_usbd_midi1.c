@@ -6,7 +6,7 @@
 
 #include "hal_usbd_midi1.h"
 #include "hal_diag.h"
-#include "hal_usbd_transfer.h"
+#include "hal_usbd_msc.h"
 #include "hal_usbd_uac1.h"
 #include "sp1_live_state.h"
 #include "../bsp/bsp_sp1.h"
@@ -810,8 +810,8 @@ void hal_usbd_midi1_irq_handler(void) {
 }
 
 void USBD_IRQHandler(void) {
-    if (hal_usbd_transfer_is_active()) {
-        hal_usbd_transfer_irq_handler();
+    if (hal_usbd_msc_is_active()) {
+        hal_usbd_msc_irq_handler();
     } else if (hal_usbd_uac1_is_active()) {
         hal_usbd_uac1_irq_handler();
     } else {

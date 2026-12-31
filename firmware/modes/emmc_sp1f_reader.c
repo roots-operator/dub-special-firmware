@@ -55,7 +55,7 @@ bool emmc_sp1f_probe_and_mount(emmc_unified_album_t *album, uint8_t scratch512[5
     s_sp1f_version = ver;
 
     memset(album, 0, sizeof(*album));
-    album->is_sp1f = true;
+    album->album_flags |= EMMC_ALBUM_FLAG_SP1F;
 
     for (uint32_t blk = 0U; blk < SP1F_CATALOG_BLOCKS && album->num_songs < EMMC_UNIFIED_MAX_SONGS; blk++) {
         if (!hal_emmc_read_blocks(SP1F_CATALOG_LBA + blk, 1U, scratch512)) {
@@ -86,11 +86,13 @@ bool emmc_sp1f_probe_and_mount(emmc_unified_album_t *album, uint8_t scratch512[5
             dst->flags = R1_SONG_FLAG_READONLY;
             dst->origin = R1_SONG_ORIGIN_SP1F;
             dst->origin_idx = (uint8_t)(blk * SP1F_ENTRIES_PER_BLK + slot);
-            album->has_stem_songs = true;
+            album->album_flags |= EMMC_ALBUM_FLAG_STEMS;
             album->num_songs++;
         }
     }
-    album->valid = (album->num_songs > 0U);
+    if (album->num_songs > 0U) {
+        album->album_flags |= EMMC_ALBUM_FLAG_VALID;
+    }
     return true;
 }
 

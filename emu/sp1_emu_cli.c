@@ -142,7 +142,7 @@ static void print_diag_log(const nrf52840_t *s) {
         if (memcmp(&s->sram[i], "BOOT #", 6) == 0) {
             printf("  [SRAM .noinit log]: ");
             uint32_t shown = 0;
-            for (uint32_t j = i; j < NRF_SRAM_SIZE && shown < 220; j++) {
+            for (uint32_t j = i; j < NRF_SRAM_SIZE && shown < 480; j++) {
                 uint8_t c = s->sram[j];
                 if (c == 0) break;
                 if (c == '\n') printf(" | ");
@@ -152,6 +152,285 @@ static void print_diag_log(const nrf52840_t *s) {
             printf("\n");
             return;
         }
+    }
+    /* Fallback if ring wrapped: hal_diag_persist_t ("DUBT" magic = 0x54425544, ver=1) */
+    for (uint32_t i = 0; i + 552U <= NRF_SRAM_SIZE; i += 4U) {
+        uint32_t m = (uint32_t)s->sram[i] | ((uint32_t)s->sram[i + 1U] << 8) |
+                     ((uint32_t)s->sram[i + 2U] << 16) | ((uint32_t)s->sram[i + 3U] << 24);
+        uint16_t ver = (uint16_t)(s->sram[i + 4U] | (s->sram[i + 5U] << 8));
+        if (m == 0x54425544UL && ver == 1U) {
+            uint16_t head = (uint16_t)(s->sram[i + 36U] | (s->sram[i + 37U] << 8));
+            uint16_t used = (uint16_t)(s->sram[i + 38U] | (s->sram[i + 39U] << 8));
+            if (head < 512U && used > 0U && used <= 512U) {
+                const uint8_t *ring = &s->sram[i + 40U];
+                uint16_t start = (used < 512U) ? 0U : head;
+                printf("  [SRAM .noinit log]: ");
+                for (uint16_t k = 0U; k < used; k++) {
+                    uint8_t c = ring[(start + k) % 512U];
+                    if (c == '\n') printf(" | ");
+                    else if (c >= 32U && c < 127U) putchar((int)c);
+                }
+                printf("\n");
+                return;
+            }
+        }
+    }
+}
+
+/* =========================================================================
+ * Sparse Full-LBA RW Virtual eMMC + FAT32 Demo Image Builder
+ * ========================================================================= */
+#define EMU_RW_HASH_SLOTS 16384U
+
+typedef struct {
+    uint32_t lba[EMU_RW_HASH_SLOTS];
+    uint8_t  used[EMU_RW_HASH_SLOTS];
+    uint8_t  data[EMU_RW_HASH_SLOTS][512];
+    uint32_t total_blocks;
+    uint32_t unique_written;
+} emu_rw_disk_t;
+
+static void emu_rw_disk_init(emu_rw_disk_t *d, uint32_t total_blocks) {
+    memset(d, 0, sizeof(*d));
+    d->total_blocks = total_blocks ? total_blocks : 7733248U;
+}
+
+static uint32_t emu_rw_find_slot(const emu_rw_disk_t *d, uint32_t lba) {
+    uint32_t h = (lba * 2654435761UL) & (EMU_RW_HASH_SLOTS - 1U);
+    for (uint32_t p = 0U; p < EMU_RW_HASH_SLOTS; p++) {
+        uint32_t idx = (h + p) & (EMU_RW_HASH_SLOTS - 1U);
+        if (!d->used[idx] || d->lba[idx] == lba) {
+            return idx;
+        }
+    }
+    return EMU_RW_HASH_SLOTS;
+}
+
+static bool emu_rw_read512(void *ctx, uint32_t lba_512, uint8_t out512[512]) {
+    const emu_rw_disk_t *d = (const emu_rw_disk_t *)ctx;
+    if (!d || lba_512 >= d->total_blocks) {
+        memset(out512, 0, 512U);
+        return false;
+    }
+    uint32_t idx = emu_rw_find_slot(d, lba_512);
+    if (idx < EMU_RW_HASH_SLOTS && d->used[idx]) {
+        memcpy(out512, d->data[idx], 512U);
+    } else {
+        memset(out512, 0, 512U);
+    }
+    return true;
+}
+
+static bool emu_rw_write512(void *ctx, uint32_t lba_512, const uint8_t in512[512]) {
+    emu_rw_disk_t *d = (emu_rw_disk_t *)ctx;
+    if (!d || lba_512 >= d->total_blocks) return false;
+    uint32_t idx = emu_rw_find_slot(d, lba_512);
+    if (idx >= EMU_RW_HASH_SLOTS) return false;
+    if (!d->used[idx]) {
+        d->used[idx] = 1U;
+        d->lba[idx] = lba_512;
+        d->unique_written++;
+    }
+    memcpy(d->data[idx], in512, 512U);
+    return true;
+}
+
+static void emu_wr_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void emu_wr_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static void emu_fat32_set_clus(emu_rw_disk_t *d, uint32_t fat1_lba, uint32_t fat_sz32,
+                               uint32_t clus, uint32_t val) {
+    uint32_t sec = clus / 128U;
+    uint32_t off = (clus % 128U) * 4U;
+    uint8_t blk[512];
+    emu_rw_read512(d, fat1_lba + sec, blk);
+    emu_wr_le32(&blk[off], val);
+    emu_rw_write512(d, fat1_lba + sec, blk);
+    emu_rw_write512(d, fat1_lba + fat_sz32 + sec, blk);
+}
+
+static void emu_fat32_write_dir_ent(emu_rw_disk_t *d, uint32_t dir_lba, uint32_t slot,
+                                    const char sfn11[11], uint8_t attr, uint32_t fc, uint32_t fsz) {
+    uint8_t blk[512];
+    uint32_t sec = dir_lba + (slot / 16U);
+    uint32_t off = (slot % 16U) * 32U;
+    emu_rw_read512(d, sec, blk);
+    memset(&blk[off], 0, 32U);
+    memcpy(&blk[off], sfn11, 11U);
+    blk[off + 11U] = attr;
+    emu_wr_le16(&blk[off + 20U], (uint16_t)(fc >> 16));
+    emu_wr_le16(&blk[off + 26U], (uint16_t)(fc & 0xFFFFU));
+    emu_wr_le32(&blk[off + 28U], fsz);
+    emu_rw_write512(d, sec, blk);
+}
+
+static void emu_fat32_write_lfn_ent(emu_rw_disk_t *d, uint32_t dir_lba, uint32_t slot,
+                                    const char *name, const char sfn11[11]) {
+    uint8_t sum = 0U;
+    for (int i = 0; i < 11; i++) sum = (uint8_t)(((sum & 1U) ? 0x80U : 0U) + (sum >> 1) + (uint8_t)sfn11[i]);
+    uint8_t blk[512];
+    uint32_t sec = dir_lba + (slot / 16U);
+    uint32_t off = (slot % 16U) * 32U;
+    emu_rw_read512(d, sec, blk);
+    uint8_t *le = &blk[off];
+    memset(le, 0, 32U);
+    le[0] = 0x41U;
+    le[11] = 0x0FU;
+    le[13] = sum;
+    static const uint8_t loff[13] = { 1,3,5,7,9,14,16,18,20,22,24,28,30 };
+    size_t nl = strlen(name);
+    for (size_t i = 0U; i < 13U; i++) {
+        uint16_t ch = (i < nl) ? (uint8_t)name[i] : ((i == nl) ? 0x0000U : 0xFFFFU);
+        emu_wr_le16(&le[loff[i]], ch);
+    }
+    emu_rw_write512(d, sec, blk);
+}
+
+static void emu_fat32_write_bytes(emu_rw_disk_t *d, uint32_t data_lba, uint8_t spc,
+                                  uint32_t first_clus, const uint8_t *src, size_t len) {
+    uint32_t lba = data_lba + (first_clus - 2U) * (uint32_t)spc;
+    uint32_t nblk = (uint32_t)((len + 511U) / 512U);
+    for (uint32_t b = 0U; b < nblk; b++) {
+        uint8_t blk[512];
+        memset(blk, 0, sizeof(blk));
+        size_t off = (size_t)b * 512U;
+        size_t take = (len - off > 512U) ? 512U : (len - off);
+        memcpy(blk, src + off, take);
+        emu_rw_write512(d, lba + b, blk);
+    }
+}
+
+/* Builds a real FAT32 image in emu_rw_disk_t with /tracks/ (WAV), /stems/<Track>/ (4 QOA stems + 4 ._* AppleDouble). */
+static void emu_build_demo_fat32(emu_rw_disk_t *d) {
+    const uint32_t total = 7733248U;
+    const uint32_t part_lba = 2048U;
+    const uint32_t part_secs = total - part_lba;
+    const uint8_t  spc = 64U; /* 32 KB clusters */
+    const uint32_t rsvd = 32U;
+    const uint32_t fat_sz32 = 944U;
+    const uint32_t fat1_lba = part_lba + rsvd;
+    const uint32_t data_lba = fat1_lba + 2U * fat_sz32;
+
+    emu_rw_disk_init(d, total);
+
+    uint8_t sec[512];
+    memset(sec, 0, sizeof(sec));
+    sec[446U + 4U] = 0x0CU;
+    emu_wr_le32(&sec[446U + 8U], part_lba);
+    emu_wr_le32(&sec[446U + 12U], part_secs);
+    sec[510U] = 0x55U; sec[511U] = 0xAAU;
+    emu_rw_write512(d, 0U, sec);
+
+    memset(sec, 0, sizeof(sec));
+    sec[0] = 0xEBU; sec[1] = 0x58U; sec[2] = 0x90U;
+    memcpy(&sec[3], "MSWIN4.1", 8U);
+    emu_wr_le16(&sec[11], 512U);
+    sec[13] = spc;
+    emu_wr_le16(&sec[14], (uint16_t)rsvd);
+    sec[16] = 2U;
+    sec[21] = 0xF8U;
+    emu_wr_le32(&sec[28], part_lba);
+    emu_wr_le32(&sec[32], part_secs);
+    emu_wr_le32(&sec[36], fat_sz32);
+    emu_wr_le32(&sec[44], 2U);
+    emu_wr_le16(&sec[48], 1U);
+    emu_wr_le16(&sec[50], 6U);
+    sec[64] = 0x80U; sec[66] = 0x29U;
+    memcpy(&sec[71], "DUBSPECIAL ", 11U);
+    memcpy(&sec[82], "FAT32   ", 8U);
+    sec[510U] = 0x55U; sec[511U] = 0xAAU;
+    emu_rw_write512(d, part_lba, sec);
+
+    emu_fat32_set_clus(d, fat1_lba, fat_sz32, 0U, 0x0FFFFFF8UL);
+    emu_fat32_set_clus(d, fat1_lba, fat_sz32, 1U, 0x0FFFFFFFUL);
+    for (uint32_t c = 2U; c <= 16U; c++) emu_fat32_set_clus(d, fat1_lba, fat_sz32, c, 0x0FFFFFFFUL);
+
+    /* Root (cluster 2): label + TRACKS (3) + STEMS (4) */
+    uint32_t root_lba = data_lba;
+    emu_fat32_write_dir_ent(d, root_lba, 0U, "DUBSPECIAL ", 0x08U, 0U, 0U);
+    emu_fat32_write_dir_ent(d, root_lba, 1U, "TRACKS     ", 0x10U, 3U, 0U);
+    emu_fat32_write_dir_ent(d, root_lba, 2U, "STEMS      ", 0x10U, 4U, 0U);
+
+    /* Generate 0.5 s 48 kHz 16-bit stereo WAV into cluster 5 */
+    const uint32_t wav_frames = 24000U;
+    const size_t wav_sz = 44U + (size_t)wav_frames * 4U; /* 96,044 B -> 3 clusters (5,6,7) */
+    uint8_t *wav_buf = (uint8_t *)calloc(1U, wav_sz);
+    if (wav_buf) {
+        memcpy(wav_buf, "RIFF", 4U);
+        emu_wr_le32(wav_buf + 4U, (uint32_t)(wav_sz - 8U));
+        memcpy(wav_buf + 8U, "WAVEfmt ", 8U);
+        emu_wr_le32(wav_buf + 16U, 16U);
+        emu_wr_le16(wav_buf + 20U, 1U);
+        emu_wr_le16(wav_buf + 22U, 2U);
+        emu_wr_le32(wav_buf + 24U, 48000U);
+        emu_wr_le32(wav_buf + 28U, 48000U * 4U);
+        emu_wr_le16(wav_buf + 32U, 4U);
+        emu_wr_le16(wav_buf + 34U, 16U);
+        memcpy(wav_buf + 36U, "data", 4U);
+        emu_wr_le32(wav_buf + 40U, wav_frames * 4U);
+        int16_t *pcm = (int16_t *)(wav_buf + 44U);
+        for (uint32_t i = 0U; i < wav_frames; i++) {
+            int16_t v = (int16_t)(14000.0 * sin(2.0 * 3.141592653589793 * 440.0 * (double)i / 48000.0));
+            pcm[i * 2U] = v;
+            pcm[i * 2U + 1U] = v;
+        }
+        emu_fat32_set_clus(d, fat1_lba, fat_sz32, 5U, 6U);
+        emu_fat32_set_clus(d, fat1_lba, fat_sz32, 6U, 7U);
+        emu_fat32_set_clus(d, fat1_lba, fat_sz32, 7U, 0x0FFFFFFFUL);
+        emu_fat32_write_bytes(d, data_lba, spc, 5U, wav_buf, wav_sz);
+        free(wav_buf);
+    }
+    uint32_t trk_lba = data_lba + (3U - 2U) * spc;
+    emu_fat32_write_lfn_ent(d, trk_lba, 0U, "01_Demo.wav", "01_DEMO WAV");
+    emu_fat32_write_dir_ent(d, trk_lba, 1U, "01_DEMO WAV", 0x20U, 5U, (uint32_t)wav_sz);
+
+    /* /stems/ -> subdir "02_StemMix" (cluster 8), 4 QOA stems (clusters 9..12) + 4 ._* AppleDouble (cluster 13) */
+    uint32_t stems_lba = data_lba + (4U - 2U) * spc;
+    emu_fat32_write_lfn_ent(d, stems_lba, 0U, "02_StemMix", "02_STEMM   ");
+    emu_fat32_write_dir_ent(d, stems_lba, 1U, "02_STEMM   ", 0x10U, 8U, 0U);
+
+    uint8_t qoa_buf[18500];
+    uint16_t fs = 512U, fz = 8U + 2U * (16U + 26U * 8U); /* 456 B */
+    uint32_t q_frames = 40U;
+    size_t q_sz = 8U + (size_t)q_frames * fz;
+    memset(qoa_buf, 0, sizeof(qoa_buf));
+    memcpy(qoa_buf, "qoaf", 4U);
+    uint32_t qtot = q_frames * fs;
+    qoa_buf[4] = (uint8_t)(qtot >> 24); qoa_buf[5] = (uint8_t)(qtot >> 16);
+    qoa_buf[6] = (uint8_t)(qtot >> 8);  qoa_buf[7] = (uint8_t)(qtot & 0xFFU);
+    for (uint32_t f = 0U; f < q_frames; f++) {
+        uint8_t *fr = &qoa_buf[8U + f * fz];
+        fr[0] = 2U; fr[1] = 0x00U; fr[2] = 0xBBU; fr[3] = 0x80U;
+        fr[4] = (uint8_t)(fs >> 8); fr[5] = (uint8_t)(fs & 0xFFU);
+        fr[6] = (uint8_t)(fz >> 8); fr[7] = (uint8_t)(fz & 0xFFU);
+        for (int c = 0; c < 2; c++) {
+            uint8_t *lms = fr + 8U + c * 16U;
+            for (int k = 0; k < 4; k++) { lms[k * 2] = 0x1FU; lms[k * 2 + 1] = 0x40U; }
+            lms[14] = 0x20U; lms[15] = 0x00U;
+        }
+    }
+    uint8_t apple_dbl[4096];
+    memset(apple_dbl, 0, sizeof(apple_dbl));
+    apple_dbl[0] = 0x00U; apple_dbl[1] = 0x05U; apple_dbl[2] = 0x16U; apple_dbl[3] = 0x07U;
+    emu_fat32_write_bytes(d, data_lba, spc, 13U, apple_dbl, sizeof(apple_dbl));
+
+    uint32_t st_dir_lba = data_lba + (8U - 2U) * spc;
+    for (uint32_t s = 0U; s < 4U; s++) {
+        emu_fat32_write_bytes(d, data_lba, spc, 9U + s, qoa_buf, q_sz);
+        char sfn[12] = "1_ST    QOA";
+        char lfn[16] = "1_Stem.qoa";
+        char ad_sfn[12] = "._1_ST  QOA";
+        char ad_lfn[16] = "._1_Stem.qoa";
+        sfn[0] = (char)('1' + s);
+        lfn[0] = (char)('1' + s);
+        ad_sfn[2] = (char)('1' + s);
+        ad_lfn[2] = (char)('1' + s);
+        emu_fat32_write_lfn_ent(d, st_dir_lba, s * 4U + 0U, lfn, sfn);
+        emu_fat32_write_dir_ent(d, st_dir_lba, s * 4U + 1U, sfn, 0x20U, 9U + s, (uint32_t)q_sz);
+        emu_fat32_write_lfn_ent(d, st_dir_lba, s * 4U + 2U, ad_lfn, ad_sfn);
+        emu_fat32_write_dir_ent(d, st_dir_lba, s * 4U + 3U, ad_sfn, 0x20U, 13U, sizeof(apple_dbl));
     }
 }
 
@@ -821,6 +1100,142 @@ static int run_dub_special_suite(const char *bin_path, const char *wav_out) {
         fprintf(stderr, "FAIL: M4 emitted TRS=%u USB=%u MIDI bytes\n", g_soc.midi_tx_total, g_soc.usbd_midi_tx_total);
         fails++;
     }
+
+    /* --- 6. USB Drive Mode (•• + Vol-): Virtual RO HOW_TO_FORMAT.TXT + T1+T2 mkfs_fat32 parity --- */
+    {
+        emu_rw_disk_t *rw = (emu_rw_disk_t *)calloc(1U, sizeof(*rw));
+        if (!rw) return fails + 1;
+        emu_rw_disk_init(rw, 7733248U);
+        /* Seed non-FAT32 stock marker at LBA 0 so device boots into safe Virtual RO drive */
+        uint8_t stk0[512];
+        memset(stk0, 0, sizeof(stk0));
+        memcpy(stk0, "ALBUM_PRESENT", 13U);
+        emu_rw_write512(rw, 0U, stk0);
+
+        nrf_init(&g_soc);
+        g_soc.cpu.on_undef = on_undef_log;
+        load_hex_or_bin(&g_soc, bin_path, &vtor);
+        nrf_attach_emmc_rw(&g_soc, emu_rw_read512, emu_rw_write512, rw, 7733248U);
+
+        in.faders[0] = in.faders[1] = in.faders[2] = in.faders[3] = 0.72f;
+        in.buttons = SP1_BTN_FN | SP1_BTN_VOL_DOWN;
+        in.usb_vbus = true;
+        sp1_board_apply_inputs(&g_soc, &in);
+        nrf_reset(&g_soc, vtor, (1U << 20));
+        run_ms(&g_soc, 150U);
+        in.buttons = 0U;
+        sp1_board_apply_inputs(&g_soc, &in);
+        run_ms(&g_soc, 1200U);
+
+        g_soc.usbh_msc_sample_buf[511] = '\0';
+        printf("  [MSC Virtual RO] state=%u VID=0x%04X PID=0x%04X bcd=0x%04X max_mA=%u msc=%u tur=%u last_lba=%u read_ok=%u\n",
+               g_soc.usbh_state, g_soc.usbh_vid, g_soc.usbh_pid, g_soc.usbh_bcd,
+               g_soc.usbh_max_power_ma, g_soc.usbh_has_msc, g_soc.usbh_msc_tur_ok,
+               g_soc.usbh_msc_last_lba, g_soc.usbh_msc_read_ok);
+        if (g_soc.cpu.halt_reason != CM4_HALT_NONE || g_soc.cpu.undef_count != 0U ||
+            g_soc.usbh_state != 7U || g_soc.usbh_vid != 0x1209U || g_soc.usbh_pid != 0x5352U ||
+            g_soc.usbh_bcd != 0x0103U || g_soc.usbh_max_power_ma > 100U ||
+            !g_soc.usbh_has_msc || !g_soc.usbh_msc_tur_ok || !g_soc.usbh_msc_read_ok ||
+            g_soc.usbh_msc_last_lba != 32767U ||
+            strstr((const char *)g_soc.usbh_msc_sample_buf, "DUBSPECIAL") == NULL) {
+            fprintf(stderr, "FAIL: MSC Virtual RO parity check failed!\n");
+            fails++;
+        }
+
+        /* Hold T1 + T2 for 2200 ms -> triggers mkfs_fat32() via real ARM SPIM3 + RW write512 callback */
+        in.buttons = SP1_BTN_T1 | SP1_BTN_T2;
+        sp1_board_apply_inputs(&g_soc, &in);
+        run_ms(&g_soc, 2200U);
+        in.buttons = 0U;
+        sp1_board_apply_inputs(&g_soc, &in);
+        run_ms(&g_soc, 1500U);
+
+        uint8_t mbr[512], bpb[512];
+        emu_rw_read512(rw, 0U, mbr);
+        emu_rw_read512(rw, 2048U, bpb);
+        printf("  [MSC mkfs_fat32] wr_blks=%u unique=%u re_enum_last_lba=%u label=%.11s\n",
+               g_soc.emmc_blocks_written, rw->unique_written, g_soc.usbh_msc_last_lba, &bpb[71]);
+        if (g_soc.cpu.halt_reason != CM4_HALT_NONE || g_soc.cpu.undef_count != 0U ||
+            g_soc.emmc_blocks_written < 1500U || rw->unique_written < 1500U ||
+            mbr[510] != 0x55U || mbr[511] != 0xAAU ||
+            memcmp(&bpb[71], "DUBSPECIAL ", 11U) != 0 ||
+            g_soc.usbh_state != 7U || g_soc.usbh_msc_last_lba != 7733247U) {
+            fprintf(stderr, "FAIL: MSC mkfs_fat32 RW eMMC parity check failed!\n");
+            fails++;
+        }
+        free(rw);
+    }
+
+    /* --- 7. Real FAT32 Mode 1 & Mode 2 Audio Playback (with /tracks/, /stems/, and ._* AppleDouble) --- */
+    {
+        emu_rw_disk_t *f32 = (emu_rw_disk_t *)calloc(1U, sizeof(*f32));
+        if (!f32) return fails + 1;
+        emu_build_demo_fat32(f32);
+
+        /* Mode 1 (••) */
+        nrf_init(&g_soc);
+        g_soc.cpu.on_undef = on_undef_log;
+        load_hex_or_bin(&g_soc, bin_path, &vtor);
+        nrf_attach_emmc_rw(&g_soc, emu_rw_read512, emu_rw_write512, f32, f32->total_blocks);
+        memset(&cap, 0, sizeof(cap));
+        g_soc.audio_cb = audio_sink;
+        g_soc.audio_ctx = &cap;
+        in.faders[0] = in.faders[1] = in.faders[2] = in.faders[3] = 0.72f;
+        in.buttons = 0U;
+        in.usb_vbus = true;
+        sp1_board_apply_inputs(&g_soc, &in);
+        nrf_reset(&g_soc, vtor, (1U << 20));
+        run_ms(&g_soc, 1500U);
+        cap.frames = 0U; cap.sum_sq = 0.0; cap.peak = 0.0f; cap.nan_count = 0U;
+        in.buttons = SP1_BTN_FN; sp1_board_apply_inputs(&g_soc, &in); run_ms(&g_soc, 60U);
+        in.buttons = SP1_BTN_FN | SP1_BTN_PLAY; sp1_board_apply_inputs(&g_soc, &in); run_ms(&g_soc, 100U);
+        in.buttons = SP1_BTN_FN; sp1_board_apply_inputs(&g_soc, &in); run_ms(&g_soc, 60U);
+        in.buttons = 0U; sp1_board_apply_inputs(&g_soc, &in);
+        run_ms(&g_soc, 1000U);
+        double m1_f32_rms = cap.frames ? sqrt(cap.sum_sq / (double)cap.frames) : 0.0;
+        printf("  [M1 FAT32] halt=%u undef=%u emmc_rd=%u i2s_rms=%.5f\n",
+               g_soc.cpu.halt_reason, g_soc.cpu.undef_count, g_soc.emmc_blocks_read, m1_f32_rms);
+        if (g_soc.cpu.halt_reason != CM4_HALT_NONE || g_soc.cpu.undef_count != 0U ||
+            g_soc.emmc_blocks_read == 0U || m1_f32_rms <= 0.001 || cap.nan_count > 0U) {
+            print_diag_log(&g_soc);
+            fprintf(stderr, "FAIL: M1 FAT32 playback check failed!\n");
+            fails++;
+        }
+
+        /* Mode 2 (•• + T1): 4-stem QOA + 4 ._* AppleDouble */
+        nrf_init(&g_soc);
+        g_soc.cpu.on_undef = on_undef_log;
+        load_hex_or_bin(&g_soc, bin_path, &vtor);
+        nrf_attach_emmc_rw(&g_soc, emu_rw_read512, emu_rw_write512, f32, f32->total_blocks);
+        memset(&cap, 0, sizeof(cap));
+        g_soc.audio_cb = audio_sink;
+        g_soc.audio_ctx = &cap;
+        in.faders[0] = in.faders[1] = in.faders[2] = in.faders[3] = 0.85f;
+        in.buttons = SP1_BTN_FN | SP1_BTN_T1;
+        sp1_board_apply_inputs(&g_soc, &in);
+        nrf_reset(&g_soc, vtor, (1U << 20));
+        run_ms(&g_soc, 600U);
+        in.buttons = 0U;
+        sp1_board_apply_inputs(&g_soc, &in);
+        run_ms(&g_soc, 1000U);
+        cap.frames = 0U; cap.sum_sq = 0.0; cap.peak = 0.0f; cap.nan_count = 0U;
+        in.buttons = SP1_BTN_FN; sp1_board_apply_inputs(&g_soc, &in); run_ms(&g_soc, 60U);
+        in.buttons = SP1_BTN_FN | SP1_BTN_PLAY; sp1_board_apply_inputs(&g_soc, &in); run_ms(&g_soc, 100U);
+        in.buttons = SP1_BTN_FN; sp1_board_apply_inputs(&g_soc, &in); run_ms(&g_soc, 60U);
+        in.buttons = 0U; sp1_board_apply_inputs(&g_soc, &in);
+        run_ms(&g_soc, 1000U);
+        double m2_f32_rms = cap.frames ? sqrt(cap.sum_sq / (double)cap.frames) : 0.0;
+        printf("  [M2 FAT32 Stems] halt=%u undef=%u emmc_rd=%u i2s_rms=%.5f\n",
+               g_soc.cpu.halt_reason, g_soc.cpu.undef_count, g_soc.emmc_blocks_read, m2_f32_rms);
+        if (g_soc.cpu.halt_reason != CM4_HALT_NONE || g_soc.cpu.undef_count != 0U ||
+            g_soc.emmc_blocks_read == 0U || m2_f32_rms <= 0.001 || cap.nan_count > 0U) {
+            print_diag_log(&g_soc);
+            fprintf(stderr, "FAIL: M2 FAT32 stem playback check failed!\n");
+            fails++;
+        }
+        free(f32);
+    }
+
     return fails;
 }
 
@@ -963,11 +1378,12 @@ static uint32_t parse_key_token(const char *tok) {
 }
 
 static int probe_binary(const char *path, uint32_t ms, bool power_fn, const char *keys_arg,
+                        const char *boot_keys_arg, bool fat32_demo,
                         bool usb_tone, bool usb_vbus, bool window_stats) {
     (void)window_stats;
-    printf("=== Probing firmware: %s (%u ms, usb=%u, power_fn=%u, usb_tone=%u, keys=%s) ===\n",
+    printf("=== Probing firmware: %s (%u ms, usb=%u, power_fn=%u, usb_tone=%u, keys=%s, boot_keys=%s) ===\n",
            path, ms, usb_vbus ? 1U : 0U, power_fn ? 1U : 0U, usb_tone ? 1U : 0U,
-           keys_arg ? keys_arg : "none");
+           keys_arg ? keys_arg : "none", boot_keys_arg ? boot_keys_arg : "none");
     nrf_init(&g_soc);
     g_soc.cpu.on_undef = on_undef_log;
     uint32_t vtor = NRF_APP_BASE;
@@ -975,7 +1391,16 @@ static int probe_binary(const char *path, uint32_t ms, bool power_fn, const char
         fprintf(stderr, "  FAIL: could not load %s\n", path);
         return 1;
     }
-    nrf_attach_emmc(&g_soc, nrf_emmc_default_read512_cb, &g_soc, 7733248U);
+    emu_rw_disk_t *demo_disk = NULL;
+    if (fat32_demo) {
+        demo_disk = (emu_rw_disk_t *)calloc(1U, sizeof(*demo_disk));
+        if (demo_disk) {
+            emu_build_demo_fat32(demo_disk);
+            nrf_attach_emmc_rw(&g_soc, emu_rw_read512, emu_rw_write512, demo_disk, demo_disk->total_blocks);
+        }
+    } else {
+        nrf_attach_emmc(&g_soc, nrf_emmc_default_read512_cb, &g_soc, 7733248U);
+    }
     printf("  Loaded vtor=0x%08X init_SP=0x%08X reset_PC=0x%08X\n",
            vtor,
            g_soc.flash[vtor] | (g_soc.flash[vtor+1]<<8) | (g_soc.flash[vtor+2]<<16) | (g_soc.flash[vtor+3]<<24),
@@ -986,9 +1411,20 @@ static int probe_binary(const char *path, uint32_t ms, bool power_fn, const char
     g_soc.audio_cb = audio_sink;
     g_soc.audio_ctx = &cap;
 
+    uint32_t boot_mask = boot_keys_arg ? parse_key_token(boot_keys_arg) : 0U;
+    /* Convenience aliases matching CLI examples: --keys FN,VOL_DOWN or --power-fn --keys VOL_DOWN */
+    if (boot_mask == 0U && keys_arg) {
+        if (streq_ci(keys_arg, "FN,VOL_DOWN") || streq_ci(keys_arg, "FN+VOL_DOWN") ||
+            (power_fn && (streq_ci(keys_arg, "VOL_DOWN") || streq_ci(keys_arg, "VOL-")))) {
+            boot_mask = SP1_BTN_FN | SP1_BTN_VOL_DOWN;
+            keys_arg = NULL;
+            power_fn = false;
+        }
+    }
+
     sp1_inputs_t in = {
         .faders = { 0.72f, 0.72f, 0.72f, 0.72f },
-        .buttons = 0,
+        .buttons = boot_mask,
         .vbat_mv = 3920,
         .hp_plugged = false,
         .usb_vbus = usb_vbus
@@ -1004,6 +1440,14 @@ static int probe_binary(const char *path, uint32_t ms, bool power_fn, const char
     uint32_t total_q = ms_to_quanta(ms);
     uint32_t used_q = 0U;
 
+    if (boot_mask != 0U) {
+        uint32_t q_b = ms_to_quanta(150U);
+        probe_step_quanta(&g_soc, &ps, q_b);
+        in.buttons = 0U;
+        sp1_board_apply_inputs(&g_soc, &in);
+        used_q += q_b;
+    }
+
     if (power_fn) {
         uint32_t q_pre = ms_to_quanta(200U);
         uint32_t q_fn  = ms_to_quanta(1600U);
@@ -1017,7 +1461,7 @@ static int probe_binary(const char *path, uint32_t ms, bool power_fn, const char
         probe_step_quanta(&g_soc, &ps, q_rel);
         used_q += q_pre + q_fn + q_rel;
     } else if (keys_arg && keys_arg[0]) {
-        uint32_t q_boot = ms_to_quanta((ms > 1200U) ? 1000U : (ms / 2U));
+        uint32_t q_boot = ms_to_quanta((ms > 1500U) ? 1300U : (ms / 2U));
         probe_step_quanta(&g_soc, &ps, q_boot);
         used_q += q_boot;
     }
@@ -1032,15 +1476,35 @@ static int probe_binary(const char *path, uint32_t ms, bool power_fn, const char
             if (comma) *comma = '\0';
             uint32_t bmask = parse_key_token(kp);
             if (bmask != 0U) {
-                uint32_t q_hold = ms_to_quanta(120U);
-                uint32_t q_gap  = ms_to_quanta(160U);
-                in.buttons = bmask;
-                sp1_board_apply_inputs(&g_soc, &in);
-                probe_step_quanta(&g_soc, &ps, q_hold);
-                in.buttons = 0U;
-                sp1_board_apply_inputs(&g_soc, &in);
-                probe_step_quanta(&g_soc, &ps, q_gap);
-                used_q += q_hold + q_gap;
+                if ((bmask & SP1_BTN_FN) != 0U && (bmask & ~SP1_BTN_FN) != 0U) {
+                    uint32_t q_fn   = ms_to_quanta(60U);
+                    uint32_t q_hold = ms_to_quanta(100U);
+                    uint32_t q_rel  = ms_to_quanta(60U);
+                    uint32_t q_gap  = ms_to_quanta(160U);
+                    in.buttons = SP1_BTN_FN;
+                    sp1_board_apply_inputs(&g_soc, &in);
+                    probe_step_quanta(&g_soc, &ps, q_fn);
+                    in.buttons = bmask;
+                    sp1_board_apply_inputs(&g_soc, &in);
+                    probe_step_quanta(&g_soc, &ps, q_hold);
+                    in.buttons = SP1_BTN_FN;
+                    sp1_board_apply_inputs(&g_soc, &in);
+                    probe_step_quanta(&g_soc, &ps, q_rel);
+                    in.buttons = 0U;
+                    sp1_board_apply_inputs(&g_soc, &in);
+                    probe_step_quanta(&g_soc, &ps, q_gap);
+                    used_q += q_fn + q_hold + q_rel + q_gap;
+                } else {
+                    uint32_t q_hold = ms_to_quanta(120U);
+                    uint32_t q_gap  = ms_to_quanta(160U);
+                    in.buttons = bmask;
+                    sp1_board_apply_inputs(&g_soc, &in);
+                    probe_step_quanta(&g_soc, &ps, q_hold);
+                    in.buttons = 0U;
+                    sp1_board_apply_inputs(&g_soc, &in);
+                    probe_step_quanta(&g_soc, &ps, q_gap);
+                    used_q += q_hold + q_gap;
+                }
             }
             kp = comma ? (comma + 1) : NULL;
         }
@@ -1076,8 +1540,10 @@ static int probe_binary(const char *path, uint32_t ms, bool power_fn, const char
     printf("  Telemetry: cpu_win_min=%.1f%% cpu_win_max=%.1f%% cpu_ss=[%.1f%%..%.1f%%] sram_min=%u sram_max=%u sram_downs=%u\n",
            ps.cpu_win_min, ps.cpu_win_max, ps.cpu_ss_min, ps.cpu_ss_max,
            ps.sram_min, ps.sram_max, ps.sram_downs);
-    printf("  USB: usbh_state=%u vid:pid=%04X:%04X uac_out=%u uac2=%u uac_ch=%u uac_in=%u isoin_pkts=%u isoout_pkts=%u cdc=%u epout_en=0x%03X usb_in_frames=%u\n",
-           g_soc.usbh_state, g_soc.usbh_vid, g_soc.usbh_pid, uac_out, g_soc.usbh_uac_is_uac2,
+    printf("  USB: usbh_state=%u vid:pid=%04X:%04X bcd=0x%04X max_power_ma=%u usbd_msc=%u msc_tur_ok=%u msc_last_lba=%u msc_read_ok=%u uac_out=%u uac2=%u uac_ch=%u uac_in=%u isoin_pkts=%u isoout_pkts=%u cdc=%u epout_en=0x%03X usb_in_frames=%u\n",
+           g_soc.usbh_state, g_soc.usbh_vid, g_soc.usbh_pid, g_soc.usbh_bcd, g_soc.usbh_max_power_ma,
+           g_soc.usbh_has_msc, g_soc.usbh_msc_tur_ok, g_soc.usbh_msc_last_lba, g_soc.usbh_msc_read_ok,
+           uac_out, g_soc.usbh_uac_is_uac2,
            uac_ch, g_soc.usbh_has_uac_in, g_soc.usbh_isoin_packets, g_soc.usbh_iso_packets,
            g_soc.usbh_has_cdc, g_soc.usbd_epouten, ps.usb_in_frames);
     if (g_soc.usbh_has_cdc && g_soc.usbh_state == 7U) {
@@ -1134,6 +1600,7 @@ static int probe_binary(const char *path, uint32_t ms, bool power_fn, const char
         }
         printf("\n");
     }
+    if (demo_disk) free(demo_disk);
     return (g_soc.cpu.halt_reason == CM4_HALT_UNDEF) ? 1 : 0;
 }
 
@@ -1143,12 +1610,16 @@ int main(int argc, char **argv) {
         uint32_t ms = 1200U;
         bool power_fn = false;
         const char *keys_arg = NULL;
+        const char *boot_keys_arg = NULL;
+        bool fat32_demo = false;
         bool usb_tone = false;
         bool usb_vbus = true;
         bool window_stats = false;
         for (int i = 3; i < argc; i++) {
             if (strcmp(argv[i], "--power-fn") == 0) {
                 power_fn = true;
+            } else if (strcmp(argv[i], "--fat32-demo") == 0) {
+                fat32_demo = true;
             } else if (strcmp(argv[i], "--usb-tone") == 0) {
                 usb_tone = true;
             } else if (strcmp(argv[i], "--no-usb") == 0) {
@@ -1159,11 +1630,15 @@ int main(int argc, char **argv) {
                 keys_arg = argv[++i];
             } else if (strncmp(argv[i], "--keys=", 7) == 0) {
                 keys_arg = argv[i] + 7;
+            } else if (strcmp(argv[i], "--boot-keys") == 0 && i + 1 < argc) {
+                boot_keys_arg = argv[++i];
+            } else if (strncmp(argv[i], "--boot-keys=", 12) == 0) {
+                boot_keys_arg = argv[i] + 12;
             } else if (isdigit((unsigned char)argv[i][0])) {
                 ms = (uint32_t)atoi(argv[i]);
             }
         }
-        return probe_binary(bin_path, ms, power_fn, keys_arg, usb_tone, usb_vbus, window_stats);
+        return probe_binary(bin_path, ms, power_fn, keys_arg, boot_keys_arg, fat32_demo, usb_tone, usb_vbus, window_stats);
     }
     const char *bin = (argc >= 2) ? argv[1] : "build/arm/dub_special.bin";
     const char *wav = (argc >= 3) ? argv[2] : "build/host/emu_m1_siren.wav";

@@ -280,7 +280,7 @@ static void mode1_service_wheel_up(mode1_stem_deck_t *m) {
         emmc_stream_deck_service_io(&m->deck);
     }
     if (wheel_up_consume_drop(wu)) {
-        if (wu->is_emmc_target && m->deck.album.valid) {
+        if (wu->is_emmc_target && emmc_album_is_valid(&m->deck.album)) {
             mode1_set_playing(m, true);
         }
     }
@@ -498,7 +498,7 @@ void mode1_handle_controls(mode1_stem_deck_t *m,
             m->echo_warp_active = false;
             m->echo_warp_dir = 0;
             m->echo_warp_offset = 0.0f;
-            bool is_emmc = m->deck.album.valid && m->deck.album.num_songs > 0U;
+            bool is_emmc = emmc_album_is_valid(&m->deck.album) && m->deck.album.num_songs > 0U;
             if (is_emmc && m->deck.playing) {
                 m->deck.playing = false;
                 __DSB();
@@ -506,7 +506,7 @@ void mode1_handle_controls(mode1_stem_deck_t *m,
             wheel_up_trigger(&m->dsp->wheel_up, is_emmc);
         } else if ((ev->combo_tap_mask & SP1_BTN_FWD) != 0U) {
             m->rwd_tap_pending = false;
-            if (!m->deck.album.has_stem_songs) {
+            if (!emmc_album_has_stems(&m->deck.album)) {
                 r1_qoa_rom_trigger_no_stems(&m->voice_prompt);
             } else {
                 (void)emmc_stream_deck_step_song(&m->deck, 1, m->deck.playing);
@@ -529,9 +529,9 @@ void mode1_handle_controls(mode1_stem_deck_t *m,
 
     if (m->rwd_tap_pending && (int32_t)(now_ms - m->rwd_tap_deadline_ms) >= 0) {
         m->rwd_tap_pending = false;
-        if (!m->deck.album.has_stem_songs) {
+        if (!emmc_album_has_stems(&m->deck.album)) {
             r1_qoa_rom_trigger_no_stems(&m->voice_prompt);
-        } else if (m->deck.album.valid && m->deck.album.num_songs > 0U) {
+        } else if (emmc_album_is_valid(&m->deck.album) && m->deck.album.num_songs > 0U) {
             if (emmc_stream_deck_elapsed_frames(&m->deck) > (3U * (uint32_t)SP1_SAMPLE_RATE)) {
                 mode1_select_song(m, m->deck.song_idx, m->deck.playing);
             } else {
@@ -569,10 +569,10 @@ void mode1_handle_controls(mode1_stem_deck_t *m,
             if (m->dsp && wheel_up_is_muting_dry(&m->dsp->wheel_up)) {
                 bool was_emmc = m->dsp->wheel_up.is_emmc_target;
                 wheel_up_cancel(&m->dsp->wheel_up);
-                if (was_emmc && m->deck.album.valid) {
+                if (was_emmc && emmc_album_is_valid(&m->deck.album)) {
                     mode1_set_playing(m, true);
                 }
-            } else if (m->deck.album.valid && m->deck.album.has_stem_songs) {
+            } else if (emmc_album_is_valid(&m->deck.album) && emmc_album_has_stems(&m->deck.album)) {
                 mode1_set_playing(m, !m->deck.playing);
             } else {
                 r1_qoa_rom_trigger_no_stems(&m->voice_prompt);
@@ -1123,18 +1123,18 @@ void mode1_apply_ctrl_cmd(mode1_stem_deck_t *m,
             if (cmd->arg0 == 0U) {
                 mode1_set_playing(m, false);
             } else if (cmd->arg0 == 1U) {
-                if (m->deck.album.has_stem_songs) {
+                if (emmc_album_has_stems(&m->deck.album)) {
                     mode1_set_playing(m, true);
                 } else {
                     r1_qoa_rom_trigger_no_stems(&m->voice_prompt);
                 }
             } else if (cmd->arg0 == 2U) {
-                if (m->deck.album.has_stem_songs) {
+                if (emmc_album_has_stems(&m->deck.album)) {
                     mode1_set_playing(m, !m->deck.playing);
                 } else {
                     r1_qoa_rom_trigger_no_stems(&m->voice_prompt);
                 }
-            } else if (cmd->arg0 == 3U && m->deck.album.valid && m->deck.album.num_songs > 0U) {
+            } else if (cmd->arg0 == 3U && emmc_album_is_valid(&m->deck.album) && m->deck.album.num_songs > 0U) {
                 mode1_select_song(m, (uint32_t)(cmd->val_u16 % m->deck.album.num_songs), true);
             }
             break;

@@ -33,7 +33,7 @@ sp1_boot_choice_t sp1_boot_decode_chord(uint32_t buttons_mask) {
         return SP1_BOOT_MODE3_UNIT_B; /* Mode 4: MIDI Unit 2 (•• + T4) */
     }
     if ((buttons_mask & SP1_BTN_VOL_DOWN) != 0U) {
-        return SP1_BOOT_TRANSFER; /* R1TX Transfer Mode (•• + Vol-) */
+        return SP1_BOOT_TRANSFER; /* USB Drive Mode (•• + Vol-) */
     }
     return SP1_BOOT_MODE4; /* Mode 1 default: 4-Way Preamp (•• alone / none) */
 }

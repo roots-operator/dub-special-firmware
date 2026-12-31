@@ -26,7 +26,7 @@
 #include "../hal/hal_saadc.h"
 #include "../hal/hal_trs_midi.h"
 #include "../hal/hal_usbd_midi1.h"
-#include "../hal/hal_usbd_transfer.h"
+#include "../hal/hal_usbd_msc.h"
 #include "../hal/hal_usbd_uac1.h"
 #include "../hal/midi_router.h"
 #include "../hal/sp1_live_state.h"
@@ -283,18 +283,18 @@ static void app_build_live_packets(const hal_saadc_sample_t *sa,
         siren_p = m->siren_preset;
         synare_p = m->synare_preset;
         subpage = m->fx_page ? 1U : 0U;
-        live->song_idx = (m->deck.album.valid && m->deck.has_playable_song) ? (uint8_t)(m->deck.song_idx & 0xFFU) : 0xFFU;
+        live->song_idx = (emmc_album_is_valid(&m->deck.album) && m->deck.has_playable_song) ? (uint8_t)(m->deck.song_idx & 0xFFU) : 0xFFU;
         fxp->song_idx = live->song_idx;
-        if (m->deck.album.valid && m->deck.has_playable_song) {
+        if (emmc_album_is_valid(&m->deck.album) && m->deck.has_playable_song) {
             uint32_t el = emmc_stream_deck_elapsed_seconds(&m->deck);
             uint32_t du = emmc_stream_deck_duration_seconds(&m->deck);
             fxp->track_elapsed_s = (el > 0xFFFFU) ? 0xFFFFU : (uint16_t)el;
             fxp->track_duration_s = (du > 0xFFFFU) ? 0xFFFFU : (uint16_t)du;
             fxp->track_codec_str = (uint8_t)((m->deck.active_codec & 0x0FU) |
                                              ((m->deck.album.active_meta.stream_count & 0x0FU) << 4));
-            if (m->deck.album.has_stem_songs) fxp->track_flags |= SP1_TRACK_FLAG_HAS_STEMS;
+            if (emmc_album_has_stems(&m->deck.album)) fxp->track_flags |= SP1_TRACK_FLAG_HAS_STEMS;
             if (m->deck.album.active_meta.flags & R1_SONG_FLAG_READONLY) fxp->track_flags |= SP1_TRACK_FLAG_READONLY;
-            if (m->deck.album.is_sp1f) fxp->track_flags |= SP1_TRACK_FLAG_IS_SP1F;
+            if (emmc_album_is_sp1f(&m->deck.album)) fxp->track_flags |= SP1_TRACK_FLAG_IS_SP1F;
         }
         fxp->echo_time_u16 = norm_to_u16(m->echo_time_norm, 1.0f);
         fxp->echo_fb_u16 = norm_to_u16((m->echo_fb - 0.15f) / (0.92f - 0.15f), 1.0f);
@@ -327,14 +327,14 @@ static void app_build_live_packets(const hal_saadc_sample_t *sa,
         siren_p = m->siren_preset;
         synare_p = m->synare_preset;
         subpage = m->fx_page ? 1U : 0U;
-        live->song_idx = (m->deck.album.valid && m->deck.has_playable_song) ? (uint8_t)(m->deck.song_idx & 0xFFU) : 0xFFU;
+        live->song_idx = (emmc_album_is_valid(&m->deck.album) && m->deck.has_playable_song) ? (uint8_t)(m->deck.song_idx & 0xFFU) : 0xFFU;
         fxp->song_idx = live->song_idx;
-        if (m->deck.album.has_stem_songs) {
+        if (emmc_album_has_stems(&m->deck.album)) {
             fxp->track_flags |= SP1_TRACK_FLAG_HAS_STEMS;
         } else {
             fxp->track_flags |= SP1_TRACK_FLAG_NO_STEMS;
         }
-        if (m->deck.album.valid && m->deck.has_playable_song) {
+        if (emmc_album_is_valid(&m->deck.album) && m->deck.has_playable_song) {
             uint32_t el = emmc_stream_deck_elapsed_seconds(&m->deck);
             uint32_t du = emmc_stream_deck_duration_seconds(&m->deck);
             fxp->track_elapsed_s = (el > 0xFFFFU) ? 0xFFFFU : (uint16_t)el;
@@ -342,7 +342,7 @@ static void app_build_live_packets(const hal_saadc_sample_t *sa,
             fxp->track_codec_str = (uint8_t)((m->deck.active_codec & 0x0FU) |
                                              ((m->deck.album.active_meta.stream_count & 0x0FU) << 4));
             if (m->deck.album.active_meta.flags & R1_SONG_FLAG_READONLY) fxp->track_flags |= SP1_TRACK_FLAG_READONLY;
-            if (m->deck.album.is_sp1f) fxp->track_flags |= SP1_TRACK_FLAG_IS_SP1F;
+            if (emmc_album_is_sp1f(&m->deck.album)) fxp->track_flags |= SP1_TRACK_FLAG_IS_SP1F;
         }
         fxp->echo_time_u16 = norm_to_u16(m->echo_time_norm, 1.0f);
         fxp->echo_fb_u16 = norm_to_u16(m->echo_fb_norm, 1.0f);
@@ -418,13 +418,15 @@ static void enforce_power_on_hold_3s(void) {
 #endif
 
 static void app_enter_transfer_mode(void) {
+    hal_emmc_stop_stream();
     hal_cybt_a2dp_power_off();
     hal_audio_stop();
     hal_trs_midi_set_enabled(false);
+    hal_charger_set_high_current(false);
     if (!hal_emmc_is_ready()) {
         (void)hal_emmc_init();
     }
-    hal_usbd_transfer_run(s_mode.xfer, sizeof(s_mode.xfer));
+    hal_usbd_msc_run(s_mode.xfer, sizeof(s_mode.xfer));
 }
 
 static void app_fill_track_info_pkt(uint16_t sub_page, uint8_t out32[SP1_LIVE_PACKET_BYTES]) {
@@ -440,7 +442,7 @@ static void app_fill_track_info_pkt(uint16_t sub_page, uint8_t out32[SP1_LIVE_PA
     } else if (s_boot_choice == SP1_BOOT_MODE1) {
         d = &s_mode.m1.deck;
     }
-    if (d && d->album.valid) {
+    if (d && emmc_album_is_valid(&d->album)) {
         pkt.song_count = d->album.num_songs;
         if (d->has_playable_song) {
             pkt.song_idx = (uint8_t)(d->song_idx & 0xFFU);
@@ -507,12 +509,12 @@ int main(void) {
         {
             const hal_emmc_info_t *ei = hal_emmc_info();
             uint8_t eflags = 0U;
-            if (ei->ready)                    eflags |= HAL_DIAG_EMMC_READY;
-            if (ei->high_capacity)            eflags |= HAL_DIAG_EMMC_HIGH_CAP;
-            if (s_mode.m1.deck.album.valid)   eflags |= HAL_DIAG_EMMC_ALBUM_VALID;
-            if (s_mode.m1.deck.playing)       eflags |= HAL_DIAG_EMMC_PLAYING;
+            if (ei->ready)                               eflags |= HAL_DIAG_EMMC_READY;
+            if (ei->high_capacity)                       eflags |= HAL_DIAG_EMMC_HIGH_CAP;
+            if (emmc_album_is_valid(&s_mode.m1.deck.album)) eflags |= HAL_DIAG_EMMC_ALBUM_VALID;
+            if (s_mode.m1.deck.playing)                  eflags |= HAL_DIAG_EMMC_PLAYING;
             hal_diag_set_emmc_status(eflags, s_mode.m1.deck.album.num_songs);
-            if (s_mode.m1.deck.album.valid) {
+            if (emmc_album_is_valid(&s_mode.m1.deck.album)) {
                 hal_diag_log_kv("ALBUM songs", s_mode.m1.deck.album.num_songs);
             } else {
                 hal_diag_log("ALBUM none");
@@ -536,12 +538,12 @@ int main(void) {
         {
             const hal_emmc_info_t *ei = hal_emmc_info();
             uint8_t eflags = 0U;
-            if (ei->ready)                    eflags |= HAL_DIAG_EMMC_READY;
-            if (ei->high_capacity)            eflags |= HAL_DIAG_EMMC_HIGH_CAP;
-            if (s_mode.m4.deck.album.valid)   eflags |= HAL_DIAG_EMMC_ALBUM_VALID;
-            if (s_mode.m4.deck.playing)       eflags |= HAL_DIAG_EMMC_PLAYING;
+            if (ei->ready)                               eflags |= HAL_DIAG_EMMC_READY;
+            if (ei->high_capacity)                       eflags |= HAL_DIAG_EMMC_HIGH_CAP;
+            if (emmc_album_is_valid(&s_mode.m4.deck.album)) eflags |= HAL_DIAG_EMMC_ALBUM_VALID;
+            if (s_mode.m4.deck.playing)                  eflags |= HAL_DIAG_EMMC_PLAYING;
             hal_diag_set_emmc_status(eflags, s_mode.m4.deck.album.num_songs);
-            if (s_mode.m4.deck.album.valid) {
+            if (emmc_album_is_valid(&s_mode.m4.deck.album)) {
                 hal_diag_log_kv("ALBUM songs", s_mode.m4.deck.album.num_songs);
             } else {
                 hal_diag_log("ALBUM none");
@@ -637,10 +639,10 @@ int main(void) {
                 if (s_boot_choice == SP1_BOOT_MODE1) {
                     const hal_emmc_info_t *ei = hal_emmc_info();
                     uint8_t eflags = 0U;
-                    if (ei->ready)                  eflags |= HAL_DIAG_EMMC_READY;
-                    if (ei->high_capacity)          eflags |= HAL_DIAG_EMMC_HIGH_CAP;
-                    if (s_mode.m1.deck.album.valid) eflags |= HAL_DIAG_EMMC_ALBUM_VALID;
-                    if (s_mode.m1.deck.playing)     eflags |= HAL_DIAG_EMMC_PLAYING;
+                    if (ei->ready)                               eflags |= HAL_DIAG_EMMC_READY;
+                    if (ei->high_capacity)                       eflags |= HAL_DIAG_EMMC_HIGH_CAP;
+                    if (emmc_album_is_valid(&s_mode.m1.deck.album)) eflags |= HAL_DIAG_EMMC_ALBUM_VALID;
+                    if (s_mode.m1.deck.playing)                  eflags |= HAL_DIAG_EMMC_PLAYING;
                     hal_diag_set_emmc_status(eflags, s_mode.m1.deck.album.num_songs);
                     hal_diag_set_uac1_fill((uint16_t)(s_mode.m1.deck.ring_head - s_mode.m1.deck.ring_tail));
                     if (s_mode.m1.deck.ring_starve_count != last_m1_starve &&
@@ -654,10 +656,10 @@ int main(void) {
                     if (s_boot_choice == SP1_BOOT_MODE4) {
                         const hal_emmc_info_t *ei = hal_emmc_info();
                         uint8_t eflags = 0U;
-                        if (ei->ready)                  eflags |= HAL_DIAG_EMMC_READY;
-                        if (ei->high_capacity)          eflags |= HAL_DIAG_EMMC_HIGH_CAP;
-                        if (s_mode.m4.deck.album.valid) eflags |= HAL_DIAG_EMMC_ALBUM_VALID;
-                        if (s_mode.m4.deck.playing)     eflags |= HAL_DIAG_EMMC_PLAYING;
+                        if (ei->ready)                               eflags |= HAL_DIAG_EMMC_READY;
+                        if (ei->high_capacity)                       eflags |= HAL_DIAG_EMMC_HIGH_CAP;
+                        if (emmc_album_is_valid(&s_mode.m4.deck.album)) eflags |= HAL_DIAG_EMMC_ALBUM_VALID;
+                        if (s_mode.m4.deck.playing)                  eflags |= HAL_DIAG_EMMC_PLAYING;
                         hal_diag_set_emmc_status(eflags, s_mode.m4.deck.album.num_songs);
                         if (s_mode.m4.deck.ring_starve_count != last_m1_starve &&
                             (uint32_t)(now - last_starve_log_ms) >= 1000U) {

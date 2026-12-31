@@ -27,6 +27,7 @@ extern "C" {
 
 typedef void (*nrf_audio_cb_t)(void *ctx, float l, float r);
 typedef bool (*nrf_emmc_read512_cb_t)(void *ctx, uint32_t lba_512, uint8_t out512[512]);
+typedef bool (*nrf_emmc_write512_cb_t)(void *ctx, uint32_t lba_512, const uint8_t in512[512]);
 
 typedef struct {
     uint32_t tasks_start;
@@ -241,7 +242,29 @@ typedef struct {
     uint32_t usbh_iso_packets;
     uint32_t usbh_isoin_packets;
     uint32_t usbh_last_fb_10_14;
-    uint16_t usbh_vid, usbh_pid;
+    uint16_t usbh_vid, usbh_pid, usbh_bcd, usbh_max_power_ma;
+    uint8_t  usbh_has_msc, usbh_msc_in_ep, usbh_msc_out_ep;
+    uint8_t  usbh_msc_step, usbh_msc_sub;
+    uint8_t  usbh_msc_rx_pkt[64];
+    uint32_t usbh_msc_rx_len;
+    uint8_t  usbh_msc_in_buf[512];
+    uint16_t usbh_msc_in_len;
+    uint16_t usbh_msc_in_want;
+    uint8_t  usbh_msc_csw[13];
+    uint8_t  usbh_msc_csw_len;
+    uint32_t usbh_msc_tag;
+    uint8_t  usbh_msc_inquiry[36];
+    uint32_t usbh_msc_last_lba;
+    uint32_t usbh_msc_blk_bytes;
+    uint32_t usbh_msc_part_lba;
+    uint32_t usbh_msc_root_lba;
+    uint32_t usbh_msc_data_lba;
+    uint32_t usbh_msc_spc;
+    uint32_t usbh_msc_file_lba;
+    uint8_t  usbh_msc_tur_ok;
+    uint8_t  usbh_msc_read_ok;
+    uint8_t  usbh_msc_csw_err;
+    uint8_t  usbh_msc_sample_buf[512];
     int16_t  usbd_audio_l[SP1_EMU_USB_AUDIO_RING];
     int16_t  usbd_audio_r[SP1_EMU_USB_AUDIO_RING];
     uint32_t usbd_audio_wr, usbd_audio_rd;
@@ -263,7 +286,8 @@ typedef struct {
     uint32_t spim3_txd_ptr, spim3_txd_maxcnt, spim3_txd_amount;
     uint32_t spim3_ev_stopped, spim3_ev_endrx, spim3_ev_end, spim3_ev_endtx, spim3_ev_started;
     uint32_t spim3_pending_cycles;
-    nrf_emmc_read512_cb_t emmc_read_cb;
+    nrf_emmc_read512_cb_t  emmc_read_cb;
+    nrf_emmc_write512_cb_t emmc_write_cb;
     void    *emmc_ctx;
     uint32_t emmc_total_blocks;
     uint8_t  emmc_prev_clk;
@@ -323,6 +347,7 @@ uint32_t nrf_push_usbd_cdc_rx(nrf52840_t *s, const uint8_t *data, uint32_t len);
 int  nrf_pop_usbd_cdc_byte(nrf52840_t *s);
 uint32_t nrf_push_usb_audio_i16(nrf52840_t *s, const int16_t *interleaved_lr, uint32_t frames);
 void nrf_attach_emmc(nrf52840_t *s, nrf_emmc_read512_cb_t cb, void *ctx, uint32_t total_blocks_512);
+void nrf_attach_emmc_rw(nrf52840_t *s, nrf_emmc_read512_cb_t rcb, nrf_emmc_write512_cb_t wcb, void *ctx, uint32_t total_blocks_512);
 uint32_t nrf_get_sram_touched_bytes(const nrf52840_t *s);
 void nrf_update_gpio_leds(nrf52840_t *s);
 void nrf_refresh_pwm_leds(nrf52840_t *s);

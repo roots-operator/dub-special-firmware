@@ -35,8 +35,30 @@ extern "C" {
 #define EMMC_DECK_SP1F_RING_SLOTS 7U
 #define EMMC_DECK_SP1F_BLOCKS_PER_SLOT 16U
 
+typedef struct {
+    uint32_t lba512;
+    uint32_t block_count;
+} emmc_fat32_extent_t;
+
+#define EMMC_FAT32_MAX_EXTENTS      1532U
+#define EMMC_FAT32_EXT_ARENA_OFFSET 53248U
+
+typedef struct {
+    uint16_t            ext_start[4];
+    uint16_t            ext_count[4];
+    uint8_t             pad[16];
+    emmc_fat32_extent_t pool[EMMC_FAT32_MAX_EXTENTS];
+} emmc_fat32_ext_table_t;
+
+_Static_assert(sizeof(emmc_fat32_ext_table_t) == 12288U,
+               "emmc_fat32_ext_table_t must be 12,288 bytes");
+_Static_assert(EMMC_FAT32_EXT_ARENA_OFFSET + sizeof(emmc_fat32_ext_table_t) == 65536U,
+               "emmc_fat32_ext_table_t must align to end of 65,536-B arena");
+
 typedef union {
     uint8_t sector_ring[EMMC_DECK_RING_SLOTS][EMMC_STOCK_SECTOR_SIZE] __attribute__((aligned(4)));
+    /* Note: sp1f occupies [0..59,391] (59,392 B) and is mutually exclusive with FAT32
+     * (Priority 1 SP1F vs Priority 2 FAT32); FAT32 playback only uses [0..53,247]. */
     struct {
         uint8_t raw[EMMC_DECK_SP1F_RING_SLOTS][EMMC_STOCK_SECTOR_SIZE] __attribute__((aligned(4)));
         int16_t pcm[R1_SP1F_CHANNELS][R1_SP1F_BLOCK_FRAMES];
@@ -56,9 +78,13 @@ typedef union {
             int32_t pcm4[4][2][R1_FLAC_PROFILE_A_BS]; /* 16,384 B for 4-stem Profile A */
         };
     } flac;
+    struct {
+        uint8_t                codec_reserved[EMMC_FAT32_EXT_ARENA_OFFSET];
+        emmc_fat32_ext_table_t ext;
+    } fat32;
 } emmc_deck_arena_t;
 
-_Static_assert(sizeof(emmc_deck_arena_t) == (EMMC_DECK_RING_SLOTS * EMMC_STOCK_SECTOR_SIZE),
+_Static_assert(sizeof(emmc_deck_arena_t) == 65536U,
                "emmc_deck_arena_t must remain exactly 65,536 bytes (0 B growth)");
 
 typedef union {
@@ -68,19 +94,20 @@ typedef union {
 } emmc_codec_state_t;
 
 typedef struct {
-    uint32_t byte_pos;
-    uint32_t audio_start;
-    uint32_t total_bytes;
-    uint16_t read_off;
-    uint16_t read_len;
-    uint16_t qoa_frame_rem;
-    uint16_t pcm_len;
-    uint16_t pcm_pos;
-    uint16_t blk_align;
-    uint8_t  qoa_slice_pos;
-    uint8_t  qoa_slice_len;
-    uint8_t  channels;
-    uint8_t  bps;
+    uint32_t          byte_pos;
+    uint32_t          cons_pos;
+    uint32_t          audio_start;
+    uint32_t          total_bytes;
+    volatile uint16_t read_off;
+    volatile uint16_t read_len;
+    uint16_t          qoa_frame_rem;
+    uint16_t          pcm_len;
+    uint16_t          pcm_pos;
+    uint16_t          blk_align;
+    uint8_t           qoa_slice_pos;
+    uint8_t           qoa_slice_len;
+    uint8_t           channels;
+    uint8_t           bps;
 } emmc_r1_str_st_t;
 
 typedef struct {
@@ -142,7 +169,7 @@ static inline uint32_t emmc_stream_deck_duration_seconds(const emmc_stream_deck_
 }
 
 static inline bool emmc_stream_deck_is_active(const emmc_stream_deck_t *d) {
-    return (d != NULL) && d->album.valid && d->has_playable_song && d->playing;
+    return (d != NULL) && emmc_album_is_valid(&d->album) && d->has_playable_song && d->playing;
 }
 
 /* Drains `n` stereo frames summed at exact 0 dB unity (all codecs & layouts).

@@ -43,6 +43,14 @@ extern "C" {
 #define R1_SONG_ORIGIN_STOCK 0U
 #define R1_SONG_ORIGIN_R1    1U
 #define R1_SONG_ORIGIN_SP1F  2U
+#define R1_SONG_ORIGIN_FAT32 3U
+
+#define EMMC_ALBUM_FLAG_VALID (1U << 0)
+#define EMMC_ALBUM_FLAG_SP1F  (1U << 1)
+#define EMMC_ALBUM_FLAG_STOCK (1U << 2)
+#define EMMC_ALBUM_FLAG_R1    (1U << 3)
+#define EMMC_ALBUM_FLAG_STEMS (1U << 4)
+#define EMMC_ALBUM_FLAG_FAT32 (1U << 5)
 
 #define R1_SONG_FLAG_READONLY  (1U << 0)
 #define R1_SONG_FLAG_HAS_LEVEL (1U << 1)
@@ -126,20 +134,68 @@ typedef struct {
 } emmc_active_track_meta_t;
 
 typedef struct {
-    bool                     valid;
-    bool                     is_sp1f;
-    bool                     has_stock_sector0;
-    bool                     has_r1_index;
-    bool                     has_stem_songs;
+    uint32_t fat_lba512;
+    uint32_t data_lba512;    /* LBA of cluster 2 */
+    uint32_t root_clus;      /* full 32-bit BPB_RootClus */
+    uint32_t total_clusters; /* valid cluster cap: 2 <= clus < total_clusters + 2 */
+} emmc_fat32_vol_t;
+
+_Static_assert(sizeof(emmc_fat32_vol_t) == 16U, "emmc_fat32_vol_t must be 16 bytes");
+
+typedef struct {
+    uint8_t                  album_flags; /* EMMC_ALBUM_FLAG_* */
     uint8_t                  num_songs;
-    uint8_t                  stock_count;
-    uint8_t                  r1_count;
-    uint32_t                 stock_album_len_sectors;
-    uint32_t                 r1_active_sb_lba;
-    uint32_t                 r1_seq_gen;
+    union {
+        struct {
+            uint8_t          stock_count;
+            uint8_t          r1_count;
+        };
+        struct {
+            uint8_t          sec_per_clus;
+            uint8_t          num_fats;
+        };
+    };
+    union {
+        struct {
+            uint32_t         stock_album_len_sectors;
+            uint32_t         r1_active_sb_lba;
+            uint32_t         r1_seq_gen;
+        };
+        emmc_fat32_vol_t     fat32;
+    };
     emmc_active_track_meta_t active_meta;
     emmc_unified_song_t      songs[EMMC_UNIFIED_MAX_SONGS];
 } emmc_unified_album_t;
+
+_Static_assert(offsetof(emmc_unified_album_t, active_meta) == 20U,
+               "emmc_unified_album_t header must remain 20 bytes (0 B net SRAM growth)");
+_Static_assert(sizeof(emmc_unified_album_t) == (20U + sizeof(emmc_active_track_meta_t) +
+               EMMC_UNIFIED_MAX_SONGS * sizeof(emmc_unified_song_t)),
+               "emmc_unified_album_t must have 0 B net SRAM growth");
+
+static inline bool emmc_album_is_valid(const emmc_unified_album_t *a) {
+    return (a != NULL) && ((a->album_flags & EMMC_ALBUM_FLAG_VALID) != 0U);
+}
+
+static inline bool emmc_album_is_sp1f(const emmc_unified_album_t *a) {
+    return (a != NULL) && ((a->album_flags & EMMC_ALBUM_FLAG_SP1F) != 0U);
+}
+
+static inline bool emmc_album_has_stock(const emmc_unified_album_t *a) {
+    return (a != NULL) && ((a->album_flags & EMMC_ALBUM_FLAG_STOCK) != 0U);
+}
+
+static inline bool emmc_album_has_r1(const emmc_unified_album_t *a) {
+    return (a != NULL) && ((a->album_flags & EMMC_ALBUM_FLAG_R1) != 0U);
+}
+
+static inline bool emmc_album_has_stems(const emmc_unified_album_t *a) {
+    return (a != NULL) && ((a->album_flags & EMMC_ALBUM_FLAG_STEMS) != 0U);
+}
+
+static inline bool emmc_album_is_fat32(const emmc_unified_album_t *a) {
+    return (a != NULL) && ((a->album_flags & EMMC_ALBUM_FLAG_FAT32) != 0U);
+}
 
 uint32_t r1_crc32_ieee(const void *data, size_t len);
 uint32_t r1_superblock_compute_crc(const uint8_t sb16k[R1_SUPERBLOCK_BYTES]);

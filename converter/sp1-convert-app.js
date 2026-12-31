@@ -1,14 +1,14 @@
 /*
- * (   (  ( dub+special )  )   ) — /convert v2 Read-First Sync Manager & Pure-JS Converter
+ * (   (  ( dub+special )  )   ) — /convert FAT32 USB Drive Manager & Pure-JS Converter
  *
  * Features:
- *   - Guided 1-button Connect SP-1 wizard (paired auto-probe, WebHID -> Transfer Mode -> WebUSB)
- *   - Full Factory Album (ALBUM_PRESENT) + R1 + SP1F inventory & 4-segment storage bar
+ *   - Direct FAT32 DUBSPECIAL drive workflow via File System Access API (`showDirectoryPicker`)
+ *   - Guided HOW_TO_FORMAT.TXT detection prompt (T1 + T2 2 s format chord in •• + Vol− mode)
+ *   - Platform-aware Save-to-Files / Drag-and-Drop + Ready-to-Drop .zip workflow for Safari/iOS/Android/Firefox
  *   - Multi-worker pool (2-4 workers) with parallel 4-stem encoding & live progress/ETA/Cancel
- *   - Safe Keep-Factory-Album default with inline wipe confirmation & soft-delete Undo
- *   - Focus-preserving inline Title/Artist editing (27-byte UTF-8 counter) + drag reorder
+ *   - Focus-preserving inline Title/Artist editing (27-byte UTF-8 counter) + drag reorder + soft delete
  *   - Local audio & 4-stem mute audition via shared AudioContext
- *   - Collapsible Activity & USB Debug Console with Copy Support Bundle & .log export
+ *   - Collapsible Activity & Drive Console with Copy Support Bundle & .log export
  *
  * SPDX-License-Identifier: MIT
  */
@@ -23,25 +23,24 @@
 
   // ---- State ----
   let queue = [];
-  // item: { id, origin: 'local'|'device-r1', name, artist, title, isStem, stemWav,
-  //   streamCount, channels, bitsPerSample, sampleRate, totalFrames, sourceFiles,
-  //   passthroughFile, encodedStreams, streamLba512, streamBytes, codec, ext,
-  //   blockParam, bpmX100, flags, passthrough, status, statusTone, progressPct,
-  //   pendingDelete, edited, encError, encVersion }
+  // item: { id, origin: 'local'|'device-fat32', relPath, folderName, fileName, streamNames,
+  //   name, artist, title, isStem, stemWav, streamCount, channels, bitsPerSample, sampleRate,
+  //   totalFrames, sourceFiles, passthroughFile, passthroughSize, encodedStreams, streamBytes,
+  //   codec, ext, blockParam, bpmX100, passthrough, status, statusTone, progressPct,
+  //   pendingDelete, edited, encError }
   let seqId = 1;
   let encodeVersion = 1;
-  let activeTransport = null;
-  let deviceState = null; // { cap, r1, stock, sp1f }
-  let factoryWipeConfirmed = false;
-  let factoryExpanded = null; // auto-decide on connect
-  let activeOp = null; // { kind: 'encode'|'sync', abortCtrl, startedMs, done, total }
+  let activeDriveHandle = null;
+  let driveState = null; // result of SP1Fat32Drive.readDriveInventory()
+  let activeOp = null; // { kind: 'encode'|'sync', abortCtrl, startedMs }
   let dragSrcId = null;
+  let syncCompleted = false;
 
   // Multi-worker pool
   const POOL_SIZE = Math.min(Math.max(2, (navigator.hardwareConcurrency || 4) - 1), 4);
-  let workers = []; // { w, ready, busy, jobId }
-  let workerJobs = []; // FIFO { job, resolve, reject }
-  let pendingWorkerMap = new Map(); // jobId -> { resolve, reject, onProgress, workerSlot }
+  let workers = []; // { idx, w, ready, busy, jobId }
+  let workerJobs = [];
+  let pendingWorkerMap = new Map();
   let workerPoolInit = false;
 
   // Audition player
@@ -72,7 +71,7 @@
 
   function matchesLogFilter(e) {
     if (logFilter === 'all') return true;
-    if (logFilter === 'usb') return e.cat === 'USB' || e.cat === 'HID' || e.cat === 'R1TX' || e.cat === 'INV';
+    if (logFilter === 'drive') return e.cat === 'USB' || e.cat === 'FAT32' || e.cat === 'INV';
     if (logFilter === 'codec') return e.cat === 'CODEC';
     if (logFilter === 'error') return e.level === 'warn' || e.level === 'error' || e.cat === 'ERR';
     return true;
@@ -81,7 +80,7 @@
   function updateConsoleHeader() {
     const title = $('consoleTitle');
     const summary = $('consoleSummary');
-    if (title) title.textContent = `${logOpen ? '▾' : '▸'} Activity & USB Console`;
+    if (title) title.textContent = `${logOpen ? '▾' : '▸'} Activity & Drive Console`;
     if (summary) {
       const last = logEntries[logEntries.length - 1];
       const warnTxt = warnErrCount > 0 ? ` · ${warnErrCount} warning/error` : '';
@@ -113,18 +112,16 @@
   }
 
   function buildSupportBundle() {
-    const cap = deviceState ? deviceState.cap : null;
-    const r1 = deviceState ? deviceState.r1 : null;
-    const stock = deviceState ? deviceState.stock : null;
+    const D = window.SP1Fat32Drive;
     const lines = [
       '=== dub+special /convert Support Log ===',
       `Time: ${new Date().toISOString()}`,
       `UA: ${navigator.userAgent}`,
-      `WebUSB: ${Boolean(navigator.usb)} | WebHID: ${Boolean(navigator.hid)} | Workers: ${POOL_SIZE}`,
+      `DirectoryPicker: ${Boolean(D && D.isSupported())} | Platform: ${D ? D.detectPlatform() : '?'} | Workers: ${POOL_SIZE}`,
       `Codec: ${$('selCodec') ? $('selCodec').value : '?'} | Headroom: ${$('chkHeadroom') && $('chkHeadroom').checked ? '-3 dB' : '0 dB'}`,
-      cap ? `Device cap: usable=${((cap.primaryLba - 16) * 512 / (1024 ** 3)).toFixed(2)} GB maxSongs=${cap.maxSongs} sbVer=${cap.sbVersion} ready=${cap.emmcReady}` : 'Device cap: disconnected',
-      r1 ? `R1 index: seqGen=${r1.seqGen} songs=${r1.numSongs} wipeStock=${r1.wipeStock} dataNextLba=${r1.dataNextLba512}` : 'R1 index: none',
-      stock ? `Factory album: ${stock.numSongs} tracks (${fmtBytes(stock.albumBytes)}) endMarker=${stock.endMarkerValid}` : 'Factory album: none',
+      driveState
+        ? `Drive: ${driveState.driveName} | needsFormat=${Boolean(driveState.needsFormat)} | tracks=${driveState.tracks.length} | usedBytes=${driveState.usedBytes}`
+        : 'Drive: none open',
       '--- Events ---',
       ...logEntries.map((e) => `[${e.ts}] [${e.cat}] (${e.level}) ${e.msg}`)
     ];
@@ -147,7 +144,7 @@
     if (n < 1024) return `${n} B`;
     if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
     if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
-    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
   }
 
   function fmtDur(frames, sr) {
@@ -249,7 +246,7 @@
       const strip = document.querySelector(`.stem-strip[data-id="${item.id}"]`);
       if (strip && item.isStem && gains.length === 4) {
         strip.hidden = false;
-        [...strip.querySelectorAll('.stem-btn')].forEach((sb, idx) => sb.classList.toggle('is-muted', false));
+        [...strip.querySelectorAll('.stem-btn')].forEach((sb) => sb.classList.toggle('is-muted', false));
       }
     } catch (err) {
       setStatus(`Preview unavailable for "${item.title}": ${err.message}`, 'warn');
@@ -270,32 +267,58 @@
     el.textContent = map[codec] || '';
   }
 
-  // ---- Storage Policy & Calculations ----
-  function getEffectiveWipeStock() {
-    if (deviceState && deviceState.r1 && deviceState.r1.wipeStock && !$('chkWipeR1').checked) return true;
-    if (!deviceState || !deviceState.stock) return !$('chkPreserveStock').checked;
-    return !$('chkPreserveStock').checked && factoryWipeConfirmed;
+  // ---- Platform-Aware Workflow Copy ----
+  function updatePlatformWorkflowCard(forceShow = null) {
+    const D = window.SP1Fat32Drive;
+    const canPicker = D.isSupported();
+    const plat = D.detectPlatform();
+    const card = $('fallbackWorkflowCard');
+    const titleEl = $('fallbackTitle');
+    const leadEl = $('fallbackLead');
+    const copyEl = $('fallbackCopyDesc');
+
+    if (plat === 'ios') {
+      if (titleEl) titleEl.textContent = 'iPhone / iPad Safari · Save to Files (DUBSPECIAL)';
+      if (leadEl) leadEl.textContent = 'Safari on iPhone and iPad cannot write folders directly. Convert below, download tracks or the Ready-to-Drop .zip, and save into DUBSPECIAL in the Files app.';
+      if (copyEl) copyEl.innerHTML = 'Open the <strong>Files</strong> app, extract or copy <code>tracks/</code>, <code>stems/</code>, and <code>playlist.json</code> into <code>DUBSPECIAL</code>, wait for Track LEDs to turn calm solid, then unplug.';
+    } else if (plat === 'android') {
+      if (titleEl) titleEl.textContent = 'Android · USB-C OTG Files (DUBSPECIAL)';
+      if (leadEl) leadEl.textContent = 'Convert your audio below, download tracks or the Ready-to-Drop .zip, then copy into DUBSPECIAL using your Android Files app over USB-C OTG.';
+      if (copyEl) copyEl.innerHTML = 'In your <strong>Files</strong> app, copy <code>tracks/</code>, <code>stems/</code>, and <code>playlist.json</code> into <code>DUBSPECIAL</code>, wait for Track LEDs to turn calm solid, and unmount/eject before unplugging.';
+    } else {
+      if (titleEl) titleEl.textContent = 'Safari / Firefox · Finder & Explorer Drag-and-Drop (DUBSPECIAL)';
+      if (leadEl) leadEl.textContent = 'Direct drive writing is available in Chrome, Edge, and Brave. On Safari or Firefox, convert tracks below, export the Ready-to-Drop .zip, and drag into DUBSPECIAL.';
+      if (copyEl) copyEl.innerHTML = 'Unzip and drag <code>tracks/</code>, <code>stems/</code>, and <code>playlist.json</code> onto <code>DUBSPECIAL</code> in Finder/Explorer, then <strong>Safely Eject</strong> before unplugging.';
+    }
+
+    if (forceShow !== null) {
+      card.hidden = !forceShow;
+    } else if (!canPicker && !activeDriveHandle) {
+      card.hidden = false;
+    }
   }
 
+  // ---- Storage Policy & Calculations (Decision 5: computed used bytes vs 3.68 GiB) ----
   function computeStorageStats() {
-    const C = window.SP1Codecs;
-    const cap = deviceState ? deviceState.cap : null;
-    const usable = cap ? Math.max(1, (cap.primaryLba - C.R1_DATA_BASE_WIPED_LBA) * 512) : 0;
-    const hasStock = Boolean(deviceState && deviceState.stock);
-    const wipeStock = getEffectiveWipeStock();
-    const wipeR1 = Boolean($('chkWipeR1') && $('chkWipeR1').checked);
-    const factoryBytes = (hasStock && !wipeStock) ? deviceState.stock.albumBytes : 0;
-    const factoryCount = (hasStock && !wipeStock) ? deviceState.stock.numSongs : 0;
+    const D = window.SP1Fat32Drive;
+    const capacityBytes = D.NOMINAL_CAPACITY_BYTES;
+    const maxTracks = D.MAX_TRACKS;
 
-    let r1LiveBytes = 0;
-    let r1DeletedBytes = 0;
-    let r1KeptCount = 0;
+    let driveKeptBytes = 0;
+    let driveKeptCount = 0;
+    let driveDeletedBytes = 0;
     for (const q of queue) {
-      if (q.origin !== 'device-r1') continue;
+      if (q.origin !== 'device-fat32') continue;
       const sz = (q.streamBytes || []).reduce((a, b) => a + (b || 0), 0);
-      if (wipeR1 || q.pendingDelete) r1DeletedBytes += sz;
-      else { r1LiveBytes += sz; r1KeptCount++; }
+      if (q.pendingDelete) driveDeletedBytes += sz;
+      else { driveKeptBytes += sz; driveKeptCount++; }
     }
+
+    const otherUsedBytes = driveState && !driveState.needsFormat
+      ? Math.max(0, (driveState.usedBytes || 0) - (driveKeptBytes + driveDeletedBytes))
+      : 0;
+    const driveUsedBytes = otherUsedBytes + driveKeptBytes;
+
     let queuedBytes = 0;
     let localCount = 0;
     for (const q of queue) {
@@ -312,179 +335,110 @@
         queuedBytes += Math.round((q.totalFrames * ch * rate) / 8);
       }
     }
-    const baseNextBytes = (deviceState && deviceState.r1 && !wipeR1)
-      ? Math.max(0, (deviceState.r1.dataNextLba512 - C.R1_DATA_BASE_WIPED_LBA) * 512)
-      : r1LiveBytes;
-    const reclaimBytes = (!wipeR1 && baseNextBytes > r1LiveBytes) ? (baseNextBytes - r1LiveBytes) : r1DeletedBytes;
-    const usedTotal = (hasStock && !wipeStock ? factoryBytes : 0) + r1LiveBytes + queuedBytes;
-    const freeBytes = cap ? Math.max(0, usable - usedTotal - (wipeR1 ? 0 : Math.max(0, baseNextBytes - r1LiveBytes - r1DeletedBytes))) : 0;
-    const totalTracks = factoryCount + r1KeptCount + localCount;
-    const maxSongs = cap ? cap.maxSongs : C.R1_MAX_SONGS;
-    const overflow = Boolean(cap && (usedTotal > usable || totalTracks > maxSongs));
+
+    const totalUsedAfter = driveUsedBytes + queuedBytes;
+    const freeBytes = Math.max(0, capacityBytes - totalUsedAfter);
+    const totalTracks = driveKeptCount + localCount;
+    const overflow = totalUsedAfter > capacityBytes || totalTracks > maxTracks;
     return {
-      cap, usable, factoryBytes, factoryCount, r1LiveBytes, reclaimBytes, queuedBytes,
-      freeBytes, totalTracks, maxSongs, overflow, wipeStock, wipeR1
+      capacityBytes,
+      driveUsedBytes,
+      queuedBytes,
+      totalUsedAfter,
+      freeBytes,
+      totalTracks,
+      maxTracks,
+      overflow
     };
   }
 
   function updateStorageAndFooterUi() {
+    const D = window.SP1Fat32Drive;
+    const canPicker = D.isSupported();
     const badge = $('sp1ConnBadge');
     const sub = $('deviceSubText');
-    const smartBtn = $('btnConnectSmart');
-    const bridgeToggle = $('btnBridgeToggle');
+    const openBtn = $('btnOpenDrive');
+    const wfToggle = $('btnWorkflowToggle');
     const connBar = $('connectedBar');
-    const exitBtn = $('btnExitXfer');
     const panel = $('storagePanel');
-    const wipeWrap = $('wipeR1Wrap');
-    const preserveWrap = $('preserveStockWrap');
-    const preserveChk = $('chkPreserveStock');
-    const preserveLbl = $('preserveStockLabel');
+    const ejectBanner = $('ejectReminder');
 
-    if (!activeTransport) {
-      badge.textContent = 'Disconnected';
+    openBtn.hidden = !canPicker;
+    wfToggle.hidden = false;
+
+    if (!activeDriveHandle) {
+      badge.textContent = 'No Drive Open';
       badge.className = 'conn-pill';
-      sub.textContent = 'Connect your SP-1 to view stored & factory tracks, or drop audio below to convert offline.';
-      smartBtn.hidden = !window.SP1R1tx.WebUsbR1txTransport.isSupported();
-      bridgeToggle.hidden = false;
+      sub.innerHTML = canPicker
+        ? 'Boot SP-1 in USB Drive Mode (<span class="chord-pill">•• + Vol−</span>) to open <code>DUBSPECIAL</code>, or convert audio offline below.'
+        : 'Convert audio locally in pure JS, then save or drag tracks onto your <code>DUBSPECIAL</code> SP-1 drive.';
       connBar.hidden = true;
-      exitBtn.disabled = true;
-      panel.hidden = true;
-      wipeWrap.hidden = true;
-    } else {
-      badge.textContent = `Connected (${activeTransport.name})`;
-      badge.className = 'conn-pill live';
-      sub.textContent = deviceState
-        ? `${((deviceState.cap.primaryLba - 16) * 512 / (1024 ** 3)).toFixed(2)} GB eMMC ready · Atomic R1TX sync`
-        : 'Connected — reading SP-1 catalog...';
-      smartBtn.hidden = true;
-      bridgeToggle.hidden = true;
-      $('connectWizard').hidden = true;
-      $('bridgePanel').hidden = true;
+      if (ejectBanner) ejectBanner.hidden = true;
+    } else if (driveState && driveState.needsFormat) {
+      badge.textContent = 'Setup Mode (Unformatted)';
+      badge.className = 'conn-pill warn';
+      sub.textContent = 'Detected HOW_TO_FORMAT.TXT — hold T1 + T2 for 2 s on your SP-1 to format as DUBSPECIAL.';
+      openBtn.hidden = true;
       connBar.hidden = false;
-      exitBtn.disabled = Boolean(activeOp);
+      if (ejectBanner) ejectBanner.hidden = true;
+    } else {
+      const name = (driveState && driveState.driveName) || activeDriveHandle.name || 'DUBSPECIAL';
+      badge.textContent = `Drive Open (${name})`;
+      badge.className = 'conn-pill live';
+      sub.textContent = `${name} mounted · Direct FAT32 sync (/tracks/, /stems/, /playlist.json)`;
+      openBtn.hidden = true;
+      connBar.hidden = false;
+      if (ejectBanner) ejectBanner.hidden = !syncCompleted;
     }
 
     const st = computeStorageStats();
-    if (deviceState && deviceState.cap) {
-      panel.hidden = false;
-      const pct = (v) => `${Math.min(100, (v / st.usable) * 100).toFixed(2)}%`;
-      $('segFactory').style.width = pct(st.factoryBytes);
-      $('segR1').style.width = pct(st.r1LiveBytes);
+    const showPanel = Boolean(activeDriveHandle && driveState && !driveState.needsFormat) || queue.length > 0;
+    panel.hidden = !showPanel;
+    if (showPanel) {
+      const pct = (v) => `${Math.min(100, (v / st.capacityBytes) * 100).toFixed(2)}%`;
+      $('segDriveUsed').style.width = pct(st.driveUsedBytes);
       $('segQueued').style.width = pct(st.queuedBytes);
-      $('segReclaim').style.width = st.wipeR1 ? '0%' : pct(st.reclaimBytes);
 
-      $('legFactory').innerHTML = `<i class="leg-dot factory"></i>Factory ${fmtBytes(st.factoryBytes)}`;
-      $('legFactory').hidden = st.factoryBytes === 0;
-      $('legR1').innerHTML = `<i class="leg-dot r1"></i>On SP-1 ${fmtBytes(st.r1LiveBytes)}`;
+      $('legDriveUsed').innerHTML = `<i class="leg-dot r1"></i>On DUBSPECIAL ${fmtBytes(st.driveUsedBytes)}`;
+      $('legDriveUsed').hidden = !activeDriveHandle || (driveState && driveState.needsFormat);
       $('legQueued').innerHTML = `<i class="leg-dot queued"></i>+Queued ${fmtBytes(st.queuedBytes)}`;
       $('legQueued').hidden = st.queuedBytes === 0;
-      $('legReclaim').innerHTML = `<i class="leg-dot reclaim"></i>Reclaimable ${fmtBytes(st.reclaimBytes)}`;
-      $('legReclaim').hidden = st.reclaimBytes === 0 || st.wipeR1;
-      $('storageSpace').textContent = `${fmtBytes(st.freeBytes)} free`;
-      $('storageCount').textContent = `${st.totalTracks} / ${st.maxSongs} tracks`;
+      $('storageSpace').textContent = `${fmtBytes(st.totalUsedAfter)} used · ${fmtBytes(st.freeBytes)} free of 3.68 GiB`;
+      $('storageCount').textContent = `${st.totalTracks} / ${st.maxTracks} tracks`;
 
       const warn = $('storageWarn');
-      if (st.totalTracks > st.maxSongs) {
+      if (st.totalTracks > st.maxTracks) {
         warn.hidden = false;
-        warn.textContent = `Track limit exceeded (${st.totalTracks} / ${st.maxSongs}). Remove ${st.totalTracks - st.maxSongs} track(s) before syncing.`;
+        warn.textContent = `Track limit exceeded (${st.totalTracks} / ${st.maxTracks}). Remove ${st.totalTracks - st.maxTracks} track(s) before writing.`;
       } else if (st.overflow) {
         warn.hidden = false;
-        warn.textContent = `Not enough free space on SP-1 eMMC. Try QOA, remove tracks${st.reclaimBytes > 0 ? ', enable "Start fresh" to reclaim deleted space' : ''}${deviceState.stock ? ', or wipe the factory album' : ''}.`;
+        warn.textContent = 'Estimated size exceeds nominal 3.68 GiB DUBSPECIAL capacity. Try QOA or remove tracks.';
       } else {
         warn.hidden = true;
-      }
-
-      const hasR1 = Boolean(deviceState.r1 && deviceState.r1.numSongs > 0);
-      wipeWrap.hidden = !hasR1;
-      if (hasR1) {
-        $('wipeR1Label').textContent = st.reclaimBytes > 0
-          ? `Start fresh (wipe existing R1 tracks & reclaim ${fmtBytes(st.reclaimBytes)})`
-          : 'Start fresh (wipe existing R1 tracks)';
-      }
-
-      // Preserve factory checkbox: locked when an incremental R1 layout already fixed it
-      const lockedByIncremental = Boolean(deviceState.r1 && !st.wipeR1 && deviceState.stock);
-      preserveWrap.hidden = Boolean(deviceState.r1 && deviceState.r1.wipeStock && !st.wipeR1);
-      preserveChk.disabled = lockedByIncremental || Boolean(activeOp);
-      if (deviceState.stock) {
-        const mb = fmtBytes(deviceState.stock.albumBytes);
-        preserveLbl.textContent = lockedByIncremental
-          ? `Keep factory album (${mb} · locked during incremental sync; enable "Start fresh" to change)`
-          : `Keep factory album (${deviceState.stock.numSongs} tracks · ${mb} — uncheck to wipe)`;
-      } else {
-        preserveLbl.textContent = 'Keep factory album (recommended safe default)';
       }
     }
 
     // Footer diff summary & buttons
     const localItems = queue.filter((q) => q.origin === 'local');
-    const delCount = queue.filter((q) => q.origin === 'device-r1' && q.pendingDelete).length;
-    const editCount = queue.filter((q) => q.origin === 'device-r1' && q.edited && !q.pendingDelete).length;
-    const wipeNote = deviceState && deviceState.stock && st.wipeStock ? `wipe ${deviceState.stock.numSongs} factory` : '';
+    const delCount = queue.filter((q) => q.origin === 'device-fat32' && q.pendingDelete).length;
+    const editCount = queue.filter((q) => q.origin === 'device-fat32' && q.edited && !q.pendingDelete).length;
     const parts = [];
-    if (localItems.length) parts.push(`+${localItems.length} to add`);
+    if (localItems.length) parts.push(`+${localItems.length} to write`);
     if (editCount) parts.push(`${editCount} edited`);
     if (delCount) parts.push(`${delCount} to delete`);
-    if (st.wipeR1) parts.push('wipe R1');
-    if (wipeNote) parts.push(wipeNote);
     const hasChanges = parts.length > 0;
-    $('syncDiffSummary').textContent = hasChanges ? `Changes: ${parts.join(' · ')}` : 'No pending changes.';
+    $('syncDiffSummary').textContent = hasChanges ? `Pending: ${parts.join(' · ')}` : 'No pending changes.';
 
     const busy = Boolean(activeOp);
-    $('btnTransfer').disabled = busy || !activeTransport || !hasChanges || st.overflow;
+    const driveReady = Boolean(activeDriveHandle && driveState && !driveState.needsFormat);
+    $('btnTransfer').disabled = busy || !driveReady || !hasChanges || st.overflow;
     $('btnExportImg').disabled = busy || localItems.length === 0;
     $('dropZone').classList.toggle('is-locked', busy);
     $('selCodec').disabled = busy;
     $('chkHeadroom').disabled = busy;
-    if ($('chkWipeR1')) $('chkWipeR1').disabled = busy;
     if ($('btnRefresh')) $('btnRefresh').disabled = busy;
-  }
-
-  // ---- Factory Album Group Rendering ----
-  function renderFactorySection() {
-    const sec = $('factorySection');
-    const tbody = $('factoryTableBody');
-    const body = $('factoryBody');
-    const btn = $('btnFactoryToggle');
-    if (!deviceState || !deviceState.stock || !deviceState.stock.songs.length) {
-      sec.hidden = true;
-      return;
-    }
-    sec.hidden = false;
-    const stock = deviceState.stock;
-    const willWipe = getEffectiveWipeStock();
-    if (factoryExpanded === null) {
-      factoryExpanded = !(deviceState.r1 && deviceState.r1.numSongs > 0);
-    }
-    body.hidden = !factoryExpanded;
-    btn.setAttribute('aria-expanded', String(factoryExpanded));
-    $('factoryHeaderLabel').textContent = `${factoryExpanded ? '▾' : '▸'} Factory Album (${stock.numSongs} tracks · ${fmtBytes(stock.albumBytes)})`;
-    const hBadge = $('factoryHeaderBadge');
-    hBadge.textContent = willWipe ? 'Will Wipe on Sync' : (stock.endMarkerValid === false ? 'Header Only' : 'Protected');
-    hBadge.className = `badge ${willWipe ? 'err' : 'factory'}`;
-
-    tbody.innerHTML = '';
-    stock.songs.forEach((s, i) => {
-      const tr = document.createElement('tr');
-      tr.className = `is-factory${willWipe ? ' is-will-wipe' : ''}`;
-      const tdNum = document.createElement('td'); tdNum.className = 'col-num'; tdNum.textContent = String(i + 1);
-      const tdMeta = document.createElement('td');
-      const name = document.createElement('div'); name.className = 'track-name'; name.textContent = s.title;
-      const sub = document.createElement('div'); sub.className = 'track-sub'; sub.textContent = s.artist;
-      tdMeta.append(name, sub);
-      const tdLay = document.createElement('td');
-      const lb = document.createElement('span'); lb.className = 'badge layout'; lb.textContent = '4-Stem';
-      tdLay.appendChild(lb);
-      const tdSz = document.createElement('td');
-      tdSz.textContent = `PCM24 · ${fmtBytes(s.bytes)} · ${fmtDur(s.totalFrames, s.sampleRate)}`;
-      const tdSt = document.createElement('td');
-      const sb = document.createElement('span');
-      sb.className = `badge dot ${willWipe ? 'err' : 'factory'}`;
-      sb.textContent = willWipe ? 'Will wipe' : 'Factory';
-      tdSt.appendChild(sb);
-      tr.append(tdNum, tdMeta, tdLay, tdSz, tdSt);
-      tbody.appendChild(tr);
-    });
+    if ($('btnChangeDrive')) $('btnChangeDrive').disabled = busy;
+    if ($('btnOpenDrive')) $('btnOpenDrive').disabled = busy;
   }
 
   // ---- Focus-Preserving Track Table ----
@@ -511,9 +465,9 @@
 
   function formatSizeCell(item) {
     const dur = fmtDur(item.totalFrames, item.sampleRate || 48000);
-    if (item.origin === 'device-r1') {
+    if (item.origin === 'device-fat32') {
       const total = (item.streamBytes || []).reduce((a, b) => a + (b || 0), 0);
-      return `${(item.codec || 'wav').toUpperCase()} · ${fmtBytes(total)}${dur ? ' · ' + dur : ''}`;
+      return `${(item.codec || 'qoa').toUpperCase()} · ${fmtBytes(total)}${dur ? ' · ' + dur : ''}`;
     }
     if (item.encodedStreams && item.encodedStreams.length) {
       const total = item.encodedStreams.reduce((a, b) => a + b.byteLength, 0);
@@ -528,8 +482,8 @@
   function resolveStatusBadge(item) {
     if (item.pendingDelete) return { text: 'Pending Delete', tone: 'err' };
     if (item.encError) return { text: 'Error', tone: 'err' };
-    if (item.origin === 'device-r1') {
-      return item.edited ? { text: 'Edited', tone: 'edited' } : { text: 'On SP-1', tone: 'on-device' };
+    if (item.origin === 'device-fat32') {
+      return item.edited ? { text: 'Edited', tone: 'edited' } : { text: 'On Drive', tone: 'on-device' };
     }
     if (item.passthrough) return { text: 'Pass-through', tone: 'pass' };
     if (item.encodedStreams && item.encodedStreams.length) return { text: 'Ready', tone: 'on-device' };
@@ -537,9 +491,36 @@
     return { text: item.status || 'Queued', tone: item.statusTone || 'pending' };
   }
 
+  async function downloadSingleItem(item, index1) {
+    const D = window.SP1Fat32Drive;
+    await materializePassthrough([item]);
+    if (!item.encodedStreams || !item.encodedStreams.length) {
+      setStatus(`"${item.title}" is not encoded yet.`, 'warn');
+      return;
+    }
+    const ext = item.ext || item.codec || 'qoa';
+    if (item.isStem && item.encodedStreams.length === 4) {
+      const zip = D.buildReadyToDropZip([item]);
+      const blob = new Blob([zip], { type: 'application/zip' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${D.formatStemFolderName(index1, item.artist, item.title)}-stems.zip`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+      addLog('ok', 'CODEC', `Downloaded 4-stem archive for "${item.title}"`);
+      return;
+    }
+    const blob = new Blob([item.encodedStreams[0]], { type: 'application/octet-stream' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = D.formatTrackFilename(index1, item.artist, item.title, ext);
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    addLog('ok', 'CODEC', `Downloaded ${a.download}`);
+  }
+
   function renderQueue() {
     updateStorageAndFooterUi();
-    renderFactorySection();
     const body = $('queueBody');
     if (!body) return;
     body.innerHTML = '';
@@ -549,11 +530,11 @@
       const td = document.createElement('td');
       td.colSpan = 6;
       td.className = 'muted-cell';
-      td.textContent = activeTransport
-        ? (deviceState && deviceState.stock
-            ? 'Factory album is shown below. Drop audio files above to add R1 tracks alongside it (or wipe to free space).'
-            : 'No R1 tracks stored yet. Drop audio files above to add tracks.')
-        : 'Connect your SP-1 to view stored tracks, or drop WAV / QOA / FLAC / MP3 / M4A / ZIP stem bundles above.';
+      td.textContent = activeDriveHandle
+        ? (driveState && driveState.needsFormat
+            ? 'Hold T1 + T2 for 2 s on SP-1 to format DUBSPECIAL, then click Re-open SP-1 Drive.'
+            : 'No tracks on DUBSPECIAL yet. Drop audio files above to convert and write directly.')
+        : 'Open your DUBSPECIAL drive, or drop WAV / QOA / FLAC / MP3 / M4A / ZIP stem bundles above.';
       tr.appendChild(td);
       body.appendChild(tr);
       return;
@@ -591,11 +572,10 @@
         if (fromIdx < 0 || toIdx < 0) return;
         const [moved] = queue.splice(fromIdx, 1);
         queue.splice(toIdx, 0, moved);
-        queue.forEach((q) => { if (q.origin === 'device-r1') q.edited = true; });
+        queue.forEach((q) => { if (q.origin === 'device-fat32') q.edited = true; });
         renderQueue();
       });
 
-      // # + drag handle
       const tdNum = document.createElement('td');
       tdNum.className = 'col-num';
       const handle = document.createElement('span');
@@ -604,7 +584,6 @@
       handle.title = 'Drag to reorder (or Alt+↑/↓)';
       tdNum.append(handle, document.createTextNode(String(idx + 1)));
 
-      // Title / Artist (focus-preserving, exact 27-byte UTF-8 counter)
       const tdMeta = document.createElement('td');
       const meta = document.createElement('div');
       meta.className = 'meta-cell';
@@ -625,8 +604,7 @@
         const clamped = window.SP1Codecs.truncateUtf8Bytes(titleIn.value, 27);
         if (clamped !== titleIn.value) titleIn.value = clamped;
         item.title = titleIn.value;
-        item.titleDirty = true;
-        if (item.origin === 'device-r1') item.edited = true;
+        if (item.origin === 'device-fat32') item.edited = true;
         syncCounter(titleIn, tCount);
         updateRowElement(item);
         updateStorageAndFooterUi();
@@ -657,7 +635,7 @@
         const clamped = window.SP1Codecs.truncateUtf8Bytes(artistIn.value, 27);
         if (clamped !== artistIn.value) artistIn.value = clamped;
         item.artist = artistIn.value;
-        if (item.origin === 'device-r1') item.edited = true;
+        if (item.origin === 'device-fat32') item.edited = true;
         syncCounter(artistIn, aCount);
         updateRowElement(item);
         updateStorageAndFooterUi();
@@ -671,7 +649,6 @@
       artistLine.append(artistIn, aCount);
       meta.append(titleLine, artistLine);
 
-      // Expandable mini 4-stem mute strip (shown when auditioning local 4-stem track)
       if (item.origin === 'local' && item.isStem && (item.stemWav || (item.sourceFiles && item.sourceFiles.length === 4))) {
         const strip = document.createElement('div');
         strip.className = 'stem-strip';
@@ -693,19 +670,16 @@
       }
       tdMeta.appendChild(meta);
 
-      // Layout (neutral chip)
       const tdKind = document.createElement('td');
       const kb = document.createElement('span');
       kb.className = 'badge layout';
       kb.textContent = layoutLabel(item);
       tdKind.appendChild(kb);
 
-      // Format / Size
       const tdSize = document.createElement('td');
       tdSize.className = 'js-size';
       tdSize.textContent = formatSizeCell(item);
 
-      // Status + inline mini progress bar
       const tdStatus = document.createElement('td');
       const { text, tone } = resolveStatusBadge(item);
       const sb = document.createElement('span');
@@ -720,7 +694,6 @@
       progWrap.appendChild(progFill);
       tdStatus.appendChild(progWrap);
 
-      // Actions (wrapped inside inner div so td stays native display: table-cell!)
       const tdAct = document.createElement('td');
       tdAct.className = 'col-act';
       const acts = document.createElement('div');
@@ -738,21 +711,20 @@
         pBtn.dataset.id = String(item.id);
         acts.appendChild(pBtn);
       }
-      if (item.origin === 'local' && item.encodedStreams && item.encodedStreams.length === 1) {
-        acts.appendChild(mkBtn('⬇', 'Download encoded file', () => {
-          const blob = new Blob([item.encodedStreams[0]], { type: 'application/octet-stream' });
-          const a = document.createElement('a');
-          a.href = URL.createObjectURL(blob);
-          a.download = `${item.title || 'track'}.${item.ext}`;
-          a.click();
-          setTimeout(() => URL.revokeObjectURL(a.href), 1500);
-        }, busy));
+      const canDownloadLocal = item.origin === 'local' && (
+        (item.encodedStreams && item.encodedStreams.length >= 1) ||
+        (item.passthrough && item.passthroughFile)
+      );
+      if (canDownloadLocal) {
+        acts.appendChild(mkBtn('⬇', item.isStem ? 'Download 4-stem .zip' : 'Download encoded file', () => {
+          downloadSingleItem(item, idx + 1).catch((err) => setStatus(`Download failed: ${err.message}`, 'warn', true));
+        }, busy, 'download-btn'));
       }
-      if (item.origin === 'device-r1') {
+      if (item.origin === 'device-fat32') {
         if (item.pendingDelete) {
           acts.appendChild(mkBtn('↩', 'Undo delete', () => { item.pendingDelete = false; renderQueue(); }, busy));
         } else {
-          acts.appendChild(mkBtn('×', 'Mark for delete on Sync', () => { item.pendingDelete = true; renderQueue(); }, busy));
+          acts.appendChild(mkBtn('×', 'Mark for delete on Write', () => { item.pendingDelete = true; renderQueue(); }, busy));
         }
       } else {
         acts.appendChild(mkBtn('×', 'Remove from queue', () => {
@@ -773,7 +745,7 @@
     if (next < 0 || next >= queue.length) return;
     const [x] = queue.splice(idx, 1);
     queue.splice(next, 0, x);
-    queue.forEach((q) => { if (q.origin === 'device-r1') q.edited = true; });
+    queue.forEach((q) => { if (q.origin === 'device-fat32') q.edited = true; });
     renderQueue();
   }
 
@@ -1033,7 +1005,7 @@
     }
   }
 
-  // ---- File Ingestion (Lazy pass-through!) ----
+  // ---- File Ingestion ----
   async function ingestFiles(fileList) {
     if (activeOp) return;
     const files = Array.from(fileList || []);
@@ -1041,25 +1013,15 @@
     const C = window.SP1Codecs;
     const targetCodec = $('selCodec').value;
     const headroomOn = $('chkHeadroom').checked;
-    const sp1fCard = $('sp1fInspector');
     let added = 0;
 
     for (const f of files) {
       const head = new Uint8Array(await f.slice(0, Math.min(f.size, 65536)).arrayBuffer());
-      if (/\.(img|bin)$/i.test(f.name) && f.size >= 1024) {
-        const cat = C.parseSp1fCatalog(head);
-        if (cat) {
-          sp1fCard.hidden = false;
-          $('sp1fBody').textContent = `Read-only SP1F v${cat.version} image — ${cat.songs.length} track(s): ` + cat.songs.map((s) => s.name).join(', ');
-          setStatus(`Inspected read-only SP1F v${cat.version} image (${cat.songs.length} tracks).`, 'ok');
-          continue;
-        }
-      }
 
       if (/\.zip$/i.test(f.name)) {
         try {
           const entries = await C.extractZipEntries(await f.arrayBuffer());
-          const audioEntries = entries.filter((e) => /\.(wav|qoa|mp3|flac|m4a)$/i.test(e.name));
+          const audioEntries = entries.filter((e) => /\.(wav|qoa|mp3|flac|m4a)$/i.test(e.name) && !window.SP1Fat32Drive.isIgnoredEntryName(e.name.split('/').pop()));
           if (audioEntries.length === 4) {
             const at = parseArtistTitle(f.name);
             const ptList = !headroomOn ? audioEntries.map((e) => C.inspectPassthrough(e.name, e.data.subarray(0, Math.min(e.data.length, 65536)), e.data.length)) : [null];
@@ -1175,7 +1137,6 @@
     if (added > 0) {
       addLog('info', 'CODEC', `Added ${added} track(s) to queue`);
       renderQueue();
-      // Auto-start background pre-encoding so clicking Sync to SP-1 feels instant
       await encodePendingItems();
     }
   }
@@ -1188,150 +1149,113 @@
     }
   }
 
-  function buildPlan(options = {}) {
-    const C = window.SP1Codecs;
-    const wipeR1 = Boolean(options.wipeR1);
-    const hasDevR1 = Boolean(deviceState && deviceState.r1);
-    const incremental = hasDevR1 && !wipeR1;
-    const wipeStock = incremental ? deviceState.r1.wipeStock : getEffectiveWipeStock();
-    const stockLenSec = (!wipeStock && deviceState && deviceState.stock) ? deviceState.stock.albumLenSectors : 0;
-
-    let curLba = incremental
-      ? Math.max(deviceState.r1.dataNextLba512, C.R1_DATA_BASE_WIPED_LBA)
-      : (wipeStock ? C.R1_DATA_BASE_WIPED_LBA : Math.max(C.R1_DATA_BASE_WIPED_LBA, stockLenSec * 16));
-    const seqGen = (hasDevR1 ? (deviceState.r1.seqGen || 0) : 0) + 1;
-
-    const placements = [];
-    const entries = [];
-    for (const item of queue) {
-      if (item.origin === 'device-r1') {
-        if (wipeR1 || item.pendingDelete) continue;
-        entries.push({
-          codec: item.codec, streamCount: item.streamCount || 1,
-          channelsPerStr: item.channels || 2, bitsPerSample: item.bitsPerSample || 16,
-          sampleRate: item.sampleRate || 48000, totalFrames: item.totalFrames || 0,
-          blockParam: item.blockParam || 0, bpmX100: item.bpmX100 || 0,
-          streamLba512: item.streamLba512, streamBytes: item.streamBytes,
-          artist: C.truncateUtf8Bytes(item.artist, 27), title: C.truncateUtf8Bytes(item.title, 27), flags: item.flags || 0
-        });
-      } else {
-        if (!item.encodedStreams || !item.encodedStreams.length) {
-          throw new Error(`Track "${item.title}" is not encoded yet.`);
-        }
-        const lbas = [0, 0, 0, 0];
-        const sizes = [0, 0, 0, 0];
-        item.encodedStreams.forEach((u8, i) => {
-          lbas[i] = curLba;
-          sizes[i] = u8.length;
-          placements.push({ lba: curLba, data: u8, title: item.title, stemIdx: i, stemCount: item.encodedStreams.length });
-          curLba += Math.ceil(u8.length / 512);
-        });
-        entries.push({
-          codec: item.codec, streamCount: item.encodedStreams.length,
-          channelsPerStr: item.channels, bitsPerSample: item.bitsPerSample || (item.codec === 'ima' ? 4 : 16),
-          sampleRate: 48000, totalFrames: item.totalFrames,
-          blockParam: item.blockParam || 0, bpmX100: 0,
-          streamLba512: lbas, streamBytes: sizes,
-          artist: C.truncateUtf8Bytes(item.artist, 27), title: C.truncateUtf8Bytes(item.title, 27)
-        });
-      }
-    }
-    const maxAllowed = C.R1_MAX_SONGS - ((!wipeStock && deviceState && deviceState.stock) ? deviceState.stock.numSongs : 0);
-    if (entries.length > maxAllowed) {
-      throw new Error(`Unified track limit exceeded (${entries.length} R1 + factory > ${C.R1_MAX_SONGS}).`);
-    }
-    if (curLba > C.R1_SB_PRIMARY_LBA) {
-      throw new Error('Not enough free space on SP-1 eMMC. Enable "Start fresh" to reclaim deleted tracks.');
-    }
-    const sb = C.buildR1Superblock(entries, {
-      seqGen, wipeStock, stockAlbumLenSectors: stockLenSec, dataNextLba512: curLba
-    });
-    return { sb, placements, entries, wipeStock, incremental };
-  }
-
-  // ---- Clean Offline Package Export (.zip) ----
-  async function exportZipPackage() {
+  // ---- Ready-to-Drop Folder (.zip) Export ----
+  async function exportReadyToDropZip() {
     const locals = queue.filter((q) => q.origin === 'local');
-    if (!locals.length) { setStatus('Drop audio tracks first to export an offline package.', 'warn'); return; }
+    if (!locals.length) {
+      setStatus('Drop audio tracks first to export a ready-to-drop folder (.zip).', 'warn');
+      return;
+    }
     const ok = await encodePendingItems();
     if (!ok) return;
     await materializePassthrough(locals);
     try {
-      const { sb, entries } = buildPlan({ wipeR1: true });
-      const zipFiles = [
-        { name: 'sp1-r1-superblock.bin', data: sb },
-        {
-          name: 'sp1-r1-manifest.json',
-          data: new TextEncoder().encode(JSON.stringify({ version: 2, tracks: entries }, null, 2))
-        }
-      ];
-      locals.forEach((item, ti) => {
-        const safe = (item.title || `track-${ti + 1}`).replace(/[^a-zA-Z0-9._-]+/g, '_');
-        item.encodedStreams.forEach((u8, si) => {
-          const suffix = item.encodedStreams.length > 1 ? `.stem${si + 1}` : '';
-          zipFiles.push({ name: `tracks/${String(ti + 1).padStart(2, '0')}_${safe}${suffix}.${item.ext || item.codec}`, data: u8 });
-        });
-      });
-      const zip = window.SP1Codecs.buildStoreZip(zipFiles);
+      const zip = window.SP1Fat32Drive.buildReadyToDropZip(locals);
       const blob = new Blob([zip], { type: 'application/zip' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = 'dub-special-r1-package.zip';
+      a.download = 'dub-special-drive-folder.zip';
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 1500);
-      addLog('ok', 'CODEC', `Exported dub-special-r1-package.zip (${fmtBytes(zip.length)}, ${locals.length} tracks)`);
-      setStatus(`Exported offline package (${fmtBytes(zip.length)}).`, 'ok');
+      addLog('ok', 'FAT32', `Exported dub-special-drive-folder.zip (${fmtBytes(zip.length)}, ${locals.length} track(s))`);
+      setStatus(`Exported Ready-to-Drop Folder (${fmtBytes(zip.length)}) — extract tracks/, stems/, and playlist.json onto DUBSPECIAL.`, 'ok');
     } catch (err) {
-      addLog('error', 'CODEC', `Export failed: ${err.message}`);
+      addLog('error', 'FAT32', `Export failed: ${err.message}`);
       setStatus(err.message, 'warn', true);
     }
   }
 
-  // ---- Device Inventory & Sync ----
-  async function loadInventoryFromDevice(transport) {
-    setStatus('Reading SP-1 eMMC catalog...');
-    const inv = await window.SP1R1tx.readDeviceInventory(transport);
-    deviceState = inv;
-    factoryExpanded = !(inv.r1 && inv.r1.numSongs > 0);
-    if (inv.r1) {
-      $('chkPreserveStock').checked = !inv.r1.wipeStock;
-      factoryWipeConfirmed = inv.r1.wipeStock;
-    } else {
-      $('chkPreserveStock').checked = true;
-      factoryWipeConfirmed = false;
+  // ---- FAT32 Drive Inventory & Sync ----
+  async function loadInventoryFromDrive(rootHandle) {
+    setStatus('Reading SP-1 FAT32 drive...');
+    const inv = await window.SP1Fat32Drive.readDriveInventory(rootHandle);
+    driveState = inv;
+
+    if (inv.needsFormat) {
+      $('formatPromptBox').hidden = false;
+      $('formatPromptDesc').innerHTML = `Detected <code>${inv.formatDocName || 'HOW_TO_FORMAT.TXT'}</code> on your SP-1. Existing legacy audio is preserved safely. To initialize a <code>DUBSPECIAL</code> FAT32 drive (erases current eMMC audio), hold <span class="chord-pill">T1 + T2</span> for 2 seconds on your SP-1 while in USB Drive Mode (<span class="chord-pill">•• + Vol−</span>), wait for <code>DUBSPECIAL</code> to remount, then click <strong>Re-open SP-1 Drive</strong>.`;
+      queue = queue.filter((q) => q.origin === 'local');
+      renderQueue();
+      setStatus('SP-1 is not formatted for FAT32 yet. Hold T1 + T2 for 2 s on SP-1 to format DUBSPECIAL, then re-open.', 'warn');
+      return inv;
     }
+
+    $('formatPromptBox').hidden = true;
     const localOnly = queue.filter((q) => q.origin === 'local');
-    const devItems = [];
-    if (inv.r1 && inv.r1.songs) {
-      for (const s of inv.r1.songs) {
-        devItems.push({
-          id: seqId++, origin: 'device-r1', name: s.title, artist: s.artist, title: s.title,
-          isStem: s.streamCount === 4, stemWav: false, streamCount: s.streamCount,
-          channels: s.channelsPerStr, bitsPerSample: s.bitsPerSample, sampleRate: s.sampleRate,
-          totalFrames: s.totalFrames, streamLba512: s.streamLba512, streamBytes: s.streamBytes,
-          codec: s.codec, blockParam: s.blockParam, bpmX100: s.bpmX100, flags: s.flags,
-          encodedStreams: null, pendingDelete: false, edited: false,
-          status: 'On SP-1', statusTone: 'on-device', progressPct: 100
-        });
-      }
-    }
+    const devItems = inv.tracks.map((t) => ({
+      id: seqId++,
+      origin: 'device-fat32',
+      relPath: t.relPath,
+      folderName: t.folderName || '',
+      fileName: t.fileName || '',
+      streamNames: t.streamNames || [],
+      name: t.title,
+      artist: t.artist,
+      title: t.title,
+      isStem: Boolean(t.isStem),
+      stemWav: false,
+      streamCount: t.streamCount || 1,
+      channels: t.channels || 2,
+      bitsPerSample: t.bitsPerSample || 16,
+      sampleRate: t.sampleRate || 48000,
+      totalFrames: t.totalFrames || 0,
+      streamBytes: t.streamBytes || [0],
+      codec: t.codec || 'qoa',
+      ext: t.ext || t.codec || 'qoa',
+      blockParam: t.blockParam || 0,
+      bpmX100: t.bpmX100 || 0,
+      encodedStreams: null,
+      pendingDelete: false,
+      edited: false,
+      status: 'On Drive',
+      statusTone: 'on-device',
+      progressPct: 100
+    }));
     queue = [...devItems, ...localOnly];
     renderQueue();
-    if (inv.r1 && inv.stock) {
-      setStatus(`Synced — ${inv.stock.numSongs} factory + ${inv.r1.numSongs} R1 track(s) loaded.`, 'ok');
-    } else if (inv.r1) {
-      setStatus(`Synced — ${inv.r1.numSongs} R1 track(s) loaded. Drop files to append, or drag/rename in place.`, 'ok');
-    } else if (inv.stock) {
-      setStatus(`Connected — showing ${inv.stock.numSongs} factory track(s) (${fmtBytes(inv.stock.albumBytes)}). Drop audio to add tracks.`, 'ok');
-    } else if (inv.sp1f) {
-      setStatus(`Connected — read-only SP1F v${inv.sp1f.version} (${inv.sp1f.songs.length} tracks).`, 'ok');
-    } else {
-      setStatus('Connected — SP-1 eMMC is ready with no tracks yet.', 'ok');
+    setStatus(`Opened "${inv.driveName}" — ${devItems.length} track(s) loaded (${fmtBytes(inv.usedBytes)} used of 3.68 GiB).`, 'ok');
+    return inv;
+  }
+
+  async function openDriveHandle(handle) {
+    activeDriveHandle = handle;
+    syncCompleted = false;
+    $('fallbackWorkflowCard').hidden = true;
+    return loadInventoryFromDrive(handle);
+  }
+
+  async function pickAndOpenDrive() {
+    if (!window.SP1Fat32Drive.isSupported()) {
+      updatePlatformWorkflowCard(true);
+      setStatus('Direct folder picker is unavailable in this browser — use Download or Export Ready-to-Drop Folder (.zip).', 'warn');
+      return null;
+    }
+    try {
+      const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+      return await openDriveHandle(handle);
+    } catch (err) {
+      if (err && err.name === 'AbortError') return null;
+      addLog('error', 'FAT32', `Failed opening drive: ${err.message}`);
+      setStatus(`Could not open SP-1 drive: ${err.message}`, 'warn', true);
+      return null;
     }
   }
 
-  async function transferToDevice() {
-    if (!activeTransport) { setStatus('Connect SP-1 first.', 'warn'); return; }
+  async function writeChangesToDrive() {
+    if (!activeDriveHandle || !driveState || driveState.needsFormat) {
+      setStatus('Open your formatted DUBSPECIAL drive first.', 'warn');
+      return;
+    }
     const locals = queue.filter((q) => q.origin === 'local');
     if (locals.some((q) => !q.passthrough && (!q.encodedStreams || !q.encodedStreams.length))) {
       const ok = await encodePendingItems();
@@ -1343,55 +1267,22 @@
     activeOp = { kind: 'sync', abortCtrl, startedMs: performance.now() };
     updateStorageAndFooterUi();
     try {
-      const wipeR1 = Boolean($('chkWipeR1') && $('chkWipeR1').checked);
-      const { sb, placements, wipeStock } = buildPlan({ wipeR1 });
-      const totalBytesAll = placements.reduce((a, p) => a + p.data.length, 0);
-      let uploadedBefore = 0;
+      await window.SP1Fat32Drive.syncToDrive(activeDriveHandle, queue, (prog) => {
+        const speedTxt = prog.speedBps > 0 ? ` · ${(prog.speedBps / 1024).toFixed(0)} KB/s` : '';
+        setOpCard(true, 'Writing', `Writing ${prog.label} to DUBSPECIAL...`, `${Math.round(prog.pct)}%${speedTxt}`, prog.pct);
+      }, { signal: abortCtrl.signal });
 
-      if (placements.length === 0) {
-        setOpCard(true, 'Syncing', 'Updating SP-1 catalog metadata...', 'Instant', 90);
-      } else {
-        for (let i = 0; i < placements.length; i++) {
-          const p = placements[i];
-          await window.SP1R1tx.writeBlobChunked(activeTransport, p.lba, p.data, (prog) => {
-            const doneAll = uploadedBefore + prog.done;
-            const pct = totalBytesAll > 0 ? (doneAll / totalBytesAll) * 100 : 100;
-            const eta = prog.speedBps > 0 ? (totalBytesAll - doneAll) / prog.speedBps : 0;
-            const stemNote = p.stemCount > 1 ? ` · Stem ${p.stemIdx + 1}/${p.stemCount}` : '';
-            setOpCard(
-              true,
-              'Syncing',
-              `"${p.title}"${stemNote} (${i + 1}/${placements.length})`,
-              `${Math.round(pct)}% · ${(prog.speedBps / 1024).toFixed(0)} KB/s${eta ? ' · ' + fmtEta(eta) : ''}`,
-              pct
-            );
-          }, { signal: abortCtrl.signal });
-          uploadedBefore += p.data.length;
-        }
-      }
-
-      setOpCard(true, 'Committing', 'Writing atomic R1 superblock...', '99%', 99);
-      const flags = wipeStock ? 0 : window.SP1R1tx.R1TX_FLAG_PRESERVE_STOCK;
-      const r = await activeTransport.transact(window.SP1R1tx.R1TX_CMD.WRITE_SUPERBLOCK, sb, flags);
-      if (r.status !== 0) throw new Error(`WRITE_SUPERBLOCK rejected (${window.SP1R1tx.statusName(r.status)})`);
-
-      if ($('chkWipeR1')) $('chkWipeR1').checked = false;
-      const prevDev = queue.filter((q) => q.origin === 'device-r1');
-      try {
-        queue = [];
-        await loadInventoryFromDevice(activeTransport);
-      } catch (reErr) {
-        queue = prevDev;
-        addLog('warn', 'INV', `Commit succeeded, but catalog refresh failed: ${reErr.message}`);
-      }
-      setStatus(placements.length === 0 ? 'Updated track order / names on SP-1.' : 'Synced tracks and committed R1 catalog to SP-1.', 'ok');
+      syncCompleted = true;
+      queue = [];
+      await loadInventoryFromDrive(activeDriveHandle);
+      setStatus('Saved changes to DUBSPECIAL (/tracks/, /stems/, /playlist.json). Safely Eject before unplugging SP-1.', 'ok');
     } catch (err) {
       if (err && err.name === 'AbortError') {
-        addLog('warn', 'R1TX', 'Sync cancelled before commit — SP-1 catalog untouched');
-        setStatus('Sync cancelled — your existing SP-1 catalog was left untouched.', '');
+        addLog('warn', 'FAT32', 'Write cancelled');
+        setStatus('Write cancelled.', '');
       } else {
-        addLog('error', 'R1TX', `Transfer error: ${err.message}`);
-        setStatus(`Transfer error: ${err.message}`, 'warn', true);
+        addLog('error', 'FAT32', `Write error: ${err.message}`);
+        setStatus(`Drive write failed: ${err.message}`, 'warn', true);
       }
     } finally {
       activeOp = null;
@@ -1400,65 +1291,12 @@
     }
   }
 
-  // ---- Guided Connect Flow ----
-  function makeUsbTransport() {
-    return new window.SP1R1tx.WebUsbR1txTransport({
-      onDisconnect: () => {
-        activeTransport = null;
-        deviceState = null;
-        queue = queue.filter((q) => q.origin === 'local');
-        setStatus('SP-1 unplugged.', 'warn');
-        renderQueue();
-      }
-    });
-  }
-
-  async function finishConnect(transport) {
-    activeTransport = transport;
-    deviceState = null;
-    $('connectWizard').hidden = true;
-    $('bridgePanel').hidden = true;
-    renderQueue();
-    try {
-      await loadInventoryFromDevice(transport);
-    } catch (invErr) {
-      addLog('error', 'INV', invErr.message);
-      setStatus(`Connected, but catalog read failed: ${invErr.message}. Use Refresh or Safely Eject.`, 'warn', true);
-    }
-  }
-
-  async function smartConnect() {
-    const paired = await window.SP1R1tx.findPairedTransferDevice();
-    if (paired) {
-      try {
-        if (activeTransport) await activeTransport.close();
-        const t = makeUsbTransport();
-        await t.connect(paired);
-        await finishConnect(t);
-        return;
-      } catch (e) {
-        addLog('warn', 'USB', `Paired auto-connect failed (${e.message}); opening guided wizard`);
-      }
-    }
-    $('connectWizard').hidden = false;
-    $('bridgePanel').hidden = true;
-    $('wizStep1').className = 'wiz-step is-active';
-    $('wizStep2').className = 'wiz-step';
-    $('wizStep2Desc').textContent = 'Once Transfer Mode boots (~2 s), open the high-speed USB link to read your SP-1.';
-    $('wizSpinner').hidden = true;
-    $('btnConnectUsb').className = 'btn small';
-  }
-
   // ---- Wire UI ----
   function wireUi() {
-    window.SP1R1tx.setLogSink((ev) => addLog(ev.level, ev.cat, ev.msg));
-    addLog('info', 'SYS', `Ready · WebUSB=${Boolean(navigator.usb)} WebHID=${Boolean(navigator.hid)} Workers=${POOL_SIZE}`);
+    window.SP1Fat32Drive.setLogSink((ev) => addLog(ev.level, ev.cat, ev.msg));
+    addLog('info', 'SYS', `Ready · DirectoryPicker=${window.SP1Fat32Drive.isSupported()} Platform=${window.SP1Fat32Drive.detectPlatform()} Workers=${POOL_SIZE}`);
     updateCodecHint();
-
-    // Auto-show Local Bridge on browsers without WebUSB (Safari/Firefox/iOS)
-    if (!window.SP1R1tx.WebUsbR1txTransport.isSupported()) {
-      $('bridgePanel').hidden = false;
-    }
+    updatePlatformWorkflowCard();
 
     // Theme toggle
     const themeBtn = $('btnTheme');
@@ -1481,9 +1319,6 @@
       });
     }
 
-    // Mobile hamburger (#navMenuBtn) is bound centrally by SP1I18n.initMobileNavMenu().
-
-    // Guard leaving tab during active USB sync
     window.addEventListener('beforeunload', (e) => {
       if (activeOp && activeOp.kind === 'sync') {
         e.preventDefault();
@@ -1491,96 +1326,19 @@
       }
     });
 
-    // Connection controls
-    $('btnConnectSmart').addEventListener('click', smartConnect);
-    $('btnBridgeToggle').addEventListener('click', () => {
-      const show = $('bridgePanel').hidden;
-      $('bridgePanel').hidden = !show;
-      if (show) $('connectWizard').hidden = true;
+    // Drive & workflow buttons
+    $('btnOpenDrive').addEventListener('click', pickAndOpenDrive);
+    $('btnChangeDrive').addEventListener('click', pickAndOpenDrive);
+    $('btnReopenDrive').addEventListener('click', pickAndOpenDrive);
+    $('btnCloseFormatPrompt').addEventListener('click', () => { $('formatPromptBox').hidden = true; });
+    $('btnWorkflowToggle').addEventListener('click', () => {
+      updatePlatformWorkflowCard($('fallbackWorkflowCard').hidden);
     });
-    $('btnCloseWizard').addEventListener('click', () => { $('connectWizard').hidden = true; });
-    $('btnCloseBridge').addEventListener('click', () => { $('bridgePanel').hidden = true; });
-    $('btnCopyBridgeCmd').addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText($('bridgeCmdText').textContent);
-        setStatus('Copied Local Bridge command.', 'ok');
-      } catch (_e) {}
-    });
-
-    $('btnEnterXfer').addEventListener('click', async () => {
-      try {
-        await window.SP1R1tx.requestEnterTransferViaWebHid();
-        $('wizStep1').className = 'wiz-step is-done';
-        $('wizStep2').className = 'wiz-step is-active';
-        $('wizSpinner').hidden = false;
-        $('wizStep2Desc').textContent = 'Waiting for SP-1 Transfer Mode to appear on USB (~2 s)...';
-        $('btnConnectUsb').className = 'btn primary small';
-        const found = await window.SP1R1tx.waitForTransferDevice(8000);
-        $('wizSpinner').hidden = true;
-        if (found) {
-          const t = makeUsbTransport();
-          await t.connect(found);
-          await finishConnect(t);
-        } else {
-          $('wizStep2Desc').textContent = 'Ready — click "Open Transfer Link" to grant USB access.';
-        }
-      } catch (err) {
-        $('wizSpinner').hidden = true;
-        addLog('error', 'HID', err.message);
-        setStatus(err.message, 'warn', true);
-      }
-    });
-
-    $('btnConnectUsb').addEventListener('click', async () => {
-      try {
-        if (activeTransport) await activeTransport.close();
-        const t = makeUsbTransport();
-        await t.connect();
-        await finishConnect(t);
-      } catch (err) {
-        activeTransport = null; deviceState = null; renderQueue();
-        addLog('error', 'USB', err.message);
-        setStatus(err.message, 'warn', true);
-      }
-    });
-
-    $('btnConnectWs').addEventListener('click', async () => {
-      try {
-        if (activeTransport) await activeTransport.close();
-        const t = new window.SP1R1tx.WsR1txTransport('ws://127.0.0.1:8768', {
-          onDisconnect: () => {
-            activeTransport = null; deviceState = null;
-            queue = queue.filter((q) => q.origin === 'local');
-            renderQueue();
-          }
-        });
-        await t.connect();
-        await finishConnect(t);
-      } catch (err) {
-        activeTransport = null; deviceState = null; renderQueue();
-        addLog('error', 'USB', err.message);
-        setStatus(err.message, 'warn', true);
-      }
-    });
-
+    $('btnCloseFallbackCard').addEventListener('click', () => { $('fallbackWorkflowCard').hidden = true; });
     $('btnRefresh').addEventListener('click', async () => {
-      if (!activeTransport || activeOp) return;
-      try { await loadInventoryFromDevice(activeTransport); }
+      if (!activeDriveHandle || activeOp) return;
+      try { await loadInventoryFromDrive(activeDriveHandle); }
       catch (err) { setStatus(`Refresh failed: ${err.message}`, 'warn', true); }
-    });
-
-    $('btnExitXfer').addEventListener('click', async () => {
-      if (!activeTransport || activeOp) return;
-      try {
-        await window.SP1R1tx.exitTransferMode(activeTransport);
-        activeTransport = null; deviceState = null; factoryWipeConfirmed = false;
-        queue = queue.filter((q) => q.origin === 'local');
-        renderQueue();
-        setStatus('Safely ejected — SP-1 rebooted cleanly.', 'ok');
-      } catch (err) {
-        activeTransport = null; deviceState = null; renderQueue();
-        setStatus(`Eject warning: ${err.message}`, 'warn', true);
-      }
     });
 
     // Dropzone
@@ -1623,41 +1381,6 @@
       $('btnOptionsToggle').setAttribute('aria-expanded', String(open));
     });
 
-    // Safe factory wipe confirmation
-    $('chkPreserveStock').addEventListener('change', () => {
-      const wantKeep = $('chkPreserveStock').checked;
-      if (wantKeep) {
-        factoryWipeConfirmed = false;
-        $('wipeConfirmBar').hidden = true;
-      } else if (deviceState && deviceState.stock) {
-        $('wipeConfirmText').textContent = `Wipe all ${deviceState.stock.numSongs} factory tracks (+${fmtBytes(deviceState.stock.albumBytes)}) on next Sync?`;
-        $('wipeConfirmBar').hidden = false;
-        factoryWipeConfirmed = false;
-      } else {
-        factoryWipeConfirmed = true;
-      }
-      renderQueue();
-    });
-    $('btnKeepFactoryCancel').addEventListener('click', () => {
-      $('chkPreserveStock').checked = true;
-      factoryWipeConfirmed = false;
-      $('wipeConfirmBar').hidden = true;
-      renderQueue();
-    });
-    $('btnConfirmWipeFactory').addEventListener('click', () => {
-      factoryWipeConfirmed = true;
-      $('wipeConfirmBar').hidden = true;
-      addLog('warn', 'INV', 'User confirmed factory album wipe on next Sync');
-      renderQueue();
-    });
-    $('chkWipeR1').addEventListener('change', () => { updateStorageAndFooterUi(); renderFactorySection(); });
-
-    // Factory collapse toggle
-    $('btnFactoryToggle').addEventListener('click', () => {
-      factoryExpanded = !factoryExpanded;
-      renderFactorySection();
-    });
-
     // Cancel active operation
     $('btnCancelOp').addEventListener('click', () => {
       if (!activeOp) return;
@@ -1673,8 +1396,8 @@
     });
 
     // Footer actions
-    $('btnExportImg').addEventListener('click', exportZipPackage);
-    $('btnTransfer').addEventListener('click', transferToDevice);
+    $('btnExportImg').addEventListener('click', exportReadyToDropZip);
+    $('btnTransfer').addEventListener('click', writeChangesToDrive);
 
     // Console drawer
     const setConsoleOpen = (open) => {
@@ -1716,6 +1439,32 @@
 
     renderQueue();
   }
+
+  window.SP1ConvertApp = {
+    openDriveHandle,
+    closeDrive: () => {
+      activeDriveHandle = null;
+      driveState = null;
+      syncCompleted = false;
+      queue = queue.filter((q) => q.origin === 'local');
+      $('formatPromptBox').hidden = true;
+      renderQueue();
+      updatePlatformWorkflowCard();
+    },
+    refreshPlatformUi: () => {
+      updatePlatformWorkflowCard(!window.SP1Fat32Drive.isSupported());
+      updateStorageAndFooterUi();
+    },
+    ingestFiles,
+    writeChangesToDrive,
+    exportReadyToDropZip,
+    getState: () => ({
+      hasDrive: Boolean(activeDriveHandle),
+      driveState,
+      queueCount: queue.length,
+      syncCompleted
+    })
+  };
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', wireUi);
   else wireUi();
