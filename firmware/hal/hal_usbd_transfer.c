@@ -191,10 +191,12 @@ size_t r1tx_handle_command(r1tx_state_t *st,
             }
             bool check_stock = (req_hdr->flags & 0x01U) != 0U;
             uint32_t stock_len_sec = 0U;
-            if (check_stock && st->staging && st->staging_cap >= 512U) {
-                if (hal_emmc_read_blocks(0U, 1U, st->staging) &&
-                    memcmp(st->staging, "ALBUM_PRESENT", 13U) == 0) {
-                    stock_len_sec = rd_le32(&st->staging[13]);
+            /* Use a separate 512 B buffer because req_payload may alias st->staging. */
+            uint8_t sec0[512];
+            if (check_stock) {
+                if (hal_emmc_read_blocks(0U, 1U, sec0) &&
+                    memcmp(sec0, "ALBUM_PRESENT", 13U) == 0) {
+                    stock_len_sec = rd_le32(&sec0[13]);
                     if (stock_len_sec > R1_SUPERBLOCK_PRIMARY_8K) {
                         return write_rsp(rsp_buf, rsp_cap, R1TX_STATUS_COLLISION, NULL, 0U);
                     }
@@ -202,6 +204,17 @@ size_t r1tx_handle_command(r1tx_state_t *st,
             }
             if (!emmc_r1_index_write_atomic(req_payload, check_stock, stock_len_sec)) {
                 return write_rsp(rsp_buf, rsp_cap, R1TX_STATUS_BAD_CRC, NULL, 0U);
+            }
+            /* When explicitly wiping the factory album, invalidate Sector 0 so stale
+             * "ALBUM_PRESENT" headers can never mount as corrupted ghost tracks. */
+            if (!check_stock) {
+                if (hal_emmc_read_blocks(0U, 1U, sec0) &&
+                    memcmp(sec0, "ALBUM_PRESENT", 13U) == 0) {
+                    memset(sec0, 0, sizeof(sec0));
+                    if (!hal_emmc_write_blocks(0U, 1U, sec0)) {
+                        return write_rsp(rsp_buf, rsp_cap, R1TX_STATUS_IO_ERR, NULL, 0U);
+                    }
+                }
             }
             return write_rsp(rsp_buf, rsp_cap, R1TX_STATUS_OK, NULL, 0U);
         }

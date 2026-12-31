@@ -16,6 +16,7 @@
 
 #include "hal_host_sim.h"
 #include "../firmware/hal/hal_usbd_uac1.h"
+#include "../firmware/hal/hal_usbd_transfer.h"
 #include "../firmware/modes/emmc_stock_reader.h"
 #include "../firmware/modes/mode_dsp_rack.h"
 #include "../firmware/modes/mode1_stem_deck.h"
@@ -3271,6 +3272,67 @@ static void test_r1_codec_optimizations(void) {
     ASSERT_TRUE(ist.step_idx <= 88U, "IMA step_idx remains clamped <= 88");
 }
 
+static void test_r1tx_sector0_wipe_invalidation(void) {
+    const uint32_t total_blks = (uint32_t)(R1_SUPERBLOCK_BACKUP_LBA + R1_SUPERBLOCK_BLOCKS_512 + 16U);
+    uint8_t *img = calloc(total_blks, 512U);
+    ASSERT_TRUE(img != NULL, "Alloc sparse R1TX wipe test image");
+    hal_emmc_host_set_rw_backing(img, (size_t)total_blks * 512U);
+
+    /* Seed a stock "ALBUM_PRESENT" header at Sector 0 (16 8K sectors long) */
+    memcpy(img, "ALBUM_PRESENT", 13U);
+    uint32_t stock_len = 16U;
+    memcpy(img + 13U, &stock_len, 4U);
+
+    sp1_r1_superblock_t *sb = calloc(1U, sizeof(*sb));
+    uint8_t *staging = calloc(1U, 16384U);
+    uint8_t rsp[64];
+    ASSERT_TRUE(sb != NULL && staging != NULL, "Alloc R1TX buffers");
+
+    memcpy(sb->hdr.magic, R1_SUPERBLOCK_MAGIC_STR, R1_SUPERBLOCK_MAGIC_LEN);
+    sb->hdr.version = R1_SUPERBLOCK_VERSION;
+    sb->hdr.flags = R1_SB_FLAG_HAS_STOCK_SECTOR0;
+    sb->hdr.seq_gen = 1U;
+    sb->hdr.data_base_lba512 = 16U * 16U;
+    sb->hdr.data_next_lba512 = 16U * 16U;
+    sb->hdr.num_songs = 0U;
+    sb->hdr.crc32_ieee = r1_superblock_compute_crc((const uint8_t *)sb);
+
+    r1tx_state_t st;
+    r1tx_init(&st, staging, 16384U);
+
+    /* 1. Preserve flag (0x01) MUST keep Sector 0 "ALBUM_PRESENT" intact
+     *    (also pass staging as req_payload to mirror hal_usbd_transfer_run() aliasing). */
+    memcpy(staging, sb, R1_SUPERBLOCK_BYTES);
+    r1tx_frame_hdr_t hdr = {
+        .magic = R1TX_MAGIC_U16,
+        .cmd = R1TX_CMD_WRITE_SUPERBLOCK,
+        .flags = 0x01U,
+        .payload_len = R1_SUPERBLOCK_BYTES,
+        .crc32_ieee = r1_crc32_ieee(staging, R1_SUPERBLOCK_BYTES)
+    };
+    size_t rlen = r1tx_handle_command(&st, &hdr, staging, rsp, sizeof(rsp));
+    ASSERT_TRUE(rlen >= R1TX_HDR_BYTES && rsp[2] == R1TX_STATUS_OK, "Preserve superblock commit OK");
+    ASSERT_TRUE(memcmp(img, "ALBUM_PRESENT", 13U) == 0, "Preserve keeps Sector 0 intact");
+
+    /* 2. Wipe flag (0x00) MUST invalidate Sector 0 so ghost factory tracks never mount */
+    sb->hdr.flags = R1_SB_FLAG_WIPED_STOCK;
+    sb->hdr.seq_gen = 2U;
+    sb->hdr.data_base_lba512 = R1_DATA_BASE_WIPED_LBA;
+    sb->hdr.data_next_lba512 = R1_DATA_BASE_WIPED_LBA;
+    sb->hdr.crc32_ieee = 0U;
+    sb->hdr.crc32_ieee = r1_superblock_compute_crc((const uint8_t *)sb);
+    memcpy(staging, sb, R1_SUPERBLOCK_BYTES);
+    hdr.flags = 0x00U;
+    hdr.crc32_ieee = r1_crc32_ieee(staging, R1_SUPERBLOCK_BYTES);
+    rlen = r1tx_handle_command(&st, &hdr, staging, rsp, sizeof(rsp));
+    ASSERT_TRUE(rlen >= R1TX_HDR_BYTES && rsp[2] == R1TX_STATUS_OK, "Wipe superblock commit OK");
+    ASSERT_TRUE(memcmp(img, "ALBUM_PRESENT", 13U) != 0 && img[0] == 0U,
+                "Wipe invalidates Sector 0 ALBUM_PRESENT header");
+
+    hal_emmc_host_set_rw_backing(NULL, 0U);
+    free(staging); free(sb); free(img);
+}
+
 int main(void) {
     test_saadc_binary_ladder_decode();
     test_boot_chords_and_system_off();
@@ -3292,6 +3354,7 @@ int main(void) {
     test_wheel_up_and_cdj_rwd();
     test_r1_index_sp1f_mode2_voice_and_glitch();
     test_r1_codec_optimizations();
+    test_r1tx_sector0_wipe_invalidation();
 
     if (g_failures == 0) {
         printf("ALL MODES SUITE TESTS PASSED (0 failures)\n");

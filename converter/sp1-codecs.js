@@ -126,7 +126,7 @@
     }
   }
 
-  function qoaEncode(interleavedI16, channels, sampleRate = SAMPLE_RATE_DEFAULT) {
+  function qoaEncode(interleavedI16, channels, sampleRate = SAMPLE_RATE_DEFAULT, onProgress = null) {
     const totalFrames = Math.floor(interleavedI16.length / channels);
     if (channels < 1 || channels > 8 || totalFrames <= 0) throw new Error('Invalid QOA input');
     const sliceLen = 20;
@@ -272,6 +272,7 @@
         }
       }
       foff += flen;
+      if (onProgress) onProgress(foff, totalFrames);
     }
     return out;
   }
@@ -345,7 +346,7 @@
     return nib;
   }
 
-  function encodeImaWav(interleavedI16, channels, sampleRate = SAMPLE_RATE_DEFAULT, blockAlign = 512) {
+  function encodeImaWav(interleavedI16, channels, sampleRate = SAMPLE_RATE_DEFAULT, blockAlign = 512, onProgress = null) {
     const ch = channels === 1 ? 1 : 2;
     const totalFrames = Math.floor(interleavedI16.length / ch);
     const dataPerBlk = blockAlign - ch * 4;
@@ -396,6 +397,9 @@
         f += 8;
       }
       pos += blockAlign;
+      if (onProgress && ((b & 63) === 63 || b + 1 === numBlocks)) {
+        onProgress(Math.min(totalFrames, fBase + samplesPerBlk), totalFrames);
+      }
     }
     return out;
   }
@@ -678,7 +682,7 @@
     }
   }
 
-  function encodeFlac(channelsI32, sampleRate = SAMPLE_RATE_DEFAULT, bitsPerSample = 16, blockSize = 512) {
+  function encodeFlac(channelsI32, sampleRate = SAMPLE_RATE_DEFAULT, bitsPerSample = 16, blockSize = 512, onProgress = null) {
     const ch = channelsI32.length;
     if (ch < 1 || ch > 2) throw new Error('FLAC supports 1 or 2 channels');
     const totalSamples = channelsI32[0].length;
@@ -797,6 +801,9 @@
       frame[bodyView.length] = (crc16 >>> 8) & 0xFF;
       frame[bodyView.length + 1] = crc16 & 0xFF;
       parts.push(frame);
+      if (onProgress && ((frameNum & 7) === 0 || off + len >= totalSamples)) {
+        onProgress(Math.min(totalSamples, off + len), totalSamples);
+      }
     }
 
     let totalLen = 0;
@@ -808,16 +815,36 @@
   }
 
   // ---- R1 16 KiB SP1R1IDX v2 Superblock (matches emmc_r1_index.h byte-for-byte) ----
+  const UTF8_ENC = new TextEncoder();
+  const UTF8_DEC = new TextDecoder('utf-8', { fatal: false });
+
+  function utf8ByteLen(str) {
+    return UTF8_ENC.encode(String(str || '')).length;
+  }
+
+  function truncateUtf8Bytes(str, maxBytes = 27) {
+    const s = String(str || '');
+    if (utf8ByteLen(s) <= maxBytes) return s;
+    let out = '';
+    let used = 0;
+    for (const ch of s) {
+      const len = UTF8_ENC.encode(ch).length;
+      if (used + len > maxBytes) break;
+      out += ch;
+      used += len;
+    }
+    return out;
+  }
+
   function writeUtf8Fixed(dst, off, maxLen, str) {
-    const enc = new TextEncoder();
-    const b = enc.encode(String(str || ''));
+    const b = UTF8_ENC.encode(String(str || ''));
     const n = Math.min(maxLen - 1, b.length);
     for (let i = 0; i < n; i++) dst[off + i] = b[i];
     dst[off + n] = 0;
   }
 
   function buildR1Superblock(songs, opts = {}) {
-    const wipeStock = opts.wipeStock !== false; // default ON (wipe JIK)
+    const wipeStock = opts.wipeStock !== false; // callers pass wipeStock explicitly
     const seqGen = opts.seqGen >>> 0 || 1;
     const stockLenSec = opts.stockAlbumLenSectors >>> 0 || 0;
     if (songs.length > R1_MAX_SONGS) throw new Error(`Too many songs (${songs.length} > ${R1_MAX_SONGS})`);
@@ -953,20 +980,43 @@
     const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
     const albumLenSectors = dv.getUint32(13, true);
     const numSongs = u8[17];
-    if (albumLenSectors < 2 || numSongs === 0 || numSongs > 60) return null;
+    if (albumLenSectors < 2 || albumLenSectors > 0x76000 || numSongs === 0 || numSongs > 60) return null;
     const title = readUtf8Cstr(u8, 18, 64);
     const songs = [];
     for (let i = 0; i < numSongs; i++) {
       const off = 82 + i * 136;
       if (off + 136 > u8.length) break;
+      const offsetSector = dv.getUint32(off, true);
+      const lengthSectors = dv.getUint32(off + 4, true);
+      if (offsetSector < 1 || offsetSector >= albumLenSectors || lengthSectors === 0 ||
+          offsetSector + lengthSectors > albumLenSectors) {
+        continue;
+      }
+      const bytes = lengthSectors * 8192;
+      const totalFrames = lengthSectors * 340;
       songs.push({
-        offsetSector: dv.getUint32(off, true),
-        lengthSectors: dv.getUint32(off + 4, true),
+        offsetSector,
+        lengthSectors,
+        bytes,
+        totalFrames,
+        durationSec: totalFrames / SAMPLE_RATE_DEFAULT,
+        codec: 'stock',
+        streamCount: 4,
+        channels: 2,
+        bitsPerSample: 24,
+        sampleRate: SAMPLE_RATE_DEFAULT,
         artist: readUtf8Cstr(u8, off + 8, 64) || 'Unknown',
         title: readUtf8Cstr(u8, off + 72, 64) || `Track ${i + 1}`
       });
     }
-    return { albumLenSectors, numSongs: songs.length, title, songs };
+    if (songs.length === 0) return null;
+    return {
+      albumLenSectors,
+      albumBytes: albumLenSectors * 8192,
+      numSongs: songs.length,
+      title,
+      songs
+    };
   }
 
   // ---- Pure-JS Multi-Channel RIFF/WAV Parser & Decoder (1..8 ch, PCM 8/16/24/32, IEEE Float, 0xFFFE) ----
@@ -1120,7 +1170,7 @@
     return out;
   }
 
-  function decodeWavMultichannel(u8) {
+  function decodeWavMultichannel(u8, onProgress = null) {
     const h = parseWavHeader(u8);
     if (!h) throw new Error('Invalid RIFF/WAV file');
     if (h.effectiveTag !== 1 && h.effectiveTag !== 3) {
@@ -1158,11 +1208,18 @@
         }
         channelData[c][f] = Math.max(-1, Math.min(1, v));
       }
+      if (onProgress && (f & 16383) === 16383) {
+        onProgress(f + 1, availFrames, 'decode');
+      }
     }
 
     const outChannels = h.sampleRate === SAMPLE_RATE_DEFAULT
       ? channelData
-      : channelData.map((chArr) => resampleWindowedSinc(chArr, h.sampleRate, SAMPLE_RATE_DEFAULT));
+      : channelData.map((chArr, ci) => {
+          const r = resampleWindowedSinc(chArr, h.sampleRate, SAMPLE_RATE_DEFAULT);
+          if (onProgress) onProgress(ci + 1, h.channels, 'resample');
+          return r;
+        });
     return {
       channels: h.channels,
       sampleRate: SAMPLE_RATE_DEFAULT,
@@ -1306,6 +1363,68 @@
     return out;
   }
 
+  // Pure-JS STORE (uncompressed, CRC-32 verified) ZIP archive builder for offline packages
+  function buildStoreZip(entries) {
+    const fileParts = [];
+    const cdParts = [];
+    let offset = 0;
+    let cdSize = 0;
+    for (const ent of entries) {
+      const nameBytes = UTF8_ENC.encode(String(ent.name || 'file.bin'));
+      const data = ent.data instanceof Uint8Array ? ent.data : new Uint8Array(ent.data);
+      const crc = crc32Ieee(data);
+      const lfh = new Uint8Array(30 + nameBytes.length);
+      const ldv = new DataView(lfh.buffer);
+      ldv.setUint32(0, 0x04034b50, true);
+      ldv.setUint16(4, 20, true);
+      ldv.setUint16(6, 0x0800, true); // UTF-8
+      ldv.setUint16(8, 0, true); // STORE
+      ldv.setUint16(10, 0, true);
+      ldv.setUint16(12, 0x5421, true);
+      ldv.setUint32(14, crc >>> 0, true);
+      ldv.setUint32(18, data.length >>> 0, true);
+      ldv.setUint32(22, data.length >>> 0, true);
+      ldv.setUint16(26, nameBytes.length, true);
+      ldv.setUint16(28, 0, true);
+      lfh.set(nameBytes, 30);
+      fileParts.push(lfh, data);
+
+      const cdh = new Uint8Array(46 + nameBytes.length);
+      const cdv = new DataView(cdh.buffer);
+      cdv.setUint32(0, 0x02014b50, true);
+      cdv.setUint16(4, 20, true);
+      cdv.setUint16(6, 20, true);
+      cdv.setUint16(8, 0x0800, true);
+      cdv.setUint16(10, 0, true);
+      cdv.setUint16(12, 0, true);
+      cdv.setUint16(14, 0x5421, true);
+      cdv.setUint32(16, crc >>> 0, true);
+      cdv.setUint32(20, data.length >>> 0, true);
+      cdv.setUint32(24, data.length >>> 0, true);
+      cdv.setUint16(28, nameBytes.length, true);
+      cdv.setUint32(42, offset >>> 0, true);
+      cdh.set(nameBytes, 46);
+      cdParts.push(cdh);
+
+      offset += lfh.length + data.length;
+      cdSize += cdh.length;
+    }
+    const eocd = new Uint8Array(22);
+    const edv = new DataView(eocd.buffer);
+    edv.setUint32(0, 0x06054b50, true);
+    edv.setUint16(8, entries.length, true);
+    edv.setUint16(10, entries.length, true);
+    edv.setUint32(12, cdSize >>> 0, true);
+    edv.setUint32(16, offset >>> 0, true);
+
+    const out = new Uint8Array(offset + cdSize + 22);
+    let p = 0;
+    for (const part of fileParts) { out.set(part, p); p += part.length; }
+    for (const part of cdParts) { out.set(part, p); p += part.length; }
+    out.set(eocd, p);
+    return out;
+  }
+
   root.SP1Codecs = {
     SAMPLE_RATE_DEFAULT,
     R1_MAX_SONGS,
@@ -1316,6 +1435,8 @@
     R1_CODEC_IDS,
     R1_CODEC_NAMES,
     crc32Ieee,
+    utf8ByteLen,
+    truncateUtf8Bytes,
     applyHeadroomDb,
     floatToInt16,
     encodeQoa: qoaEncode,
@@ -1330,6 +1451,7 @@
     decodeWavMultichannel,
     inspectPassthrough,
     parseSp1fCatalog,
-    extractZipEntries
+    extractZipEntries,
+    buildStoreZip
   };
 })(typeof self !== 'undefined' ? self : window);
