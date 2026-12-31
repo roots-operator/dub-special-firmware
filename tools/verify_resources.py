@@ -236,7 +236,7 @@ def check_icache_and_ram_funcs(
             "mode2_process_block",
             "mode4_process_block",
             "hal_usbd_uac1_hid_send",
-            "pad_rom_pcm",
+            "pad_rom_adpcm",
         )
         for req in required_syms:
             if req not in all_syms:
@@ -354,9 +354,9 @@ def main() -> int:
                     errors.append(
                         f"BIN[0..3] initial SP=0x{sp:08x} invalid (expected exact __StackTop 0x{stack_top:08x})"
                     )
-                if bin_size < 400_000:
+                if bin_size < 250_000:
                     errors.append(
-                        f"BIN size {bin_size} B too small for production build (< 400,000 B; likely SMOKE=1)"
+                        f"BIN size {bin_size} B too small for production build (< 250,000 B; likely SMOKE=1)"
                     )
             elif sp < RAM_START or sp > stack_top or (sp & 0x7) != 0:
                 errors.append(

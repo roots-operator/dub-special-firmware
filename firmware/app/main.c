@@ -247,6 +247,11 @@ static void app_build_live_packets(const hal_saadc_sample_t *sa,
     fxp->song_idx = 0xFFU;
     fxp->song_count = ds.emmc_song_count;
     fxp->uac1_vol_db = hal_usbd_uac1_get_vol_db();
+    {
+        hal_charger_status_t pwr;
+        hal_charger_read_status(&pwr);
+        fxp->power_flags = hal_charger_pack_power_flags(&pwr);
+    }
 
     uint8_t src_flags = (uint8_t)(ds.emmc_flags & 0x0FU);
     uint8_t fx_flags = 0U;
@@ -472,6 +477,7 @@ int main(void) {
     hal_leds_init();
     hal_saadc_init();
     hal_nvs_init();
+    hal_charger_load_policy_nvs();
 #ifndef DUBSPECIAL_HOST_TEST
     enforce_power_on_hold_3s();
 #endif
@@ -614,6 +620,13 @@ int main(void) {
         }
         if ((uint32_t)(now - last_chg_ms) >= 500U) {
             last_chg_ms = now;
+            bool usb_active = (s_boot_choice == SP1_BOOT_MODE2 || s_boot_choice == SP1_BOOT_MODE4)
+                                  ? hal_usbd_uac1_is_active()
+                                  : ((s_boot_choice == SP1_BOOT_MODE3_UNIT_A ||
+                                      s_boot_choice == SP1_BOOT_MODE3_UNIT_B)
+                                         ? hal_usbd_midi1_is_configured()
+                                         : false);
+            hal_charger_service(last_sa.vbat_mv > 0U ? last_sa.vbat_mv : chg_status.vbat_mv, usb_active);
             hal_charger_read_status(&chg_status);
         }
         if ((s_boot_choice == SP1_BOOT_MODE1 ||
@@ -770,6 +783,20 @@ int main(void) {
                         sp1_live_state_set_feature_page(cur_page, dpkt);
                     }
                     live_force_tx = true;
+                    continue;
+                }
+                if (cmd.cmd_id == SP1_CTRL_SET_CHARGE_POLICY) {
+                    if (hal_charger_set_policy((hal_charge_policy_t)cmd.val_u16, true)) {
+                        bool usb_active = (s_boot_choice == SP1_BOOT_MODE2 || s_boot_choice == SP1_BOOT_MODE4)
+                                              ? hal_usbd_uac1_is_active()
+                                              : ((s_boot_choice == SP1_BOOT_MODE3_UNIT_A ||
+                                                  s_boot_choice == SP1_BOOT_MODE3_UNIT_B)
+                                                     ? hal_usbd_midi1_is_configured()
+                                                     : false);
+                        hal_charger_service(last_sa.vbat_mv > 0U ? last_sa.vbat_mv : chg_status.vbat_mv, usb_active);
+                        hal_charger_read_status(&chg_status);
+                        live_force_tx = true;
+                    }
                     continue;
                 }
                 if (cmd.cmd_id == SP1_CTRL_SET_MASTER_VOL) {

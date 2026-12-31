@@ -118,6 +118,7 @@ static hal_diag_persist_t s_persist;
 
 static hal_diag_live_t s_live;
 
+#if CONFIG_DUBSPECIAL_PCM_CAPTURE
 /* On-device PCM waveform + per-block CPU sampler */
 static int16_t               s_pcm_buf[HAL_DIAG_PCM_SAMPLES];
 static hal_diag_pcm_blk_t    s_pcm_blks[HAL_DIAG_PCM_BLOCKS];
@@ -131,6 +132,7 @@ static uint16_t              s_pcm_blk_und_start = 0U;
 static uint16_t              s_pcm_und_total = 0U;
 static uint16_t              s_pcm_max_abs = 0U;
 static uint32_t              s_pcm_peak_cyc = 0U;
+#endif
 
 static inline uint16_t sat_inc_u16(uint16_t v) {
     return (v < 0xFFFFU) ? (uint16_t)(v + 1U) : v;
@@ -302,6 +304,7 @@ void hal_diag_inc_i2s_underrun(void) {
     s_live.i2s_underruns = sat_inc_u16(s_live.i2s_underruns);
 }
 
+#if CONFIG_DUBSPECIAL_PCM_CAPTURE
 bool hal_diag_pcm_is_recording(uint8_t tap_id) {
     return (s_pcm_state == HAL_DIAG_PCM_STATE_RECORDING) && (s_pcm_tap == tap_id);
 }
@@ -376,6 +379,25 @@ void hal_diag_pcm_end_block(uint32_t cyc) {
         s_pcm_state = HAL_DIAG_PCM_STATE_DONE;
     }
 }
+#else
+bool hal_diag_pcm_is_recording(uint8_t tap_id) {
+    (void)tap_id;
+    return false;
+}
+
+void hal_diag_pcm_begin_block(void) {}
+
+void hal_diag_pcm_tap_stereo(uint8_t tap_id, const float *l, const float *r, size_t n) {
+    (void)tap_id;
+    (void)l;
+    (void)r;
+    (void)n;
+}
+
+void hal_diag_pcm_end_block(uint32_t cyc) {
+    (void)cyc;
+}
+#endif
 
 void hal_diag_log(const char *line) {
     if (!line) {
@@ -583,6 +605,7 @@ bool hal_diag_handle_usb_vendor(uint8_t bmReqType,
         return true;
     }
 
+#if CONFIG_DUBSPECIAL_PCM_CAPTURE
     /* PCM_ARM: host-to-device (0x40 / 0xD3, wValue=(trig<<8)|tap, wLength==0) */
     if (bmReqType == 0x40U && bRequest == HAL_DIAG_USB_REQ_PCM_ARM && wLength == 0U) {
         uint8_t tap = (uint8_t)(wValue & 0xFFU);
@@ -660,6 +683,7 @@ bool hal_diag_handle_usb_vendor(uint8_t bmReqType,
         *is_in_out = true;
         return true;
     }
+#endif
 
     /* GET_LIVE: device-to-host (0xC0 / 0xD6, returns 32 B sp1_live_state_t) */
     if (bmReqType == 0xC0U && bRequest == HAL_DIAG_USB_REQ_GET_LIVE) {
@@ -776,6 +800,7 @@ void hal_diag_fault_handler(const uint32_t *stacked_frame, uint32_t ipsr) {
 void hal_diag_host_cold_reset(void) {
     memset(&s_persist, 0, sizeof(s_persist));
     memset(&s_live, 0, sizeof(s_live));
+#if CONFIG_DUBSPECIAL_PCM_CAPTURE
     memset(s_pcm_buf, 0, sizeof(s_pcm_buf));
     memset(s_pcm_blks, 0, sizeof(s_pcm_blks));
     s_pcm_state = HAL_DIAG_PCM_STATE_IDLE;
@@ -788,6 +813,7 @@ void hal_diag_host_cold_reset(void) {
     s_pcm_und_total = 0U;
     s_pcm_max_abs = 0U;
     s_pcm_peak_cyc = 0U;
+#endif
 }
 #endif
 

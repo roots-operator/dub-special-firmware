@@ -4500,6 +4500,128 @@ static void test_fat32_reader_and_stream_deck(void) {
     free(deck);
 }
 
+static void test_ds20_m1_m2_gain_parity(void) {
+    printf("Testing DS-20 Mode 1 & Mode 2 Siren/Syndrum RMS loudness parity...\n");
+    sp1_dsp_rack_t *rack = calloc(1U, sizeof(*rack));
+    mode1_stem_deck_t *m2 = calloc(1U, sizeof(*m2));
+    mode4_preamp_t *m1 = calloc(1U, sizeof(*m1));
+    ASSERT_TRUE(rack && m2 && m1, "Allocate DS-20 parity fixtures");
+
+    /* Silence dry bed + Echo off so we measure pure Siren/Syndrum dry RMS under playback */
+    static uint8_t emmc_buf[128U * 1024U];
+    memset(emmc_buf, 0, sizeof(emmc_buf));
+    host_sim_song_spec_t song = {
+        .artist = "TEST",
+        .title = "SILENT",
+        .length_sectors = 4U,
+        .clock_frame_offset = 0xFFFFU
+    };
+    size_t sz = hal_host_sim_build_stock_emmc(emmc_buf, sizeof(emmc_buf), "PARITY", &song, 1U);
+    ASSERT_TRUE(sz > 0U, "Build silent stock album");
+
+    float f_unity[4] = { 0.72f, 0.72f, 0.72f, 0.72f };
+    float out_l[128], out_r[128];
+    button_ladder_events_t ev;
+
+    /* 1. Mode 2 (mode1_stem_deck_t) Siren RMS while playing */
+    hal_host_sim_reset();
+    hal_emmc_host_set_backing(emmc_buf, sz);
+    sp1_dsp_rack_init(rack);
+    mode1_init(m2, rack);
+    m2->fx_bypass = true;
+    m2->deck.playing = true;
+    memset(&ev, 0, sizeof(ev));
+    ev.active_mask = SP1_BTN_PLAY;
+    ev.pressed_mask = SP1_BTN_PLAY;
+    ev.just_pressed_mask = SP1_BTN_PLAY;
+    mode1_handle_controls(m2, &ev, f_unity, 100U);
+    double m2_sir_sq = 0.0;
+    uint32_t m2_n = 0U;
+    for (int b = 0; b < 32; b++) {
+        mode1_process_block(m2, out_l, out_r, 128U);
+        if (b >= 4) {
+            for (int i = 0; i < 128; i++) {
+                m2_sir_sq += (double)out_l[i] * (double)out_l[i];
+                m2_n++;
+            }
+        }
+    }
+    double m2_sir_rms = sqrt(m2_sir_sq / (double)m2_n);
+
+    /* 2. Mode 1 (mode4_preamp_t) Siren RMS while playing (no USB signal, just dry Siren) */
+    hal_host_sim_reset();
+    hal_emmc_host_set_backing(NULL, 0U);
+    sp1_dsp_rack_init(rack);
+    mode4_init(m1, rack);
+    m1->fx_bypass = true;
+    memset(&ev, 0, sizeof(ev));
+    ev.active_mask = SP1_BTN_PLAY;
+    ev.pressed_mask = SP1_BTN_PLAY;
+    ev.just_pressed_mask = SP1_BTN_PLAY;
+    mode4_handle_controls(m1, &ev, f_unity, 100U);
+    double m1_sir_sq = 0.0;
+    uint32_t m1_n = 0U;
+    for (int b = 0; b < 32; b++) {
+        mode4_process_block(m1, out_l, out_r, 128U);
+        if (b >= 4) {
+            for (int i = 0; i < 128; i++) {
+                m1_sir_sq += (double)out_l[i] * (double)out_l[i];
+                m1_n++;
+            }
+        }
+    }
+    double m1_sir_rms = sqrt(m1_sir_sq / (double)m1_n);
+    double diff_db = 20.0 * log10((m1_sir_rms + 1e-9) / (m2_sir_rms + 1e-9));
+    printf("  DS-20 Siren dry RMS: M1=%.4f M2=%.4f (diff=%+.2f dB)\n", m1_sir_rms, m2_sir_rms, diff_db);
+    ASSERT_TRUE(m1_sir_rms > 0.05 && m2_sir_rms > 0.05, "Both M1 & M2 Siren produce audible output");
+    ASSERT_TRUE(fabs(diff_db) <= 0.5, "M1 vs M2 Siren dry RMS within +-0.5 dB");
+
+    /* 3. Mode 2 vs Mode 1 Syndrum strike dry RMS */
+    hal_host_sim_reset();
+    hal_emmc_host_set_backing(emmc_buf, sz);
+    sp1_dsp_rack_init(rack);
+    mode1_init(m2, rack);
+    m2->fx_bypass = true;
+    m2->deck.playing = true;
+    memset(&ev, 0, sizeof(ev));
+    ev.active_mask = SP1_BTN_FWD;
+    ev.pressed_mask = SP1_BTN_FWD;
+    ev.just_pressed_mask = SP1_BTN_FWD;
+    mode1_handle_controls(m2, &ev, f_unity, 100U);
+    double m2_syn_sq = 0.0;
+    for (int b = 0; b < 24; b++) {
+        mode1_process_block(m2, out_l, out_r, 128U);
+        for (int i = 0; i < 128; i++) m2_syn_sq += (double)out_l[i] * (double)out_l[i];
+    }
+    double m2_syn_rms = sqrt(m2_syn_sq / (double)(24 * 128));
+
+    hal_host_sim_reset();
+    hal_emmc_host_set_backing(NULL, 0U);
+    sp1_dsp_rack_init(rack);
+    mode4_init(m1, rack);
+    m1->fx_bypass = true;
+    memset(&ev, 0, sizeof(ev));
+    ev.active_mask = SP1_BTN_FWD;
+    ev.pressed_mask = SP1_BTN_FWD;
+    ev.just_pressed_mask = SP1_BTN_FWD;
+    mode4_handle_controls(m1, &ev, f_unity, 100U);
+    double m1_syn_sq = 0.0;
+    for (int b = 0; b < 24; b++) {
+        mode4_process_block(m1, out_l, out_r, 128U);
+        for (int i = 0; i < 128; i++) m1_syn_sq += (double)out_l[i] * (double)out_l[i];
+    }
+    double m1_syn_rms = sqrt(m1_syn_sq / (double)(24 * 128));
+    double syn_diff_db = 20.0 * log10((m1_syn_rms + 1e-9) / (m2_syn_rms + 1e-9));
+    printf("  DS-20 Syndrum dry RMS: M1=%.4f M2=%.4f (diff=%+.2f dB)\n", m1_syn_rms, m2_syn_rms, syn_diff_db);
+    ASSERT_TRUE(m1_syn_rms > 0.02 && m2_syn_rms > 0.02, "Both M1 & M2 Syndrum produce audible output");
+    ASSERT_TRUE(fabs(syn_diff_db) <= 0.5, "M1 vs M2 Syndrum dry RMS within +-0.5 dB");
+
+    hal_emmc_host_set_backing(NULL, 0U);
+    free(m1);
+    free(m2);
+    free(rack);
+}
+
 int main(void) {
     test_saadc_binary_ladder_decode();
     test_boot_chords_and_system_off();
@@ -4518,6 +4640,7 @@ int main(void) {
     test_async_emmc_deck_and_mode1_warp_grab();
     test_live_ctrl_cmd_dispatch_all_modes();
     test_ds21_unified_boot_echo_and_throw_punch();
+    test_ds20_m1_m2_gain_parity();
     test_wheel_up_and_cdj_rwd();
     test_r1_index_sp1f_mode2_voice_and_glitch();
     test_r1_codec_optimizations();

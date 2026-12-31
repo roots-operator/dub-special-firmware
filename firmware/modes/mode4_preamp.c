@@ -865,22 +865,22 @@ static __attribute__((noinline)) void mode4_mix_echo_send(mode4_preamp_t *m,
                                                           float *echo_in_l,
                                                           float *echo_in_r,
                                                           size_t n) {
-    /* Branch-free synth seed into echo_in_l/r (Siren trimmed to 0.68x for clean decay) */
+    /* Branch-free synth seed into echo_in_l/r (DS-20 unified synth echo send) */
     if (sir_dry && syn_dry) {
         for (size_t i = 0U; i < n; i++) {
-            const float se = sir_dry[i] * 0.68f + syn_dry[i] * 0.85f;
+            const float se = (sir_dry[i] + syn_dry[i]) * SP1_SYNTH_ECHO_M1;
             echo_in_l[i] = se;
             echo_in_r[i] = se;
         }
     } else if (sir_dry) {
         for (size_t i = 0U; i < n; i++) {
-            const float se = sir_dry[i] * 0.68f;
+            const float se = sir_dry[i] * SP1_SYNTH_ECHO_M1;
             echo_in_l[i] = se;
             echo_in_r[i] = se;
         }
     } else if (syn_dry) {
         for (size_t i = 0U; i < n; i++) {
-            const float se = syn_dry[i] * 0.85f;
+            const float se = syn_dry[i] * SP1_SYNTH_ECHO_M1;
             echo_in_l[i] = se;
             echo_in_r[i] = se;
         }
@@ -965,11 +965,11 @@ static __attribute__((noinline)) void mode4_tap_synth_pcm(const float *sir_dry,
                                                           size_t n) {
     float tmp[MODE4_BLOCK_SCRATCH];
     if (sir_dry && syn_dry) {
-        for (size_t i = 0U; i < n; i++) tmp[i] = sir_dry[i] * 0.48f + syn_dry[i] * 0.50f;
+        for (size_t i = 0U; i < n; i++) tmp[i] = sir_dry[i] * SP1_SYNTH_SIREN_DRY_PLAY + syn_dry[i] * SP1_SYNTH_SYNARE_DRY_PLAY;
     } else if (sir_dry) {
-        for (size_t i = 0U; i < n; i++) tmp[i] = sir_dry[i] * 0.48f;
+        for (size_t i = 0U; i < n; i++) tmp[i] = sir_dry[i] * SP1_SYNTH_SIREN_DRY_PLAY;
     } else if (syn_dry) {
-        for (size_t i = 0U; i < n; i++) tmp[i] = syn_dry[i] * 0.50f;
+        for (size_t i = 0U; i < n; i++) tmp[i] = syn_dry[i] * SP1_SYNTH_SYNARE_DRY_PLAY;
     } else {
         mode4_zero_fbuf(tmp, n);
     }
@@ -1019,19 +1019,19 @@ static __attribute__((noinline)) void mode4_sum_master_fallback(mode4_preamp_t *
     if (phs_active && m->dsp && dry_l && dry_r && echo_l && echo_r) {
         if (sir_dry && syn_dry) {
             for (size_t i = 0U; i < n; i++) {
-                const float s = sir_dry[i] * 0.48f + syn_dry[i] * 0.50f;
+                const float s = sir_dry[i] * SP1_SYNTH_SIREN_DRY_PLAY + syn_dry[i] * SP1_SYNTH_SYNARE_DRY_PLAY;
                 out_l[i] = dry_l[i] + s + echo_l[i] * ewet;
                 out_r[i] = dry_r[i] + s + echo_r[i] * ewet;
             }
         } else if (sir_dry) {
             for (size_t i = 0U; i < n; i++) {
-                const float s = sir_dry[i] * 0.48f;
+                const float s = sir_dry[i] * SP1_SYNTH_SIREN_DRY_PLAY;
                 out_l[i] = dry_l[i] + s + echo_l[i] * ewet;
                 out_r[i] = dry_r[i] + s + echo_r[i] * ewet;
             }
         } else if (syn_dry) {
             for (size_t i = 0U; i < n; i++) {
-                const float s = syn_dry[i] * 0.50f;
+                const float s = syn_dry[i] * SP1_SYNTH_SYNARE_DRY_PLAY;
                 out_l[i] = dry_l[i] + s + echo_l[i] * ewet;
                 out_r[i] = dry_r[i] + s + echo_r[i] * ewet;
             }
@@ -1055,19 +1055,19 @@ static __attribute__((noinline)) void mode4_sum_master_fallback(mode4_preamp_t *
 
     if (sir_dry && syn_dry) {
         for (size_t i = 0U; i < n; i++) {
-            const float s = sir_dry[i] * 0.48f + syn_dry[i] * 0.50f;
+            const float s = sir_dry[i] * SP1_SYNTH_SIREN_DRY_PLAY + syn_dry[i] * SP1_SYNTH_SYNARE_DRY_PLAY;
             out_l[i] += s;
             out_r[i] += s;
         }
     } else if (sir_dry) {
         for (size_t i = 0U; i < n; i++) {
-            const float s = sir_dry[i] * 0.48f;
+            const float s = sir_dry[i] * SP1_SYNTH_SIREN_DRY_PLAY;
             out_l[i] += s;
             out_r[i] += s;
         }
     } else if (syn_dry) {
         for (size_t i = 0U; i < n; i++) {
-            const float s = syn_dry[i] * 0.50f;
+            const float s = syn_dry[i] * SP1_SYNTH_SYNARE_DRY_PLAY;
             out_l[i] += s;
             out_r[i] += s;
         }
@@ -1109,19 +1109,19 @@ static __attribute__((noinline)) void mode4_sum_master(mode4_preamp_t *m,
         m->cur_pwet = pwet;
         if (sir_dry && syn_dry) {
             for (size_t i = 0U; i < n; i++) {
-                const float s = sir_dry[i] * 0.48f + syn_dry[i] * 0.50f;
+                const float s = sir_dry[i] * SP1_SYNTH_SIREN_DRY_PLAY + syn_dry[i] * SP1_SYNTH_SYNARE_DRY_PLAY;
                 out_l[i] = dsp_master_limit(dry_l[i] + s + echo_l[i] * ewet);
                 out_r[i] = dsp_master_limit(dry_r[i] + s + echo_r[i] * ewet);
             }
         } else if (sir_dry) {
             for (size_t i = 0U; i < n; i++) {
-                const float s = sir_dry[i] * 0.48f;
+                const float s = sir_dry[i] * SP1_SYNTH_SIREN_DRY_PLAY;
                 out_l[i] = dsp_master_limit(dry_l[i] + s + echo_l[i] * ewet);
                 out_r[i] = dsp_master_limit(dry_r[i] + s + echo_r[i] * ewet);
             }
         } else if (syn_dry) {
             for (size_t i = 0U; i < n; i++) {
-                const float s = syn_dry[i] * 0.50f;
+                const float s = syn_dry[i] * SP1_SYNTH_SYNARE_DRY_PLAY;
                 out_l[i] = dsp_master_limit(dry_l[i] + s + echo_l[i] * ewet);
                 out_r[i] = dsp_master_limit(dry_r[i] + s + echo_r[i] * ewet);
             }

@@ -38,7 +38,17 @@ extern "C" {
 #define HAL_DIAG_USB_REQ_CTRL_CMD    0xD8U /* 0x40: wValue=(cmd_id<<8)|arg0, wIndex=val_u16 */
 #define HAL_DIAG_USB_REQ_GET_BUILD_INFO 0xD9U /* 0xC0: returns 32 B sp1_build_info_t */
 
-/* On-device PCM waveform + per-block CPU sampler (16.9 KB SRAM, 0 B when idle) */
+/* Compile-time gate for developer-only 16.9 KB .wav PCM + block CPU sampler
+ * (0xD3..0xD5). Enabled automatically in host tests; opt-in via PCM_CAPTURE=1 on ARM. */
+#ifndef CONFIG_DUBSPECIAL_PCM_CAPTURE
+#ifdef DUBSPECIAL_HOST_TEST
+#define CONFIG_DUBSPECIAL_PCM_CAPTURE 1
+#else
+#define CONFIG_DUBSPECIAL_PCM_CAPTURE 0
+#endif
+#endif
+
+/* On-device PCM waveform + per-block CPU sampler (16.9 KB SRAM when enabled) */
 #define HAL_DIAG_PCM_SAMPLES         8192U /* 170.7 ms @ 48 kHz mono int16_t */
 #define HAL_DIAG_PCM_BLOCKS          64U   /* 64 x 128-frame blocks */
 

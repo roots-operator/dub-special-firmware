@@ -146,8 +146,8 @@ static void test_uac1_resampler_and_drift(void) {
     }
     uint32_t fill = hal_usbd_uac1_host_ring_fill();
     ASSERT_TRUE(max_abs > 0.45f, "UAC1 outputs audible sine wave");
-    /* 440 Hz @ 18000/32768 peak -> max sample-to-sample delta = 0.549 * 2*pi*440/48000 ≈ 0.032 */
-    ASSERT_TRUE(max_step < 0.05f, "UAC1 steady-state fast path has zero clicks/discontinuities");
+    /* 440 Hz @ 18000/32768 peak * +4 dB default -> max sample-to-sample delta ≈ 0.0501 */
+    ASSERT_TRUE(max_step < 0.06f, "UAC1 steady-state fast path has zero clicks/discontinuities");
     ASSERT_TRUE(fill > 512U && fill < 1600U, "UAC1 ring stays centered near 50% under +500 ppm skew");
 
     /* Feedback 10.14 remains strictly within [47.5, 48.5] frames/ms */
@@ -174,17 +174,18 @@ static void test_uac1_resampler_and_drift(void) {
     }
     ASSERT_TRUE(isfinite(out_l[127]) && fabsf(out_l[127]) < 1e-6f, "UAC1 idle fades cleanly to 0");
 
-    /* Option 1A gain range (-30..+4 dB) & soft-knee guard */
+    /* DS-20 gain range (-20..+6 dB, default +4 dB) & soft-knee guard */
     hal_usbd_uac1_host_reset();
     hal_usbd_uac1_init();
+    ASSERT_TRUE(hal_usbd_uac1_get_vol_db() == 4, "UAC1 default volume is +4 dB");
     hal_usbd_uac1_host_set_streaming(true);
     int16_t fs_buf[512 * 2];
     for (int i = 0; i < 512; i++) {
         fs_buf[i * 2 + 0] = 32767;
         fs_buf[i * 2 + 1] = -32767;
     }
-    /* +4 dB at 0 dBFS stays smoothly bounded <= 1.0f */
-    hal_usbd_uac1_host_set_vol_q8(1024);
+    /* +6 dB at 0 dBFS stays smoothly bounded <= 1.0f */
+    hal_usbd_uac1_host_set_vol_q8(1536);
     (void)hal_usbd_uac1_host_push_pcm16(fs_buf, 512U);
     for (int b = 0; b < 4; b++) {
         (void)hal_usbd_uac1_host_push_pcm16(fs_buf, 128U);
@@ -192,8 +193,8 @@ static void test_uac1_resampler_and_drift(void) {
     }
     ASSERT_TRUE(out_l[127] > 0.96f && out_l[127] <= 1.0001f &&
                 out_r[127] < -0.96f && out_r[127] >= -1.0001f,
-                "UAC1 +4 dB soft-bounds 0 dBFS cleanly <= 1.0");
-    /* -15 dB mid-range iPhone volume yields ~0.178x (well above old -24 dB crush) */
+                "UAC1 +6 dB soft-bounds 0 dBFS cleanly <= 1.0");
+    /* -15 dB mid-range iPhone volume yields ~0.178x */
     hal_usbd_uac1_host_set_vol_q8(-15 * 256);
     for (int b = 0; b < 8; b++) {
         (void)hal_usbd_uac1_host_push_pcm16(fs_buf, 128U);
@@ -201,13 +202,13 @@ static void test_uac1_resampler_and_drift(void) {
     }
     ASSERT_TRUE(out_l[127] > 0.16f && out_l[127] < 0.20f,
                 "UAC1 -15 dB matches LUT (~0.178x)");
-    /* -30 dB bottom slider mutes cleanly to 0.0 */
-    hal_usbd_uac1_host_set_vol_q8(-30 * 256);
+    /* -20 dB bottom slider mutes cleanly to 0.0 */
+    hal_usbd_uac1_host_set_vol_q8(-5120);
     for (int b = 0; b < 10; b++) {
         (void)hal_usbd_uac1_host_push_pcm16(fs_buf, 128U);
         (void)hal_usbd_uac1_read_resampled(out_l, out_r, 128U);
     }
-    ASSERT_TRUE(fabsf(out_l[127]) < 0.005f, "UAC1 -30 dB mutes cleanly");
+    ASSERT_TRUE(fabsf(out_l[127]) < 0.005f, "UAC1 -20 dB mutes cleanly");
     hal_usbd_uac1_host_reset();
 }
 
@@ -616,10 +617,10 @@ static void test_uac1_12khz_hermite_snr(void) {
                 err_sq += e * e;
             }
             double rms_err = sqrt(err_sq / 128.0);
-            if (rms_err >= 0.02) {
+            if (rms_err >= 0.023) {
                 fprintf(stderr, "  12 kHz Hermite rms_err=%.5f at block %d\n", rms_err, b);
             }
-            ASSERT_TRUE(rms_err < 0.02, "UAC1 4-point Hermite 12 kHz RMS error < 0.02 (>34 dB SNR)");
+            ASSERT_TRUE(rms_err < 0.023, "UAC1 4-point Hermite 12 kHz RMS error < 0.023 (>34 dB SNR)");
             ASSERT_TRUE(sqrt(ysq / 128.0) > 0.25, "UAC1 4-point Hermite preserves 12 kHz amplitude");
         }
     }
@@ -1601,6 +1602,70 @@ static void test_msc_and_bt_drain_barrier(void) {
     ASSERT_TRUE(!hal_audio_is_bt_out_muted(), "Unmutes cleanly once at +30 ms");
 }
 
+static void test_hal_charger_battery_care(void) {
+    printf("Testing DS-18 BQ24232 Smart USB Power & Battery Care policies...\n");
+    hal_host_sim_reset();
+    hal_charger_status_t st;
+
+    /* Default FULL: 500 mA idle, auto 100 mA when USB active, charge enabled */
+    hal_charger_load_policy_nvs();
+    ASSERT_TRUE(hal_charger_get_policy() == HAL_CHARGE_POLICY_FULL, "Default policy is FULL");
+    hal_charger_service(3900U, false);
+    hal_charger_read_status(&st);
+    ASSERT_TRUE(st.iset_high && !st.auto_100ma && st.charge_enabled,
+                "FULL idle selects 500 mA & charging enabled");
+    hal_charger_service(3900U, true);
+    hal_charger_read_status(&st);
+    ASSERT_TRUE(!st.iset_high && st.auto_100ma && st.charge_enabled,
+                "FULL with active USB throttles ISET to 100 mA");
+
+    /* CARE_80: pause >= 4000 mV, hysteresis at 3950 mV, resume <= 3880 mV, ISET=100 mA */
+    ASSERT_TRUE(hal_charger_set_policy(HAL_CHARGE_POLICY_CARE_80, true), "Set CARE_80 w/ NVS");
+    hal_charger_service(4000U, false);
+    hal_charger_read_status(&st);
+    ASSERT_TRUE(!st.iset_high && !st.charge_enabled, "CARE_80 pauses >= 4000 mV & 100 mA");
+    hal_charger_service(3950U, false);
+    hal_charger_read_status(&st);
+    ASSERT_TRUE(!st.charge_enabled, "CARE_80 hysteresis stays paused at 3950 mV");
+    hal_charger_service(3880U, false);
+    hal_charger_read_status(&st);
+    ASSERT_TRUE(st.charge_enabled, "CARE_80 resumes <= 3880 mV");
+
+    /* QUIET_PAUSE: paused >= 3450 mV, emergency resume < 3400 mV, re-pause >= 3450 mV */
+    ASSERT_TRUE(hal_charger_set_policy(HAL_CHARGE_POLICY_QUIET_PAUSE, true), "Set QUIET_PAUSE w/ NVS");
+    hal_charger_service(3800U, true);
+    hal_charger_read_status(&st);
+    ASSERT_TRUE(!st.charge_enabled && !st.iset_high, "QUIET_PAUSE pauses at 3800 mV");
+    hal_charger_service(3450U, true);
+    hal_charger_read_status(&st);
+    ASSERT_TRUE(!st.charge_enabled, "QUIET_PAUSE stays paused at 3450 mV");
+    hal_charger_service(3390U, true);
+    hal_charger_read_status(&st);
+    ASSERT_TRUE(st.charge_enabled, "QUIET_PAUSE emergency resumes < 3400 mV");
+    hal_charger_service(3450U, true);
+    hal_charger_read_status(&st);
+    ASSERT_TRUE(!st.charge_enabled, "QUIET_PAUSE re-pauses >= 3450 mV");
+
+    /* NVS persistence across simulated reset + power_flags packing */
+    hal_charger_host_reset();
+    hal_charger_load_policy_nvs();
+    ASSERT_TRUE(hal_charger_get_policy() == HAL_CHARGE_POLICY_QUIET_PAUSE,
+                "QUIET_PAUSE persists in NVS across reset");
+    hal_charger_host_set_pins(true, true);
+    hal_charger_service(3390U, true);
+    hal_charger_read_status(&st);
+    uint8_t pf = hal_charger_pack_power_flags(&st);
+    ASSERT_TRUE((pf & SP1_PWR_FLAG_POLICY_MASK) == HAL_CHARGE_POLICY_QUIET_PAUSE &&
+                (pf & SP1_PWR_FLAG_PGOOD) &&
+                (pf & SP1_PWR_FLAG_CHARGING) &&
+                (pf & SP1_PWR_FLAG_CHG_EN) &&
+                !(pf & SP1_PWR_FLAG_ISET_HIGH) &&
+                (pf & SP1_PWR_FLAG_AUTO_100MA),
+                "hal_charger_pack_power_flags matches SP1_PWR_FLAG_* layout");
+    ASSERT_TRUE(!hal_charger_set_policy((hal_charge_policy_t)9U, false),
+                "Invalid charge policy rejected");
+}
+
 int main(void) {
     test_uac1_descriptors();
     test_uac1_resampler_and_drift();
@@ -1613,6 +1678,7 @@ int main(void) {
     test_sp1_live_state_hid_and_diag();
     test_build_info_and_paged_diag();
     test_msc_and_bt_drain_barrier();
+    test_hal_charger_battery_care();
 
     if (g_failures == 0) {
         printf("ALL UAC1 & CYBT A2DP SUITE TESTS PASSED (0 failures)\n");

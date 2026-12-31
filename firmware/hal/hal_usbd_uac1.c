@@ -145,7 +145,7 @@ static float s_fb_integ = 0.0f;
 static float s_last_rate = 1.0f;
 static bool s_locked_1to1 = true;
 static float s_fade_gain = 0.0f;
-static float s_vol_gain_smooth = 1.412538f; /* +3 dB default */
+static float s_vol_gain_smooth = 1.584893f; /* +4 dB default */
 static float s_last_l = 0.0f;
 static float s_last_r = 0.0f;
 static bool s_primed = false;
@@ -153,16 +153,15 @@ static bool s_primed = false;
 static volatile bool s_uac1_active = false;
 static volatile bool s_streaming = false;
 static volatile bool s_muted = false;
-static volatile int16_t s_vol_q8 = 768; /* +3 dB default in UAC1 1/256 dB units (-30..+4 dB range) */
+static volatile int16_t s_vol_q8 = 1024; /* +4 dB default in UAC1 1/256 dB units (-20..+6 dB range) */
 static volatile uint32_t s_feedback_10_14 = HAL_USBD_UAC1_FB_NOMINAL;
 
-/* 35-entry -30..+4 dB (1 dB step) linear gain LUT (avoids powf in audio loop) */
-static const float s_uac1_db_lut[35] = {
-    0.031623f, 0.035481f, 0.039811f, 0.044668f, 0.050119f, 0.056234f, 0.063096f,
-    0.070795f, 0.079433f, 0.089125f, 0.100000f, 0.112202f, 0.125893f, 0.141254f,
-    0.158489f, 0.177828f, 0.199526f, 0.223872f, 0.251189f, 0.281838f, 0.316228f,
-    0.354813f, 0.398107f, 0.446684f, 0.501187f, 0.562341f, 0.630957f, 0.707946f,
-    0.794328f, 0.891251f, 1.000000f, 1.122018f, 1.258925f, 1.412538f, 1.584893f
+/* 27-entry -20..+6 dB (1 dB step) linear gain LUT (avoids powf in audio loop) */
+static const float s_uac1_db_lut[27] = {
+    0.100000f, 0.112202f, 0.125893f, 0.141254f, 0.158489f, 0.177828f, 0.199526f,
+    0.223872f, 0.251189f, 0.281838f, 0.316228f, 0.354813f, 0.398107f, 0.446684f,
+    0.501187f, 0.562341f, 0.630957f, 0.707946f, 0.794328f, 0.891251f, 1.000000f,
+    1.122018f, 1.258925f, 1.412538f, 1.584893f, 1.778279f, 1.995262f
 };
 
 static inline float uac1_soft_bound(float x) {
@@ -374,9 +373,9 @@ static __attribute__((noinline)) void uac1_copy_1to1_fast(float *out_l,
 static float uac1_target_vol_gain(void) {
     if (s_muted) return 0.0f;
     int32_t db = (int32_t)s_vol_q8 / 256;
-    if (db <= -30) return 0.0f;
-    if (db >= 4) return s_uac1_db_lut[34];
-    return s_uac1_db_lut[30 + db];
+    if (db <= -20) return 0.0f;
+    if (db >= 6) return s_uac1_db_lut[26];
+    return s_uac1_db_lut[20 + db];
 }
 
 static __attribute__((noinline)) void uac1_resample_fast_hermite(float *out_l,
@@ -726,8 +725,8 @@ const uint8_t *hal_usbd_uac1_hid_report_desc(size_t *out_len) {
 
 int8_t hal_usbd_uac1_get_vol_db(void) {
     int32_t db = (int32_t)s_vol_q8 / 256;
-    if (db < -30) db = -30;
-    if (db > 4) db = 4;
+    if (db < -20) db = -20;
+    if (db > 6) db = 6;
     return (int8_t)db;
 }
 
@@ -997,8 +996,8 @@ static void handle_uac1_ep0_setup(void) {
             }
             if (cs == UAC1_FU_VOLUME_CONTROL) {
                 int16_t v = s_vol_q8;
-                if (bReq == UAC1_REQ_GET_MIN) v = -7680; /* -30 dB */
-                else if (bReq == UAC1_REQ_GET_MAX) v = 1024; /* +4 dB */
+                if (bReq == UAC1_REQ_GET_MIN) v = -5120; /* -20 dB */
+                else if (bReq == UAC1_REQ_GET_MAX) v = 1536; /* +6 dB */
                 else if (bReq == UAC1_REQ_GET_RES) v = 256; /* 1 dB */
                 uint8_t vb[2] = { (uint8_t)(v & 0xFF), (uint8_t)((v >> 8) & 0xFF) };
                 ep0_send(vb, 2U, wLen);
@@ -1380,8 +1379,8 @@ void hal_usbd_uac1_host_reset(void) {
     s_uac1_active = false;
     s_streaming = false;
     s_muted = false;
-    s_vol_q8 = 768;
-    s_vol_gain_smooth = 1.412538f;
+    s_vol_q8 = 1024;
+    s_vol_gain_smooth = 1.584893f;
     s_host_hid_in_valid = false;
     memset(s_host_hid_in_buf, 0, sizeof(s_host_hid_in_buf));
     ring_reset();

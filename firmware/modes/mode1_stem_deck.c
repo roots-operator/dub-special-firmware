@@ -667,7 +667,8 @@ static __attribute__((noinline)) void mode1_mix_synths(const float *sir_dry,
                                                        float *echo_in_l,
                                                        float *echo_in_r,
                                                        size_t n) {
-    const float sir_dry_g = clear_dst ? 1.35f : 1.00f;
+    const float sir_dry_g = clear_dst ? SP1_SYNTH_SIREN_DRY_PAUSED : SP1_SYNTH_SIREN_DRY_PLAY;
+    const float syn_dry_g = clear_dst ? SP1_SYNTH_SYNARE_DRY_PAUSED : SP1_SYNTH_SYNARE_DRY_PLAY;
     if (clear_dst) {
         mode1_zero_fbuf(dry_l, n);
         mode1_zero_fbuf(dry_r, n);
@@ -686,8 +687,8 @@ static __attribute__((noinline)) void mode1_mix_synths(const float *sir_dry,
     }
     if (syn_dry) {
         for (size_t i = 0U; i < n; i++) {
-            const float sd = syn_dry[i] * 0.95f;
-            const float se = syn_dry[i] * 0.60f;
+            const float sd = syn_dry[i] * syn_dry_g;
+            const float se = syn_dry[i] * SP1_SYNTH_SYNARE_ECHO_M2;
             dry_l[i] += sd;
             dry_r[i] += sd;
             echo_in_l[i] += se;
@@ -989,7 +990,7 @@ void mode1_process_block(mode1_stem_deck_t *m,
 
     const float ewet = fx_on ? m->echo_wet : 0.0f;
     const float pwet = phs_on ? m->spring_wet : 0.0f;
-    const float sir_send = m->siren_echo_wet * 0.85f;
+    const float sir_send = m->siren_echo_wet * SP1_SYNTH_SIREN_ECHO_M2;
     const uint8_t active_sends = (uint8_t)(m->send_hold_mask | m->send_latch_mask);
 
     size_t offset = 0U;

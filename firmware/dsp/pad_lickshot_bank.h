@@ -43,8 +43,12 @@ typedef struct {
     bool active;
     bool choking;
     uint8_t pad_idx;
-    uint32_t rom_offset;
+    uint8_t ima_step_idx;
+    uint32_t rom_byte_offset;
     uint32_t rom_length;
+    uint32_t dec_idx;
+    int32_t ima_pred;
+    int16_t hist[4];
     float pos;
     float step;
     float velocity;

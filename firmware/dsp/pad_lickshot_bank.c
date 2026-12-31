@@ -9,6 +9,59 @@
 #include <math.h>
 #include <string.h>
 
+/* Intel/DVI 4-bit IMA-ADPCM tables in Flash .rodata (0 B SRAM; matches r1_codec_ima.c) */
+static const int8_t k_pad_ima_index_tab[16] = {
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8
+};
+
+static const int16_t k_pad_ima_step_tab[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+    19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+    130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+    337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+    876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+    5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+};
+
+static inline int32_t pad_clamp_i16(int32_t v) {
+#if !defined(DUBSPECIAL_HOST_TEST) && defined(__arm__)
+    int32_t out;
+    __asm__ ("ssat %0, #16, %1" : "=r"(out) : "r"(v));
+    return out;
+#else
+    if (v > 32767) return 32767;
+    if (v < -32768) return -32768;
+    return v;
+#endif
+}
+
+static inline int16_t pad_ima_decode_at(uint32_t byte_off,
+                                        uint32_t sample_idx,
+                                        int32_t *pred_io,
+                                        uint8_t *step_idx_io) {
+    uint8_t packed = pad_rom_adpcm[byte_off + (sample_idx >> 1)];
+    uint8_t n = (sample_idx & 1u) ? (uint8_t)(packed >> 4) : (uint8_t)(packed & 0x0Fu);
+    uint8_t idx = *step_idx_io;
+    int32_t step = (int32_t)k_pad_ima_step_tab[idx];
+    int32_t diff = step >> 3;
+    if (n & 4u) diff += step;
+    if (n & 2u) diff += step >> 1;
+    if (n & 1u) diff += step >> 2;
+    int32_t pred = *pred_io;
+    pred = (n & 8u) ? (pred - diff) : (pred + diff);
+    pred = pad_clamp_i16(pred);
+    int32_t nidx = (int32_t)idx + (int32_t)k_pad_ima_index_tab[n];
+    if (nidx < 0) nidx = 0;
+    else if (nidx > 88) nidx = 88;
+    *pred_io = pred;
+    *step_idx_io = (uint8_t)nidx;
+    return (int16_t)pred;
+}
+
 void pad_lickshot_bank_init(pad_lickshot_bank_t *b, float sample_rate_48k) {
     memset(b, 0, sizeof(*b));
     b->sr = (sample_rate_48k > 1000.0f) ? sample_rate_48k : SP1_SAMPLE_RATE;
@@ -119,8 +172,32 @@ bool pad_lickshot_bank_trigger(pad_lickshot_bank_t *b,
     memset(v, 0, sizeof(*v));
     v->choking = false;
     v->pad_idx = pad_idx;
-    v->rom_offset = entry->offset;
+    v->rom_byte_offset = entry->byte_offset;
     v->rom_length = entry->length;
+    v->ima_pred = 0;
+    v->ima_step_idx = 0u;
+    if (entry->length >= 3u) {
+        int16_t s0 = pad_ima_decode_at(v->rom_byte_offset, 0u, &v->ima_pred, &v->ima_step_idx);
+        int16_t s1 = pad_ima_decode_at(v->rom_byte_offset, 1u, &v->ima_pred, &v->ima_step_idx);
+        int16_t s2 = pad_ima_decode_at(v->rom_byte_offset, 2u, &v->ima_pred, &v->ima_step_idx);
+        v->hist[0] = s0;
+        v->hist[1] = s0;
+        v->hist[2] = s1;
+        v->hist[3] = s2;
+        v->dec_idx = 2u;
+    } else if (entry->length > 0u) {
+        int16_t s0 = pad_ima_decode_at(v->rom_byte_offset, 0u, &v->ima_pred, &v->ima_step_idx);
+        int16_t s1 = (entry->length > 1u)
+                         ? pad_ima_decode_at(v->rom_byte_offset, 1u, &v->ima_pred, &v->ima_step_idx)
+                         : s0;
+        v->hist[0] = s0;
+        v->hist[1] = s0;
+        v->hist[2] = s0;
+        v->hist[3] = s1;
+        v->dec_idx = entry->length - 1u;
+    } else {
+        v->dec_idx = 0u;
+    }
     v->pos = 0.0f;
     v->step = ((float)PAD_ROM_SAMPLE_RATE / sr) * pr;
     v->velocity = vel;
@@ -189,7 +266,7 @@ static __attribute__((noinline)) void pad_render_voice_chunk(pad_voice_t *v,
                                                              bool do_rev,
                                                              size_t chunk) {
     const uint32_t last = v->rom_length - 1u;
-    const uint32_t base = v->rom_offset;
+    const uint32_t byte_off = v->rom_byte_offset;
     const float f_last = (float)last;
     const float step = v->step;
     const float vel = v->velocity;
@@ -211,6 +288,13 @@ static __attribute__((noinline)) void pad_render_voice_chunk(pad_voice_t *v,
     float dec_env = v->decay_env;
     float choke_g = v->choke_gain;
     uint32_t age = v->age_samples;
+    uint32_t dec_idx = v->dec_idx;
+    int32_t ima_pred = v->ima_pred;
+    uint8_t ima_step = v->ima_step_idx;
+    int16_t h0 = v->hist[0];
+    int16_t h1 = v->hist[1];
+    int16_t h2 = v->hist[2];
+    int16_t h3 = v->hist[3];
 
     for (size_t i = 0u; i < chunk; i++) {
         if (pos >= f_last) {
@@ -220,13 +304,30 @@ static __attribute__((noinline)) void pad_render_voice_chunk(pad_voice_t *v,
 
         const uint32_t idx0 = (uint32_t)pos;
         const float f = pos - (float)idx0;
-        const uint32_t im1 = (idx0 > 0u) ? (idx0 - 1u) : 0u;
-        const uint32_t ip1 = (idx0 + 1u <= last) ? (idx0 + 1u) : last;
-        const uint32_t ip2 = (idx0 + 2u <= last) ? (idx0 + 2u) : last;
-        const float xm1 = (float)pad_rom_pcm[base + im1];
-        const float x0  = (float)pad_rom_pcm[base + idx0];
-        const float x1  = (float)pad_rom_pcm[base + ip1];
-        const float x2  = (float)pad_rom_pcm[base + ip2];
+        const uint32_t target_dec = (idx0 + 2u <= last) ? (idx0 + 2u) : last;
+        while (dec_idx < target_dec) {
+            dec_idx++;
+            int16_t ns = pad_ima_decode_at(byte_off, dec_idx, &ima_pred, &ima_step);
+            h0 = h1;
+            h1 = h2;
+            h2 = h3;
+            h3 = ns;
+        }
+
+        float xm1, x0, x1, x2;
+        if (idx0 + 2u <= last) {
+            /* Normal interior window: hist[0..3] = [idx0-1, idx0, idx0+1, idx0+2] */
+            xm1 = (float)h0;
+            x0  = (float)h1;
+            x1  = (float)h2;
+            x2  = (float)h3;
+        } else {
+            /* Tail clamp (last - 1): dec_idx == last, hist[0..3] = [last-3..last] */
+            xm1 = (float)h1;
+            x0  = (float)h2;
+            x1  = (float)h3;
+            x2  = (float)h3;
+        }
         const float c1 = 0.5f * (x1 - xm1);
         const float c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
         const float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
@@ -267,6 +368,13 @@ static __attribute__((noinline)) void pad_render_voice_chunk(pad_voice_t *v,
     v->decay_env = dec_env;
     v->choke_gain = choke_g;
     v->age_samples = age;
+    v->dec_idx = dec_idx;
+    v->ima_pred = ima_pred;
+    v->ima_step_idx = ima_step;
+    v->hist[0] = h0;
+    v->hist[1] = h1;
+    v->hist[2] = h2;
+    v->hist[3] = h3;
 }
 
 static __attribute__((noinline)) void pad_mix_out_chunk(const float *sum_dry,

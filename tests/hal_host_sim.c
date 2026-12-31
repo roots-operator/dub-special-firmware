@@ -24,6 +24,7 @@ void hal_host_sim_reset(void) {
     bsp_early_init();
     hal_leds_init();
     hal_saadc_init();
+    hal_charger_host_reset();
     hal_charger_init();
     hal_nvs_host_reset();
     hal_emmc_host_set_backing(NULL, 0U);

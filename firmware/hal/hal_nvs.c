@@ -13,6 +13,8 @@
 #define NVS_MAGIC        0x3153564EUL /* "NVS1" */
 #define NVS_ERASED_WORD  0xFFFFFFFFUL
 #define NVS_MAX_KEYS     32U
+#define NVS_DATA_PAGES   (HAL_NVS_NUM_PAGES - 1U)
+#define NVS_DATA_SIZE    (NVS_DATA_PAGES * HAL_NVS_PAGE_SIZE)
 
 typedef struct __attribute__((packed, aligned(4))) {
     uint32_t magic;   /* Written LAST to commit record atomically */
@@ -45,9 +47,11 @@ typedef struct {
     bool     valid;
 } nvs_index_entry_t;
 
-/* Kept in .bss (not stack) so MSP stays safely within the 8 KB stack budget */
+/* Kept in .bss (not stack) so MSP stays safely within the 8 KB stack budget.
+ * Reserve the last page (page 7) exclusively as the atomic compaction scratch page
+ * so compaction only needs a single 256 B record buffer instead of 8 KB. */
 static nvs_index_entry_t s_scan_live[NVS_MAX_KEYS];
-static uint8_t s_compact_payloads[NVS_MAX_KEYS][HAL_NVS_MAX_VALUE];
+static uint8_t s_compact_buf[HAL_NVS_MAX_VALUE];
 
 static uint32_t crc32_ieee(const void *buf, size_t len, uint32_t init) {
     const uint8_t *p = (const uint8_t *)buf;
@@ -268,57 +272,54 @@ static bool compact_partition(void) {
     size_t count = 0;
     scan_log(s_scan_live, NVS_MAX_KEYS, &count);
 
-    for (size_t i = 0; i < count; i++) {
-        if (s_scan_live[i].len > 0U) {
-            flash_read_bytes(s_scan_live[i].payload_off, s_compact_payloads[i], s_scan_live[i].len);
-        }
-    }
-
-    /* Check if live records fit in a single scratch page for power-fail-safe compaction */
+    /* Require live records to fit in the dedicated 4 KB scratch page for atomic compaction */
     size_t total_compact_bytes = 0U;
     for (size_t i = 0; i < count; i++) {
         total_compact_bytes += sizeof(nvs_hdr_t) + align4(s_scan_live[i].len);
     }
 
-    const uint32_t scratch_page = HAL_NVS_NUM_PAGES - 1U;
-    const bool use_scratch = (HAL_NVS_NUM_PAGES >= 2U) && (total_compact_bytes <= HAL_NVS_PAGE_SIZE);
-    if (use_scratch) {
-        /* 1. Snapshot live records into scratch page BEFORE erasing page 0 */
-        if (!page_is_erased(scratch_page)) {
-            flash_erase_page(scratch_page);
-        }
-        uint32_t sc_off = scratch_page * HAL_NVS_PAGE_SIZE;
-        for (size_t i = 0; i < count; i++) {
-            size_t rec_sz = sizeof(nvs_hdr_t) + align4(s_scan_live[i].len);
-            write_record_at(sc_off, s_scan_live[i].key, s_scan_live[i].len, s_scan_live[i].seq, s_compact_payloads[i]);
-            sc_off += (uint32_t)rec_sz;
-        }
+    if (HAL_NVS_NUM_PAGES < 2U || total_compact_bytes > HAL_NVS_PAGE_SIZE) {
+        return false;
     }
 
-    /* 2. Erase page 0 and write compacted live records starting at page 0 */
-    uint32_t last_used_page = 0;
-    uint32_t cur_off = 0;
+    const uint32_t scratch_page = HAL_NVS_NUM_PAGES - 1U;
+    const uint32_t scratch_base = scratch_page * HAL_NVS_PAGE_SIZE;
+
+    /* 1. Snapshot live records one by one into scratch page BEFORE erasing page 0 */
+    if (!page_is_erased(scratch_page)) {
+        flash_erase_page(scratch_page);
+    }
+    uint32_t sc_off = scratch_base;
+    for (size_t i = 0; i < count; i++) {
+        size_t len = s_scan_live[i].len;
+        if (len > 0U) {
+            flash_read_bytes(s_scan_live[i].payload_off, s_compact_buf, len);
+        }
+        size_t rec_sz = sizeof(nvs_hdr_t) + align4(len);
+        write_record_at(sc_off, s_scan_live[i].key, s_scan_live[i].len, s_scan_live[i].seq,
+                        (len > 0U) ? s_compact_buf : NULL);
+        sc_off += (uint32_t)rec_sz;
+    }
+
+    /* 2. Erase page 0 and copy compacted live records from scratch page to page 0 */
+    uint32_t cur_off = 0U;
+    uint32_t sc_read_off = scratch_base;
 
     flash_erase_page(0U);
     for (size_t i = 0; i < count; i++) {
-        size_t rec_sz = sizeof(nvs_hdr_t) + align4(s_scan_live[i].len);
-        uint32_t page = cur_off / HAL_NVS_PAGE_SIZE;
-        uint32_t page_rem = HAL_NVS_PAGE_SIZE - (cur_off % HAL_NVS_PAGE_SIZE);
-        if (rec_sz > page_rem) {
-            page++;
-            if (page >= (use_scratch ? scratch_page : HAL_NVS_NUM_PAGES)) {
-                return false;
-            }
-            flash_erase_page(page);
-            cur_off = page * HAL_NVS_PAGE_SIZE;
+        size_t len = s_scan_live[i].len;
+        if (len > 0U) {
+            flash_read_bytes(sc_read_off + (uint32_t)sizeof(nvs_hdr_t), s_compact_buf, len);
         }
-        write_record_at(cur_off, s_scan_live[i].key, s_scan_live[i].len, s_scan_live[i].seq, s_compact_payloads[i]);
+        size_t rec_sz = sizeof(nvs_hdr_t) + align4(len);
+        write_record_at(cur_off, s_scan_live[i].key, s_scan_live[i].len, s_scan_live[i].seq,
+                        (len > 0U) ? s_compact_buf : NULL);
+        sc_read_off += (uint32_t)rec_sz;
         cur_off += (uint32_t)rec_sz;
-        last_used_page = page;
     }
 
-    /* 3. Erase remaining pages (including scratch page last once page 0..N are valid) */
-    for (uint32_t p = last_used_page + 1U; p < HAL_NVS_NUM_PAGES; p++) {
+    /* 3. Erase remaining pages (including scratch page last once page 0 is valid) */
+    for (uint32_t p = 1U; p < HAL_NVS_NUM_PAGES; p++) {
 #ifndef DUBSPECIAL_HOST_TEST
         bsp_wdt_feed();
 #endif
@@ -365,12 +366,12 @@ bool hal_nvs_write(uint16_t key, const void *data, size_t len) {
     uint32_t page = s_write_offset / HAL_NVS_PAGE_SIZE;
     uint32_t page_off = s_write_offset % HAL_NVS_PAGE_SIZE;
 
-    if (page < HAL_NVS_NUM_PAGES && (page_off + rec_sz > HAL_NVS_PAGE_SIZE)) {
+    if (page < NVS_DATA_PAGES && (page_off + rec_sz > HAL_NVS_PAGE_SIZE)) {
         page++;
         s_write_offset = page * HAL_NVS_PAGE_SIZE;
     }
 
-    if (s_write_offset + rec_sz > HAL_NVS_TOTAL_SIZE) {
+    if (page >= NVS_DATA_PAGES || (s_write_offset + rec_sz > NVS_DATA_SIZE)) {
         if (!compact_partition()) {
             return false;
         }
@@ -379,7 +380,7 @@ bool hal_nvs_write(uint16_t key, const void *data, size_t len) {
         if (page_off + rec_sz > HAL_NVS_PAGE_SIZE) {
             s_write_offset = (page + 1U) * HAL_NVS_PAGE_SIZE;
         }
-        if (s_write_offset + rec_sz > HAL_NVS_TOTAL_SIZE) {
+        if (s_write_offset + rec_sz > NVS_DATA_SIZE) {
             return false;
         }
     }

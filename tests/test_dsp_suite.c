@@ -80,30 +80,67 @@ static void test_soft_clip_and_biquad(void) {
 }
 
 static void test_pad_rom_integrity(void) {
-    printf("Testing pad_rom_data.h integrity...\n");
+    printf("Testing pad_rom_data.h integrity (4-bit IMA-ADPCM)...\n");
     ASSERT_TRUE(PAD_ROM_SAMPLE_RATE == 24000u, "Pad ROM SR == 24000");
     ASSERT_TRUE(PAD_ROM_COUNT == 8u, "Pad ROM count == 8");
     ASSERT_TRUE(PAD_ROM_TOTAL_SAMPLES == 177600u, "Pad ROM total samples == 177600");
-    ASSERT_TRUE(sizeof(pad_rom_pcm) <= 360u * 1024u, "Pad ROM Flash size <= 360 KB");
+    ASSERT_TRUE(PAD_ROM_TOTAL_BYTES == PAD_ROM_TOTAL_SAMPLES / 2u, "Pad ROM ADPCM 4:1 ratio");
+    ASSERT_TRUE(sizeof(pad_rom_adpcm) <= 96u * 1024u, "Pad ROM Flash size <= 96 KB");
+
+    static const int8_t idx_tab[16] = {
+        -1, -1, -1, -1, 2, 4, 6, 8,
+        -1, -1, -1, -1, 2, 4, 6, 8
+    };
+    static const int16_t step_tab[89] = {
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+        19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+        50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+        130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+        337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+        876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+        2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+        5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+        15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+    };
 
     for (uint32_t p = 0u; p < PAD_ROM_COUNT; p++) {
         const sp1_pad_rom_entry_t *e = &pad_rom_entries[p];
-        ASSERT_TRUE(e->length > 0u, "Pad entry length > 0");
-        ASSERT_TRUE(e->offset + e->length <= PAD_ROM_TOTAL_SAMPLES, "Pad entry in bounds");
+        ASSERT_TRUE(e->length > 0u && (e->length & 1u) == 0u, "Pad entry length > 0 & even");
+        ASSERT_TRUE(e->byte_offset + (e->length >> 1) <= PAD_ROM_TOTAL_BYTES, "Pad entry in bounds");
 
+        int32_t pred = 0;
+        uint8_t idx = 0u;
         double sum = 0.0;
         int16_t max_abs = 0;
+        int16_t first_s = 0;
+        int16_t last_s = 0;
         for (uint32_t i = 0u; i < e->length; i++) {
-            int16_t s = pad_rom_pcm[e->offset + i];
+            uint8_t packed = pad_rom_adpcm[e->byte_offset + (i >> 1)];
+            uint8_t n = (i & 1u) ? (uint8_t)(packed >> 4) : (uint8_t)(packed & 0x0Fu);
+            int32_t step = (int32_t)step_tab[idx];
+            int32_t diff = step >> 3;
+            if (n & 4u) diff += step;
+            if (n & 2u) diff += step >> 1;
+            if (n & 1u) diff += step >> 2;
+            pred = (n & 8u) ? (pred - diff) : (pred + diff);
+            if (pred > 32767) pred = 32767;
+            if (pred < -32768) pred = -32768;
+            int32_t nidx = (int32_t)idx + (int32_t)idx_tab[n];
+            if (nidx < 0) nidx = 0;
+            else if (nidx > 88) nidx = 88;
+            idx = (uint8_t)nidx;
+            int16_t s = (int16_t)pred;
+            if (i == 0u) first_s = s;
+            if (i == e->length - 1u) last_s = s;
             sum += (double)s;
-            int16_t a = (s < 0) ? (int16_t)(-s) : s;
-            if (a > max_abs) max_abs = a;
+            int32_t a = (s < 0) ? -(int32_t)s : (int32_t)s;
+            if (a > max_abs) max_abs = (int16_t)a;
         }
         double mean = sum / (double)e->length;
-        ASSERT_TRUE(fabs(mean) < 8.0, "Pad ROM sample DC mean near 0");
-        ASSERT_TRUE(max_abs >= 26000 && max_abs <= 28000, "Pad ROM peak normalized near -1.5 dBFS");
-        ASSERT_TRUE(abs(pad_rom_pcm[e->offset]) < 250, "Pad ROM 2ms fade-in starts near zero");
-        ASSERT_TRUE(abs(pad_rom_pcm[e->offset + e->length - 1u]) < 250, "Pad ROM 15ms fade-out ends near zero");
+        ASSERT_TRUE(fabs(mean) < 40.0, "Pad ROM ADPCM DC mean near 0");
+        ASSERT_TRUE(max_abs >= 25500 && max_abs <= 30000, "Pad ROM ADPCM peak near -1.5 dBFS");
+        ASSERT_TRUE(abs((int)first_s) < 350, "Pad ROM ADPCM 2ms fade-in starts near zero");
+        ASSERT_TRUE(abs((int)last_s) < 350, "Pad ROM ADPCM 15ms fade-out ends near zero");
     }
 }
 

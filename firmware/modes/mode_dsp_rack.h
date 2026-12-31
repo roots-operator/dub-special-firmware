@@ -25,6 +25,15 @@
 extern "C" {
 #endif
 
+/* DS-20 unified Mode 1 & Mode 2 Siren / Syndrum gain-staging constants */
+#define SP1_SYNTH_SIREN_DRY_PLAY    0.38f
+#define SP1_SYNTH_SIREN_DRY_PAUSED  0.58f
+#define SP1_SYNTH_SYNARE_DRY_PLAY   0.42f
+#define SP1_SYNTH_SYNARE_DRY_PAUSED 0.56f
+#define SP1_SYNTH_SIREN_ECHO_M2     0.58f
+#define SP1_SYNTH_SYNARE_ECHO_M2    0.46f
+#define SP1_SYNTH_ECHO_M1           0.55f
+
 typedef struct {
     delay_varispeed_t     echo;
 #ifdef CONFIG_DUBSPECIAL_ENABLE_SPRING_REVERB

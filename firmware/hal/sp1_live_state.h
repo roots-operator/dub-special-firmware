@@ -76,6 +76,14 @@ extern "C" {
 #define SP1_LIVE_FX_ROUTING       (1U << 6) /* M1: synth_to_echo | M2: post_fader_sends */
 #define SP1_LIVE_FX_TRS_MIDI_ON   (1U << 7)
 
+/* sp1_fx_params_t.power_flags bit positions (TI BQ24232 Battery Care) */
+#define SP1_PWR_FLAG_POLICY_MASK  0x03U
+#define SP1_PWR_FLAG_PGOOD        (1U << 2)
+#define SP1_PWR_FLAG_CHARGING     (1U << 3)
+#define SP1_PWR_FLAG_CHG_EN       (1U << 4)
+#define SP1_PWR_FLAG_ISET_HIGH    (1U << 5)
+#define SP1_PWR_FLAG_AUTO_100MA   (1U << 6)
+
 /* sp1_fx_params_t.flags bit positions */
 #define SP1_FXP_FLAG_ECHO_ON      (1U << 0)
 #define SP1_FXP_FLAG_PHASER_ON    (1U << 1)
@@ -106,7 +114,8 @@ typedef enum {
     SP1_CTRL_RESET_DEFAULTS   = 0x11U, /* reset active mode parameters to clean defaults */
     SP1_CTRL_SELECT_FEATURE_PAGE = 0x12U, /* arg0: page 0..4; val_u16: offset (p3) or sub-page 0..2 (p4) */
     SP1_CTRL_CLEAR_DIAG       = 0x13U, /* arg0: 0=peaks/errs, 1=also clear fault record & .noinit log */
-    SP1_CTRL_ENTER_TRANSFER   = 0x14U  /* val_u16: must equal SP1_TRANSFER_ENTER_MAGIC (0x5231) */
+    SP1_CTRL_ENTER_TRANSFER   = 0x14U, /* val_u16: must equal SP1_TRANSFER_ENTER_MAGIC (0x5231) */
+    SP1_CTRL_SET_CHARGE_POLICY = 0x15U /* val_u16: 0=FULL, 1=CARE_80, 2=QUIET_PAUSE */
 } sp1_ctrl_cmd_id_t;
 
 /* Device -> Host 32-byte live telemetry packet (0x51) */
@@ -151,12 +160,13 @@ typedef struct __attribute__((packed)) {
     uint8_t  send_latch_mask; /* [20] bits[3:0]=T1..T4 echo send latch */
     uint8_t  song_idx;        /* [21] 0..127 or 0xFF */
     uint8_t  song_count;      /* [22] album song count (0..128) */
-    int8_t   uac1_vol_db;     /* [23] -30..+4 dB */
+    int8_t   uac1_vol_db;     /* [23] -20..+6 dB */
     uint16_t track_elapsed_s; /* [24..25] elapsed playback seconds */
     uint16_t track_duration_s;/* [26..27] total track duration seconds */
     uint8_t  track_codec_str; /* [28] bits[3:0]=codec, bits[7:4]=streams (1|4) */
     uint8_t  track_flags;     /* [29] SP1_TRACK_FLAG_* */
-    uint8_t  reserved[2];     /* [30..31] 0 */
+    uint8_t  power_flags;     /* [30] SP1_PWR_FLAG_* */
+    uint8_t  reserved;        /* [31] 0 */
 } sp1_fx_params_t;
 
 _Static_assert(sizeof(sp1_fx_params_t) == SP1_LIVE_PACKET_BYTES, "sp1_fx_params_t must be 32 bytes");
