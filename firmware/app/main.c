@@ -227,7 +227,8 @@ static void app_build_live_packets(const hal_saadc_sample_t *sa,
             live->fader_raw[i] = sa->fader_raw[i];
         }
         live->buttons_mask = (uint16_t)(sa->buttons_mask & 0x03FFU);
-        live->vbat_mv = sa->vbat_mv;
+        uint16_t vbat_ema = hal_saadc_read_vbat_mv();
+        live->vbat_mv = (vbat_ema > 0U) ? vbat_ema : sa->vbat_mv;
     }
     hal_leds_get_all(live->leds);
     uint8_t bt_code = (s_boot_choice == SP1_BOOT_MODE3_UNIT_A ||
@@ -469,6 +470,33 @@ static void app_fill_track_info_pkt(uint16_t sub_page, uint8_t out32[SP1_LIVE_PA
         }
     }
     memcpy(out32, &pkt, SP1_LIVE_PACKET_BYTES);
+}
+
+static bool app_live_state_changed(const sp1_live_state_t *cur,
+                                   const sp1_live_state_t *prev) {
+    if (cur->mode_id != prev->mode_id ||
+        cur->master_vol != prev->master_vol ||
+        cur->buttons_mask != prev->buttons_mask ||
+        memcmp(cur->leds, prev->leds, sizeof(cur->leds)) != 0 ||
+        cur->audio_bt_flags != prev->audio_bt_flags ||
+        cur->source_flags != prev->source_flags ||
+        cur->fx_flags != prev->fx_flags ||
+        cur->send_page != prev->send_page ||
+        cur->presets != prev->presets ||
+        cur->song_idx != prev->song_idx ||
+        cur->cpu_avg_pct != prev->cpu_avg_pct ||
+        cur->cpu_peak_pct != prev->cpu_peak_pct) {
+        return true;
+    }
+    for (uint8_t i = 0U; i < 4U; i++) {
+        int32_t df = (int32_t)cur->fader_raw[i] - (int32_t)prev->fader_raw[i];
+        if (df < 0) df = -df;
+        if (df >= 12) return true;
+    }
+    int32_t dv = (int32_t)cur->vbat_mv - (int32_t)prev->vbat_mv;
+    if (dv < 0) dv = -dv;
+    if (dv >= 15) return true;
+    return false;
 }
 
 int main(void) {
@@ -872,8 +900,9 @@ int main(void) {
                 sp1_fx_params_t fxp;
                 app_build_live_packets(&last_sa, live_seq, &live, &fxp);
                 sp1_live_state_publish(&live, &fxp);
-                const uint8_t *raw = (const uint8_t *)&live;
-                bool changed = memcmp(raw + 2U, last_live_pkt + 2U, SP1_LIVE_PACKET_BYTES - 2U) != 0;
+                sp1_live_state_t prev_live;
+                memcpy(&prev_live, last_live_pkt, SP1_LIVE_PACKET_BYTES);
+                bool changed = app_live_state_changed(&live, &prev_live);
                 bool heartbeat = (uint32_t)(now - last_live_tx_ms) >= 250U;
                 if (changed || heartbeat || live_force_tx) {
                     live_seq++;
