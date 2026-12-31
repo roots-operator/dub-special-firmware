@@ -1666,6 +1666,31 @@ static void test_hal_charger_battery_care(void) {
                 "Invalid charge policy rejected");
 }
 
+static void test_switch_mode_cmd_contract(void) {
+    printf("Testing SP1_CTRL_SWITCH_MODE command queue contract...\n");
+    sp1_live_state_host_reset();
+    ASSERT_TRUE(SP1_CTRL_SWITCH_MODE == 0x16U &&
+                SP1_SWITCH_MODE_MAGIC_MASK == 0xFF00U &&
+                SP1_SWITCH_MODE_MAGIC_PREFIX == 0x4D00U,
+                "Switch mode opcode and magic prefix match protocol spec");
+
+    sp1_ctrl_cmd_t cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.magic_ver = SP1_CTRL_MAGIC_VER;
+    cmd.seq = 7U;
+    cmd.cmd_id = SP1_CTRL_SWITCH_MODE;
+    cmd.val_u16 = (uint16_t)(SP1_SWITCH_MODE_MAGIC_PREFIX | SP1_LIVE_MODE_STEMS);
+    ASSERT_TRUE(sp1_ctrl_queue_push((const uint8_t *)&cmd), "Push SP1_CTRL_SWITCH_MODE");
+
+    sp1_ctrl_cmd_t out;
+    memset(&out, 0, sizeof(out));
+    ASSERT_TRUE(sp1_ctrl_queue_pop(&out) &&
+                out.cmd_id == SP1_CTRL_SWITCH_MODE &&
+                (out.val_u16 & SP1_SWITCH_MODE_MAGIC_MASK) == SP1_SWITCH_MODE_MAGIC_PREFIX &&
+                (out.val_u16 & 0xFFU) == SP1_LIVE_MODE_STEMS,
+                "Pop SP1_CTRL_SWITCH_MODE preserves mode target and magic");
+}
+
 int main(void) {
     test_uac1_descriptors();
     test_uac1_resampler_and_drift();
@@ -1679,6 +1704,7 @@ int main(void) {
     test_build_info_and_paged_diag();
     test_msc_and_bt_drain_barrier();
     test_hal_charger_battery_care();
+    test_switch_mode_cmd_contract();
 
     if (g_failures == 0) {
         printf("ALL UAC1 & CYBT A2DP SUITE TESTS PASSED (0 failures)\n");

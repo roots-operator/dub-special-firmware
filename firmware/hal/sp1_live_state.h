@@ -39,7 +39,9 @@ extern "C" {
 #define SP1_FEATURE_PAGE_LOG      3U
 #define SP1_FEATURE_PAGE_TRACK    4U
 #define SP1_DIAG_LOG_CHUNK_MAX    26U
-#define SP1_TRANSFER_ENTER_MAGIC  0x5231U /* "R1" confirmation magic for SP1_CTRL_ENTER_TRANSFER */
+#define SP1_TRANSFER_ENTER_MAGIC     0x5231U /* "R1" confirmation magic for SP1_CTRL_ENTER_TRANSFER */
+#define SP1_SWITCH_MODE_MAGIC_MASK   0xFF00U
+#define SP1_SWITCH_MODE_MAGIC_PREFIX 0x4D00U /* "M\0" prefix + SP1_LIVE_MODE_* (1..5) */
 
 /* sp1_fx_params_t.track_flags bit positions */
 #define SP1_TRACK_FLAG_HAS_STEMS  (1U << 0)
@@ -115,7 +117,8 @@ typedef enum {
     SP1_CTRL_SELECT_FEATURE_PAGE = 0x12U, /* arg0: page 0..4; val_u16: offset (p3) or sub-page 0..2 (p4) */
     SP1_CTRL_CLEAR_DIAG       = 0x13U, /* arg0: 0=peaks/errs, 1=also clear fault record & .noinit log */
     SP1_CTRL_ENTER_TRANSFER   = 0x14U, /* val_u16: must equal SP1_TRANSFER_ENTER_MAGIC (0x5231) */
-    SP1_CTRL_SET_CHARGE_POLICY = 0x15U /* val_u16: 0=FULL, 1=CARE_80, 2=QUIET_PAUSE */
+    SP1_CTRL_SET_CHARGE_POLICY = 0x15U, /* val_u16: 0=FULL, 1=CARE_80, 2=QUIET_PAUSE */
+    SP1_CTRL_SWITCH_MODE      = 0x16U  /* val_u16: SP1_SWITCH_MODE_MAGIC_PREFIX | SP1_LIVE_MODE_* */
 } sp1_ctrl_cmd_id_t;
 
 /* Device -> Host 32-byte live telemetry packet (0x51) */

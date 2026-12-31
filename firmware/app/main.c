@@ -55,6 +55,19 @@ static sp1_boot_choice_t s_boot_choice = SP1_BOOT_MODE4;
 static volatile bool     s_fading_off  = false;
 static volatile float    s_master_fade = 1.0f;
 
+#define SP1_SOFT_BOOT_MAGIC 0x5350314DUL /* "SP1M" */
+typedef struct {
+    uint32_t magic;
+    uint8_t  boot_choice;
+    uint8_t  inv_boot_choice;
+    uint16_t reserved;
+} sp1_soft_boot_req_t;
+
+#ifndef DUBSPECIAL_HOST_TEST
+__attribute__((section(".noinit")))
+#endif
+static sp1_soft_boot_req_t s_soft_boot_req;
+
 static float s_audio_buf_l[HAL_AUDIO_BLOCK_FRAMES];
 static float s_audio_buf_r[HAL_AUDIO_BLOCK_FRAMES];
 static float s_bt_gain_smooth = 1.0f;
@@ -192,6 +205,46 @@ static uint8_t live_mode_id_from_boot(sp1_boot_choice_t bc) {
         case SP1_BOOT_MODE3_UNIT_B: return SP1_LIVE_MODE_MIDI_U2;
         default:                    return SP1_LIVE_MODE_PREAMP;
     }
+}
+
+static bool boot_choice_from_live_mode(uint8_t mode_id, sp1_boot_choice_t *out) {
+    if (!out) return false;
+    switch (mode_id) {
+        case SP1_LIVE_MODE_PREAMP:  *out = SP1_BOOT_MODE4; return true;
+        case SP1_LIVE_MODE_STEMS:   *out = SP1_BOOT_MODE1; return true;
+        case SP1_LIVE_MODE_FX:      *out = SP1_BOOT_MODE2; return true;
+        case SP1_LIVE_MODE_MIDI_U1: *out = SP1_BOOT_MODE3_UNIT_A; return true;
+        case SP1_LIVE_MODE_MIDI_U2: *out = SP1_BOOT_MODE3_UNIT_B; return true;
+        default:                    return false;
+    }
+}
+
+static uint16_t app_charger_vbat_mv(uint16_t fallback_mv) {
+    uint16_t ema = hal_saadc_read_vbat_mv();
+    return (ema > 0U) ? ema : fallback_mv;
+}
+
+static void app_request_mode_switch(sp1_boot_choice_t target) {
+    if (target == s_boot_choice) {
+        return;
+    }
+    if (s_boot_choice != SP1_BOOT_MODE3_UNIT_A && s_boot_choice != SP1_BOOT_MODE3_UNIT_B) {
+        (void)hal_audio_save_volume_nvs();
+    }
+    hal_emmc_stop_stream();
+    hal_audio_stop();
+    hal_trs_midi_set_enabled(false);
+    hal_leds_off();
+
+    s_soft_boot_req.magic = SP1_SOFT_BOOT_MAGIC;
+    s_soft_boot_req.boot_choice = (uint8_t)target;
+    s_soft_boot_req.inv_boot_choice = (uint8_t)~(uint8_t)target;
+    s_soft_boot_req.reserved = 0U;
+#ifndef DUBSPECIAL_HOST_TEST
+    NRF_USBD->USBPULLUP = 0UL;
+    bsp_delay_ms(30U);
+    NVIC_SystemReset();
+#endif
 }
 
 static uint8_t cpu_cyc_to_pct(uint32_t cyc) {
@@ -511,6 +564,22 @@ int main(void) {
 #endif
 
     s_boot_choice = sp1_boot_select_mode();
+    {
+        /* Strictly one-shot soft-boot mode override from /studio (SREQ only; never overrides T1+T4 bootloader) */
+        const uint32_t req_magic = s_soft_boot_req.magic;
+        const uint8_t  req_choice = s_soft_boot_req.boot_choice;
+        const uint8_t  req_inv = s_soft_boot_req.inv_boot_choice;
+        s_soft_boot_req.magic = 0UL;
+        if ((hal_diag_get_resetreas() & (1UL << 2)) != 0UL &&
+            req_magic == SP1_SOFT_BOOT_MAGIC &&
+            req_inv == (uint8_t)~req_choice &&
+            req_choice >= (uint8_t)SP1_BOOT_MODE1 &&
+            req_choice <= (uint8_t)SP1_BOOT_MODE4 &&
+            s_boot_choice != SP1_BOOT_BOOTLOADER_RESERVED) {
+            s_boot_choice = (sp1_boot_choice_t)req_choice;
+            hal_diag_set_boot_info((uint8_t)s_boot_choice, 0U, 0U);
+        }
+    }
     if (s_boot_choice == SP1_BOOT_BOOTLOADER_RESERVED) {
         s_boot_choice = SP1_BOOT_MODE4;
     }
@@ -654,7 +723,7 @@ int main(void) {
                                       s_boot_choice == SP1_BOOT_MODE3_UNIT_B)
                                          ? hal_usbd_midi1_is_configured()
                                          : false);
-            hal_charger_service(last_sa.vbat_mv > 0U ? last_sa.vbat_mv : chg_status.vbat_mv, usb_active);
+            hal_charger_service(app_charger_vbat_mv(last_sa.vbat_mv > 0U ? last_sa.vbat_mv : chg_status.vbat_mv), usb_active);
             hal_charger_read_status(&chg_status);
         }
         if ((s_boot_choice == SP1_BOOT_MODE1 ||
@@ -813,6 +882,15 @@ int main(void) {
                     live_force_tx = true;
                     continue;
                 }
+                if (cmd.cmd_id == SP1_CTRL_SWITCH_MODE) {
+                    if ((cmd.val_u16 & SP1_SWITCH_MODE_MAGIC_MASK) == SP1_SWITCH_MODE_MAGIC_PREFIX) {
+                        sp1_boot_choice_t target = SP1_BOOT_MODE4;
+                        if (boot_choice_from_live_mode((uint8_t)(cmd.val_u16 & 0xFFU), &target)) {
+                            app_request_mode_switch(target);
+                        }
+                    }
+                    continue;
+                }
                 if (cmd.cmd_id == SP1_CTRL_SET_CHARGE_POLICY) {
                     if (hal_charger_set_policy((hal_charge_policy_t)cmd.val_u16, true)) {
                         bool usb_active = (s_boot_choice == SP1_BOOT_MODE2 || s_boot_choice == SP1_BOOT_MODE4)
@@ -821,7 +899,7 @@ int main(void) {
                                                   s_boot_choice == SP1_BOOT_MODE3_UNIT_B)
                                                      ? hal_usbd_midi1_is_configured()
                                                      : false);
-                        hal_charger_service(last_sa.vbat_mv > 0U ? last_sa.vbat_mv : chg_status.vbat_mv, usb_active);
+                        hal_charger_service(app_charger_vbat_mv(last_sa.vbat_mv > 0U ? last_sa.vbat_mv : chg_status.vbat_mv), usb_active);
                         hal_charger_read_status(&chg_status);
                         live_force_tx = true;
                     }
