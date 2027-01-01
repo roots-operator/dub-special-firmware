@@ -2243,6 +2243,7 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
     uint32_t last_saadc_ms = 0U;
     uint32_t last_led_ms = 0U;
     uint32_t last_write_ms = 0U;
+    uint32_t last_read_ms = 0U;
     uint32_t last_usb_ms = bsp_millis();
     bool pwr_off_requested = false;
     bool unplug_exit = false;
@@ -2470,6 +2471,8 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
                     msc_scsi_handle_cbw(&scsi, local_pkt, pkt_len, now);
                     if (scsi.phase == MSC_PHASE_DATA_OUT) {
                         last_write_ms = now;
+                    } else if (scsi.phase == MSC_PHASE_DATA_IN && scsi.active_opcode == 0x28U) {
+                        last_read_ms = now;
                     }
                 }
             } else if (scsi.phase == MSC_PHASE_DATA_OUT) {
@@ -2845,7 +2848,24 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
                         sent_bytes += n * 512U;
                         cur_slot = next_slot;
                         next_slot ^= 1U;
-                        last_usb_ms = bsp_millis();
+                        {
+                            uint32_t now_rd = bsp_millis();
+                            last_usb_ms = now_rd;
+                            if (!scsi.virtual_ro && scsi.active_opcode == 0x28U) {
+                                last_read_ms = now_rd;
+                                if ((uint32_t)(now_rd - last_led_ms) >= 32U &&
+                                    !(fn_holding && fn_held_ms >= 350U)) {
+                                    last_led_ms = now_rd;
+                                    uint8_t leds_rd[SP1_LED_COUNT];
+                                    memset(leds_rd, 0, sizeof(leds_rd));
+                                    uint8_t slot = (uint8_t)(3U - ((now_rd / 45U) & 3U));
+                                    leds_rd[SP1_LED_TRACK_1 + slot] = 200U;
+                                    leds_rd[SP1_LED_TRACK_1 + ((slot + 1U) & 3U)] = 48U;
+                                    leds_rd[SP1_LED_PLAY_1] = 160U;
+                                    hal_leds_set_all(leds_rd);
+                                }
+                            }
+                        }
                     }
 
                     /* Drain final queued packet(s) before CSW or error stall */
@@ -2918,7 +2938,13 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
                         scsi.xfer_bytes_done = scsi.xfer_dev_len;
                         scsi.phase = MSC_PHASE_CSW;
                     }
-                    last_usb_ms = bsp_millis();
+                    {
+                        uint32_t now_rd = bsp_millis();
+                        last_usb_ms = now_rd;
+                        if (scsi.active_opcode == 0x28U) {
+                            last_read_ms = now_rd;
+                        }
+                    }
                 }
             }
             if (rd_err && scsi.phase == MSC_PHASE_DATA_IN) {
@@ -2950,6 +2976,9 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
                 break;
             }
             if (n > 0U || send_zlp) {
+                if (scsi.active_opcode == 0x28U) {
+                    last_read_ms = bsp_millis();
+                }
                 if (!msc_tx_packet_blocking(tx_pkt, n, gen_snap,
                                             &fn_seen_released, &fn_holding, &fn_press_ms,
                                             was_vbus_present, &pwr_off_requested, &unplug_exit)) {
@@ -3047,6 +3076,13 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
                 leds[SP1_LED_TRACK_1 + slot] = 255U;
                 leds[SP1_LED_TRACK_1 + ((slot + 2U) & 3U)] = 60U;
                 leds[SP1_LED_PLAY_1] = 120U;
+            } else if ((scsi.phase == MSC_PHASE_DATA_IN && scsi.active_opcode == 0x28U) ||
+                       (last_read_ms != 0U && (uint32_t)(now - last_read_ms) < 280U)) {
+                /* Distinct read scan (~45 ms reverse chase T4->T1) during FAT32/library reads */
+                uint8_t slot = (uint8_t)(3U - ((now / 45U) & 3U));
+                leds[SP1_LED_TRACK_1 + slot] = 200U;
+                leds[SP1_LED_TRACK_1 + ((slot + 1U) & 3U)] = 48U;
+                leds[SP1_LED_PLAY_1] = 160U;
             } else {
                 /* Calm solid Side 1 + Track 1 once >= 1.5 s idle (safe to unplug) */
                 bool calm = (last_write_ms == 0U) || ((uint32_t)(now - last_write_ms) >= 1500U);

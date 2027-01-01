@@ -123,43 +123,63 @@
     const info = getAudioExtInfo(file.name);
     if (!info) return null;
     const C = typeof window !== 'undefined' ? window.SP1Codecs : null;
-    const headLen = Math.min(file.size || 0, 65536);
-    let head = new Uint8Array(0);
-    if (headLen > 0 && typeof file.slice === 'function') {
-      head = new Uint8Array(await file.slice(0, headLen).arrayBuffer());
-    } else if (typeof file.arrayBuffer === 'function') {
-      head = new Uint8Array(await file.arrayBuffer());
-    }
-    if (C && head.length >= 12) {
-      const pt = C.inspectPassthrough(file.name, head, file.size);
-      if (pt) {
-        return {
-          codec: pt.codec,
-          ext: pt.ext,
-          channels: pt.channels,
-          bitsPerSample: pt.bitsPerSample,
-          sampleRate: pt.sampleRate,
-          totalFrames: pt.totalFrames,
-          blockParam: pt.blockParam || 0,
-          size: file.size
-        };
+    const fsize = file.size || 0;
+    const initialLen = (info.codec === 'qoa' || info.codec === 'flac')
+      ? Math.min(fsize, 512)
+      : Math.min(fsize, 4096);
+
+    const readHead = async (len) => {
+      if (len <= 0) return new Uint8Array(0);
+      if (typeof file.slice === 'function') {
+        return new Uint8Array(await file.slice(0, len).arrayBuffer());
       }
-      if (info.codec === 'wav') {
-        const wh = C.parseWavHeader(head);
-        if (wh && wh.channels >= 1 && wh.channels <= 2 && (wh.effectiveTag === 1 || wh.effectiveTag === 3)) {
+      if (typeof file.arrayBuffer === 'function') {
+        return new Uint8Array(await file.arrayBuffer());
+      }
+      return new Uint8Array(0);
+    };
+
+    const parseHead = (head) => {
+      if (C && head.length >= 12) {
+        const pt = C.inspectPassthrough(file.name, head, fsize);
+        if (pt) {
           return {
-            codec: 'wav',
-            ext: 'wav',
-            channels: wh.channels,
-            bitsPerSample: wh.bitsPerSample,
-            sampleRate: wh.sampleRate,
-            totalFrames: wh.totalFrames,
-            blockParam: 0,
-            size: file.size
+            codec: pt.codec,
+            ext: pt.ext,
+            channels: pt.channels,
+            bitsPerSample: pt.bitsPerSample,
+            sampleRate: pt.sampleRate,
+            totalFrames: pt.totalFrames,
+            blockParam: pt.blockParam || 0,
+            size: fsize
           };
         }
+        if (info.codec === 'wav') {
+          const wh = C.parseWavHeader(head);
+          if (wh && wh.channels >= 1 && wh.channels <= 2 && (wh.effectiveTag === 1 || wh.effectiveTag === 3)) {
+            return {
+              codec: 'wav',
+              ext: 'wav',
+              channels: wh.channels,
+              bitsPerSample: wh.bitsPerSample,
+              sampleRate: wh.sampleRate,
+              totalFrames: wh.totalFrames,
+              blockParam: 0,
+              size: fsize
+            };
+          }
+        }
       }
+      return null;
+    };
+
+    let head = await readHead(initialLen);
+    let parsed = parseHead(head);
+    if (!parsed && (info.codec === 'wav' || info.codec === 'ima') && fsize > initialLen && typeof file.slice === 'function') {
+      head = await readHead(Math.min(fsize, 65536));
+      parsed = parseHead(head);
     }
+    if (parsed) return parsed;
     return {
       codec: info.codec,
       ext: info.ext,
@@ -168,7 +188,7 @@
       sampleRate: 48000,
       totalFrames: 0,
       blockParam: 0,
-      size: file.size || 0
+      size: fsize
     };
   }
 
@@ -231,19 +251,37 @@
     return null;
   }
 
-  async function readDriveInventory(rootHandle) {
+  async function readDriveInventory(rootHandle, opts = {}) {
     if (!rootHandle) throw new Error('No SP-1 drive handle selected');
     const C = typeof window !== 'undefined' ? window.SP1Codecs : null;
     const trunc = (s, n) => (C && C.truncateUtf8Bytes ? C.truncateUtf8Bytes(s, n) : String(s || '').slice(0, n));
+    const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
+    const signal = opts.signal || null;
+    const checkAbort = () => {
+      if (signal && signal.aborted) {
+        throw new DOMException('Cancelled reading SP-1 drive', 'AbortError');
+      }
+    };
+    const emitProgress = (phase, done, total, pct, label) => {
+      if (onProgress) {
+        try { onProgress({ phase, done, total, pct, label }); } catch (_e) {}
+      }
+    };
+
+    const driveName = rootHandle.name || 'DUBSPECIAL';
+    emitProgress('Listing', 0, 0, 3, `Listing folders on ${driveName}`);
 
     let hasHowToFormat = false;
     let howToFormatName = '';
     let hasPlaylistJson = false;
     let tracksDir = null;
     let stemsDir = null;
+    let usedBytes = 0;
     const rootAudioEntries = [];
+    const extraDirs = [];
 
     for await (const [name, handle] of rootHandle.entries()) {
+      checkAbort();
       if (isIgnoredEntryName(name)) continue;
       const low = name.toLowerCase();
       if (handle.kind === 'file') {
@@ -252,17 +290,28 @@
           howToFormatName = name;
         } else if (low === 'playlist.json') {
           hasPlaylistJson = true;
+          try {
+            const f = await handle.getFile();
+            usedBytes += f.size || 0;
+          } catch (_e) {}
         } else {
           const extInfo = getAudioExtInfo(name);
-          if (extInfo) rootAudioEntries.push({ name, handle, relPath: name, extInfo });
+          if (extInfo) {
+            rootAudioEntries.push({ name, handle, relPath: name, extInfo });
+          } else {
+            try {
+              const f = await handle.getFile();
+              usedBytes += f.size || 0;
+            } catch (_e) {}
+          }
         }
       } else if (handle.kind === 'directory') {
         if (low === 'tracks') tracksDir = { name, handle };
         else if (low === 'stems') stemsDir = { name, handle };
+        else extraDirs.push(handle);
       }
     }
 
-    const driveName = rootHandle.name || 'DUBSPECIAL';
     const isLikelySp1Drive = (driveName.toUpperCase() === 'DUBSPECIAL') || Boolean(tracksDir || stemsDir || hasPlaylistJson || hasHowToFormat);
 
     if (hasHowToFormat && !tracksDir && !stemsDir && !hasPlaylistJson && rootAudioEntries.length === 0) {
@@ -280,17 +329,28 @@
       };
     }
 
-    const usedBytes = await computeDirUsedBytes(rootHandle);
-    const playlist = await readPlaylistJson(rootHandle);
+    for (const dir of extraDirs) {
+      checkAbort();
+      usedBytes += await computeDirUsedBytes(dir, 1);
+    }
+
+    const playlist = hasPlaylistJson ? await readPlaylistJson(rootHandle) : null;
     const discovered = [];
 
-    // 1. Scan /tracks/ + root stereo files
+    // 1. Collect /tracks/ + root stereo files
     const stereoCandidates = [];
     if (tracksDir) {
       for await (const [name, handle] of tracksDir.handle.entries()) {
+        checkAbort();
         if (handle.kind !== 'file' || isIgnoredEntryName(name)) continue;
         const extInfo = getAudioExtInfo(name);
-        if (!extInfo) continue;
+        if (!extInfo) {
+          try {
+            const f = await handle.getFile();
+            usedBytes += f.size || 0;
+          } catch (_e) {}
+          continue;
+        }
         stereoCandidates.push({ name, handle, relPath: `${tracksDir.name}/${name}`, dirKind: 'tracks', extInfo });
       }
     }
@@ -299,103 +359,143 @@
     }
     stereoCandidates.sort((a, b) => naturalCompare(a.name, b.name));
 
-    for (const cand of stereoCandidates) {
-      try {
-        const f = await cand.handle.getFile();
-        if (!f || f.size === 0) continue;
-        const meta = await inspectAudioFile(f);
-        if (!meta) continue;
-        const at = parseArtistTitleFromBase(cand.extInfo.stemPrefix);
-        discovered.push({
-          relPath: cand.relPath,
-          dirKind: cand.dirKind,
-          fileName: cand.name,
-          isStem: false,
-          streamCount: 1,
-          codec: meta.codec,
-          ext: meta.ext,
-          channels: meta.channels,
-          bitsPerSample: meta.bitsPerSample,
-          sampleRate: meta.sampleRate,
-          totalFrames: meta.totalFrames,
-          blockParam: meta.blockParam,
-          streamBytes: [f.size],
-          streamNames: [cand.name],
-          artist: trunc(at.artist, 27),
-          title: trunc(at.title, 27),
-          bpmX100: 0
-        });
-      } catch (err) {
-        emitLog('warn', 'INV', `Skipped unreadable file ${cand.relPath}: ${err.message}`);
-      }
-    }
-
-    // 2. Scan /stems/<TrackName>/
+    // 2. Collect /stems/<TrackName>/ folders up front so progress has an accurate total
+    const folderList = [];
     if (stemsDir) {
-      const folderList = [];
       for await (const [name, handle] of stemsDir.handle.entries()) {
-        if (handle.kind !== 'directory' || isIgnoredEntryName(name)) continue;
-        folderList.push({ name, handle });
+        checkAbort();
+        if (isIgnoredEntryName(name)) continue;
+        if (handle.kind === 'directory') {
+          folderList.push({ name, handle });
+        } else if (handle.kind === 'file') {
+          try {
+            const f = await handle.getFile();
+            usedBytes += f.size || 0;
+          } catch (_e) {}
+        }
       }
       folderList.sort((a, b) => naturalCompare(a.name, b.name));
+    }
 
-      for (const folder of folderList) {
-        const stemFiles = [];
-        for await (const [fname, fhandle] of folder.handle.entries()) {
-          if (fhandle.kind !== 'file' || isIgnoredEntryName(fname)) continue;
-          const extInfo = getAudioExtInfo(fname);
-          if (!extInfo) continue;
-          stemFiles.push({ name: fname, handle: fhandle, extInfo });
-        }
-        stemFiles.sort((a, b) => naturalCompare(a.name, b.name));
-        if (stemFiles.length !== 4) {
-          emitLog('warn', 'INV', `Ignored stem folder "${folder.name}" (expected 4 audio stems, found ${stemFiles.length})`);
+    const totalItems = stereoCandidates.length + folderList.length;
+    let scannedCount = 0;
+
+    for (const cand of stereoCandidates) {
+      checkAbort();
+      emitProgress('Reading', scannedCount, totalItems, 8 + Math.round((scannedCount / Math.max(1, totalItems)) * 88), cand.name);
+      try {
+        const f = await cand.handle.getFile();
+        if (f && f.size > 0) usedBytes += f.size;
+        if (!f || f.size === 0) {
+          scannedCount++;
           continue;
         }
-        const loaded = [];
-        let valid = true;
-        for (const sf of stemFiles) {
-          try {
-            const f = await sf.handle.getFile();
-            if (!f || f.size === 0) { valid = false; break; }
-            const meta = await inspectAudioFile(f);
-            if (!meta) { valid = false; break; }
-            loaded.push({ name: sf.name, file: f, meta });
-          } catch (_e) {
-            valid = false;
-            break;
-          }
+        const meta = await inspectAudioFile(f);
+        if (meta) {
+          const at = parseArtistTitleFromBase(cand.extInfo.stemPrefix);
+          discovered.push({
+            relPath: cand.relPath,
+            dirKind: cand.dirKind,
+            fileName: cand.name,
+            isStem: false,
+            streamCount: 1,
+            codec: meta.codec,
+            ext: meta.ext,
+            channels: meta.channels,
+            bitsPerSample: meta.bitsPerSample,
+            sampleRate: meta.sampleRate,
+            totalFrames: meta.totalFrames,
+            blockParam: meta.blockParam,
+            streamBytes: [f.size],
+            streamNames: [cand.name],
+            artist: trunc(at.artist, 27),
+            title: trunc(at.title, 27),
+            bpmX100: 0
+          });
         }
-        if (!valid || loaded.length !== 4) continue;
+      } catch (err) {
+        if (err && err.name === 'AbortError') throw err;
+        emitLog('warn', 'INV', `Skipped unreadable file ${cand.relPath}: ${err.message}`);
+      }
+      scannedCount++;
+      emitProgress('Reading', scannedCount, totalItems, 8 + Math.round((scannedCount / Math.max(1, totalItems)) * 88), cand.name);
+    }
+
+    for (const folder of folderList) {
+      checkAbort();
+      emitProgress('Reading', scannedCount, totalItems, 8 + Math.round((scannedCount / Math.max(1, totalItems)) * 88), folder.name);
+      const stemFiles = [];
+      for await (const [fname, fhandle] of folder.handle.entries()) {
+        checkAbort();
+        if (isIgnoredEntryName(fname)) continue;
+        if (fhandle.kind === 'directory') {
+          usedBytes += await computeDirUsedBytes(fhandle, 2);
+          continue;
+        }
+        const extInfo = getAudioExtInfo(fname);
+        if (!extInfo) {
+          try {
+            const nf = await fhandle.getFile();
+            usedBytes += nf.size || 0;
+          } catch (_e) {}
+          continue;
+        }
+        stemFiles.push({ name: fname, handle: fhandle, extInfo });
+      }
+      stemFiles.sort((a, b) => naturalCompare(a.name, b.name));
+
+      const loaded = [];
+      let valid = (stemFiles.length === 4);
+      for (const sf of stemFiles) {
+        checkAbort();
+        try {
+          const f = await sf.handle.getFile();
+          if (f && f.size > 0) usedBytes += f.size;
+          if (!valid || !f || f.size === 0) { valid = false; continue; }
+          const meta = await inspectAudioFile(f);
+          if (!meta) { valid = false; continue; }
+          loaded.push({ name: sf.name, file: f, meta });
+        } catch (err) {
+          if (err && err.name === 'AbortError') throw err;
+          valid = false;
+        }
+      }
+
+      if (stemFiles.length !== 4) {
+        emitLog('warn', 'INV', `Ignored stem folder "${folder.name}" (expected 4 audio stems, found ${stemFiles.length})`);
+      } else if (valid && loaded.length === 4) {
         const firstCodec = loaded[0].meta.codec;
         if (!loaded.every((s) => s.meta.codec === firstCodec)) {
           emitLog('warn', 'INV', `Ignored stem folder "${folder.name}" (mixed stem codecs)`);
-          continue;
+        } else {
+          const at = parseArtistTitleFromBase(folder.name);
+          discovered.push({
+            relPath: `${stemsDir.name}/${folder.name}`,
+            dirKind: 'stems',
+            folderName: folder.name,
+            isStem: true,
+            streamCount: 4,
+            codec: firstCodec,
+            ext: loaded[0].meta.ext,
+            channels: loaded[0].meta.channels,
+            bitsPerSample: loaded[0].meta.bitsPerSample,
+            sampleRate: loaded[0].meta.sampleRate,
+            totalFrames: Math.max(...loaded.map((s) => s.meta.totalFrames || 0)),
+            blockParam: loaded[0].meta.blockParam,
+            streamBytes: loaded.map((s) => s.file.size),
+            streamNames: loaded.map((s) => s.name),
+            artist: trunc(at.artist, 27),
+            title: trunc(at.title, 27),
+            bpmX100: 0
+          });
         }
-        const at = parseArtistTitleFromBase(folder.name);
-        discovered.push({
-          relPath: `${stemsDir.name}/${folder.name}`,
-          dirKind: 'stems',
-          folderName: folder.name,
-          isStem: true,
-          streamCount: 4,
-          codec: firstCodec,
-          ext: loaded[0].meta.ext,
-          channels: loaded[0].meta.channels,
-          bitsPerSample: loaded[0].meta.bitsPerSample,
-          sampleRate: loaded[0].meta.sampleRate,
-          totalFrames: Math.max(...loaded.map((s) => s.meta.totalFrames || 0)),
-          blockParam: loaded[0].meta.blockParam,
-          streamBytes: loaded.map((s) => s.file.size),
-          streamNames: loaded.map((s) => s.name),
-          artist: trunc(at.artist, 27),
-          title: trunc(at.title, 27),
-          bpmX100: 0
-        });
       }
+      scannedCount++;
+      emitProgress('Reading', scannedCount, totalItems, 8 + Math.round((scannedCount / Math.max(1, totalItems)) * 88), folder.name);
     }
 
     // 3. Apply /playlist.json ordering & metadata overrides if present
+    emitProgress('Finalizing', totalItems, totalItems, 98, 'Applying playlist order...');
     let ordered = [];
     if (playlist && playlist.length) {
       const byPath = new Map();

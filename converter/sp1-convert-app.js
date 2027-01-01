@@ -149,10 +149,12 @@
   }
 
   // ---- Helpers ----
-  function setStatus(msg, tone = '', showLogLink = false) {
+  function setStatus(msg, tone = '', showLogLink = false, busy = false) {
     const el = $('convStatus');
     const txt = $('convStatusText');
     const link = $('btnInspectLog');
+    const sp = $('convStatusSpinner');
+    if (sp) sp.hidden = !busy;
     if (txt) txt.textContent = msg;
     if (el) el.className = 'status-banner' + (tone ? ` ${tone}` : '');
     if (link) link.hidden = !showLogLink;
@@ -386,7 +388,14 @@
     openBtn.hidden = !canPicker;
     wfToggle.hidden = false;
 
-    if (!activeDriveHandle) {
+    if (activeOp && activeOp.kind === 'scan') {
+      badge.textContent = 'Reading…';
+      badge.className = 'conn-pill warn';
+      sub.textContent = 'Scanning DUBSPECIAL folders and audio headers…';
+      openBtn.hidden = true;
+      connBar.hidden = false;
+      if (ejectBanner) ejectBanner.hidden = true;
+    } else if (!activeDriveHandle) {
       badge.textContent = 'No Drive Open';
       badge.className = 'conn-pill';
       sub.innerHTML = canPicker
@@ -1413,8 +1422,49 @@
 
   // ---- FAT32 Drive Inventory & Sync ----
   async function loadInventoryFromDrive(rootHandle) {
-    setStatus('Reading SP-1 FAT32 drive...');
-    const inv = await window.SP1Fat32Drive.readDriveInventory(rootHandle);
+    const ownOp = !activeOp;
+    const abortCtrl = ownOp ? new AbortController() : activeOp.abortCtrl;
+    if (ownOp) {
+      activeOp = { kind: 'scan', abortCtrl, startedMs: performance.now() };
+    }
+    updateStorageAndFooterUi();
+    setStatus('Reading SP-1 FAT32 drive — listing folders...', '', false, true);
+    setOpCard(true, 'Reading', 'Listing folders on SP-1 drive...', '0%', 3);
+
+    let lastUiMs = 0;
+    let inv = null;
+    try {
+      inv = await window.SP1Fat32Drive.readDriveInventory(rootHandle, {
+        signal: abortCtrl.signal,
+        onProgress: (prog) => {
+          const nowMs = performance.now();
+          const isFinal = prog.total > 0 && prog.done >= prog.total;
+          if (!isFinal && nowMs - lastUiMs < 40) return;
+          lastUiMs = nowMs;
+          const pct = Math.max(0, Math.min(100, Number(prog.pct) || 0));
+          const meta = prog.total > 0 ? `${prog.done} / ${prog.total} · ${Math.round(pct)}%` : `${Math.round(pct)}%`;
+          setOpCard(true, prog.phase || 'Reading', prog.label || 'Reading SP-1 drive...', meta, pct);
+          const countTxt = prog.total > 0 ? ` (${prog.done}/${prog.total})` : '';
+          setStatus(`Reading SP-1 FAT32 drive${countTxt} — ${prog.label}...`, '', false, true);
+        }
+      });
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        addLog('warn', 'FAT32', 'Drive scan cancelled by user');
+        setStatus('Cancelled reading SP-1 drive.', 'warn', false, false);
+        return null;
+      }
+      addLog('error', 'FAT32', `Failed reading drive: ${err.message}`);
+      setStatus(`Could not read SP-1 drive: ${err.message}`, 'warn', true, false);
+      return null;
+    } finally {
+      if (ownOp) {
+        activeOp = null;
+        setOpCard(false);
+        updateStorageAndFooterUi();
+      }
+    }
+
     if (!inv.needsFormat && inv.isLikelySp1Drive === false) {
       activeDriveHandle = null;
       driveState = null;
