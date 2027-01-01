@@ -859,7 +859,15 @@
   const stageBox = $('stageContainer');
   const fwInput = $('fwFileInput');
   $('btnPickFw').addEventListener('click', (e) => { fwInput.click(); e.currentTarget.blur(); });
-  $('btnStagePickFw').addEventListener('click', (e) => { fwInput.click(); e.currentTarget.blur(); });
+  $('btnStagePickFw').addEventListener('click', (e) => { e.stopPropagation(); fwInput.click(); e.currentTarget.blur(); });
+  const stageDropCard = document.querySelector('#stageDropOverlay .stage-drop-inner');
+  if (stageDropCard) {
+    stageDropCard.style.cursor = 'pointer';
+    stageDropCard.addEventListener('click', (e) => {
+      if (e.target.closest('button, a')) return;
+      fwInput.click();
+    });
+  }
   fwInput.addEventListener('change', () => { if (fwInput.files && fwInput.files[0]) loadFirmwareFile(fwInput.files[0]); });
   stageBox.addEventListener('dragover', (e) => { e.preventDefault(); stageBox.classList.add('is-drag'); });
   stageBox.addEventListener('dragleave', () => stageBox.classList.remove('is-drag'));

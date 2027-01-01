@@ -399,8 +399,8 @@
       badge.textContent = 'No Drive Open';
       badge.className = 'conn-pill';
       sub.innerHTML = canPicker
-        ? 'Boot SP-1 in USB Drive Mode (<span class="chord-pill">•• + Vol−</span>) to open <code>DUBSPECIAL</code>, or convert audio offline below.'
-        : 'Convert audio locally in pure JS, then save or drag tracks onto your <code>DUBSPECIAL</code> SP-1 drive.';
+        ? 'Open your <strong>DUBSPECIAL</strong> drive (hold <kbd>•• + Vol−</kbd> at power-on), or convert audio offline.'
+        : 'Convert audio locally in pure JS, then save or drag tracks onto your <strong>DUBSPECIAL</strong> SP-1 drive.';
       connBar.hidden = true;
       if (ejectBanner) ejectBanner.hidden = true;
     } else if (driveState && driveState.needsFormat) {
@@ -599,7 +599,7 @@
         ? (driveState && driveState.needsFormat
             ? 'Hold T1 + T2 for 2 s on SP-1 to format DUBSPECIAL, then click Re-open SP-1 Drive.'
             : 'No tracks on DUBSPECIAL yet. Drop audio files above to convert and write directly.')
-        : 'Open your DUBSPECIAL drive, or drop WAV / QOA / FLAC / MP3 / M4A / ZIP stem bundles above.';
+        : 'No tracks loaded yet. Open DUBSPECIAL or drop audio files above.';
       tr.appendChild(td);
       body.appendChild(tr);
       return;
