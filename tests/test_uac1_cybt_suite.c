@@ -1691,11 +1691,200 @@ static void test_switch_mode_cmd_contract(void) {
                 "Pop SP1_CTRL_SWITCH_MODE preserves mode target and magic");
 }
 
+static void test_uac1_option_b_capture_midi_and_bidir(void) {
+    printf("Testing Option B UAC1 profiles: M2 CAPTURE_MIDI (0x5353) & M3 BIDIR_ADAPTIVE (0x5354)...\n");
+    hal_usbd_uac1_host_reset();
+
+    /* 1. M2: HAL_USBD_UAC1_PROF_CAPTURE_MIDI (PID 0x5353, DS-17) */
+    hal_usbd_uac1_init_profile(HAL_USBD_UAC1_PROF_CAPTURE_MIDI);
+    ASSERT_TRUE(hal_usbd_uac1_get_profile() == HAL_USBD_UAC1_PROF_CAPTURE_MIDI,
+                "Profile is CAPTURE_MIDI");
+    size_t dlen = 0U, clen = 0U;
+    const uint8_t *dev = hal_usbd_uac1_device_desc(&dlen);
+    const uint8_t *cfg = hal_usbd_uac1_config_desc(&clen);
+    ASSERT_TRUE(dlen == 18U && dev[8] == 0x09U && dev[9] == 0x12U &&
+                dev[10] == 0x53U && dev[11] == 0x53U,
+                "CAPTURE_MIDI device descriptor VID 0x1209 PID 0x5353");
+    ASSERT_TRUE(clen == 240U && clen <= 320U && cfg[2] == 240U && cfg[3] == 0U && cfg[4] == 5U,
+                "CAPTURE_MIDI config descriptor is 240 B (<= 320 B EP0 buf) with 5 interfaces");
+
+    bool found_isoin = false, found_isoout = false, found_midi_in = false, found_midi_out = false, found_hid_if4 = false;
+    for (size_t i = 0U; i < clen;) {
+        uint8_t bLen = cfg[i];
+        uint8_t bType = cfg[i + 1U];
+        ASSERT_TRUE(bLen >= 2U && i + bLen <= clen, "CAPTURE_MIDI descriptor length framing valid");
+        if (bType == 0x04U && cfg[i + 2U] == 4U && cfg[i + 5U] == 0x03U) found_hid_if4 = true;
+        if (bType == 0x05U) {
+            uint8_t ep = cfg[i + 2U];
+            uint16_t wmax = (uint16_t)cfg[i + 4U] | ((uint16_t)cfg[i + 5U] << 8);
+            if (ep == HAL_USBD_UAC1_EP_ISO_IN_FB && cfg[i + 3U] == 0x05U && wmax == 196U) found_isoin = true;
+            if (ep == HAL_USBD_UAC1_EP_ISO_OUT) found_isoout = true;
+            if (ep == HAL_USBD_UAC1_EP_MIDI_IN && cfg[i + 3U] == 0x02U && wmax == 64U) found_midi_in = true;
+            if (ep == HAL_USBD_UAC1_EP_MIDI_OUT && cfg[i + 3U] == 0x02U && wmax == 64U) found_midi_out = true;
+        }
+        i += bLen;
+    }
+    ASSERT_TRUE(found_isoin && !found_isoout && found_midi_in && found_midi_out && found_hid_if4,
+                "CAPTURE_MIDI has ISOIN 0x88 (196 B), EP1 MIDI IN/OUT, IF4 HID, and zero ISOOUT");
+
+    /* Verify hal_usbd_midi1 delegates MIDI TX/RX/configured cleanly in CAPTURE_MIDI */
+    ASSERT_TRUE(hal_usbd_midi1_is_configured(), "hal_usbd_midi1_is_configured() true in CAPTURE_MIDI");
+    const uint8_t rt_start = 0xFAU;
+    const uint8_t rt_clk   = 0xF8U;
+    const uint8_t rt_stop  = 0xFCU;
+    const uint8_t note_on[3] = { 0x90U, 0x3CU, 0x64U };
+    ASSERT_TRUE(hal_usbd_midi1_send_msg(&rt_start, 1U), "Send MIDI Start 0xFA in CAPTURE_MIDI");
+    ASSERT_TRUE(hal_usbd_midi1_send_msg(&rt_clk, 1U), "Send MIDI Clock 0xF8 in CAPTURE_MIDI");
+    ASSERT_TRUE(hal_usbd_midi1_send_msg(&rt_stop, 1U), "Send MIDI Stop 0xFC in CAPTURE_MIDI");
+    ASSERT_TRUE(hal_usbd_midi1_send_msg(note_on, 3U), "Send MIDI NoteOn in CAPTURE_MIDI");
+    uint8_t mpkt[4];
+    ASSERT_TRUE(hal_usbd_uac1_host_pop_midi_tx(mpkt) && mpkt[0] == 0x0FU && mpkt[1] == 0xFAU, "Popped 0xFA via EP1");
+    ASSERT_TRUE(hal_usbd_uac1_host_pop_midi_tx(mpkt) && mpkt[0] == 0x0FU && mpkt[1] == 0xF8U, "Popped 0xF8 via EP1");
+    ASSERT_TRUE(hal_usbd_uac1_host_pop_midi_tx(mpkt) && mpkt[0] == 0x0FU && mpkt[1] == 0xFCU, "Popped 0xFC via EP1");
+    ASSERT_TRUE(hal_usbd_midi1_host_pop_tx(mpkt) && mpkt[0] == 0x09U && mpkt[1] == 0x90U && mpkt[2] == 0x3CU && mpkt[3] == 0x64U,
+                "Popped NoteOn via hal_usbd_midi1_host_pop_tx delegation");
+    const uint8_t rx_pkt[4] = { 0x0BU, 0xB0U, 0x07U, 0x7FU };
+    ASSERT_TRUE(hal_usbd_uac1_host_push_midi_rx(rx_pkt), "Push MIDI RX in CAPTURE_MIDI");
+    ASSERT_TRUE(hal_usbd_midi1_poll_rx(mpkt) && memcmp(mpkt, rx_pkt, 4U) == 0,
+                "hal_usbd_midi1_poll_rx pops composite EP1 RX");
+
+    /* Capture ring + proportional 47/48/49 SOF packetizer + silence push + 12 kHz SNR */
+    hal_usbd_uac1_host_set_capture_streaming(true);
+    hal_usbd_uac1_write_capture(NULL, NULL, 128U); /* silent push */
+    hal_usbd_uac1_write_capture(NULL, NULL, 128U);
+    hal_usbd_uac1_write_capture(NULL, NULL, 128U);
+    ASSERT_TRUE(hal_usbd_uac1_host_capture_ring_fill() == 384U,
+                "NULL capture push queues zero frames cleanly to prevent host starvation");
+    int16_t sof_pcm[49 * 2];
+    uint16_t nf = hal_usbd_uac1_host_step_capture_sof(sof_pcm);
+    ASSERT_TRUE(nf == 48U && sof_pcm[0] == 0 && sof_pcm[1] == 0, "Primed capture SOF emits 48 silent frames");
+
+    /* Drive 12 kHz sine continuously at 48 frames/ms (~3 blocks/8 ms) and verify 47/48/49 & >88 dB SNR */
+    hal_usbd_uac1_host_set_capture_streaming(false);
+    hal_usbd_uac1_host_set_capture_streaming(true);
+    float sin_l[48], sin_r[48];
+    const double dph = 2.0 * 3.14159265358979323846 * 12000.0 / 48000.0;
+    double ph = 0.0;
+    bool saw_47 = false, saw_48 = false, saw_49 = false;
+    double min_snr = 999.0;
+    /* Feed 384 frames (target fill) so steady-state starts at 48 frames/SOF */
+    for (int k = 0; k < 8; k++) {
+        for (int i = 0; i < 48; i++) {
+            sin_l[i] = sin_r[i] = (float)(0.5 * sin(ph));
+            ph += dph;
+        }
+        hal_usbd_uac1_write_capture(sin_l, sin_r, 48U);
+    }
+    /* Phase A (0..19): 48 frames/SOF (steady) -> sees 48
+     * Phase B (20..69): push 51 frames/SOF (high fill) -> triggers 49
+     * Phase C (70..139): push 44 frames/SOF (low fill) -> triggers 47 */
+    for (int step = 0; step < 140; step++) {
+        size_t push_n = (step < 20) ? 48U : ((step < 70) ? 51U : 44U);
+        for (size_t i = 0U; i < push_n; i++) {
+            sin_l[i % 48U] = sin_r[i % 48U] = (float)(0.5 * sin(ph));
+            ph += dph;
+            if ((i % 48U) == 47U || i + 1U == push_n) {
+                size_t chunk = (i % 48U) + 1U;
+                hal_usbd_uac1_write_capture(sin_l, sin_r, chunk);
+            }
+        }
+        nf = hal_usbd_uac1_host_step_capture_sof(sof_pcm);
+        if (nf == 47U) saw_47 = true;
+        else if (nf == 48U) saw_48 = true;
+        else if (nf == 49U) saw_49 = true;
+        ASSERT_TRUE(nf >= 47U && nf <= 49U, "Capture SOF packet size strictly in {47, 48, 49}");
+        if (step >= 5 && step < 135) {
+            double csum = 0.0, ssum = 0.0, c2 = 0.0, s2 = 0.0, ysq = 0.0;
+            for (uint16_t i = 0U; i < nf; i++) {
+                double y = (double)sof_pcm[i * 2U] / 32767.0;
+                double th = dph * (double)i;
+                double cv = cos(th), sv = sin(th);
+                csum += y * cv;
+                ssum += y * sv;
+                c2 += cv * cv;
+                s2 += sv * sv;
+                ysq += y * y;
+            }
+            double ca = csum / c2, sa = ssum / s2, err_sq = 0.0;
+            for (uint16_t i = 0U; i < nf; i++) {
+                double y = (double)sof_pcm[i * 2U] / 32767.0;
+                double th = dph * (double)i;
+                double e = y - (ca * cos(th) + sa * sin(th));
+                err_sq += e * e;
+            }
+            double snr = 10.0 * log10((ysq + 1e-18) / (err_sq + 1e-18));
+            if (snr < min_snr) min_snr = snr;
+        }
+    }
+    printf("  Capture SOF 12 kHz SNR=%.1f dB (saw 47=%d 48=%d 49=%d)\n",
+           min_snr, saw_47 ? 1 : 0, saw_48 ? 1 : 0, saw_49 ? 1 : 0);
+    ASSERT_TRUE(saw_47 && saw_48 && saw_49, "Proportional SOF regulator exercises 47/48/49 frames");
+    ASSERT_TRUE(min_snr > 88.0, "Capture ISOIN preserves >88 dB SNR @ 12 kHz");
+
+    /* 2. M3: HAL_USBD_UAC1_PROF_BIDIR_ADAPTIVE (PID 0x5354, DS-06) */
+    hal_usbd_uac1_host_reset();
+    hal_usbd_uac1_init_profile(HAL_USBD_UAC1_PROF_BIDIR_ADAPTIVE);
+    dev = hal_usbd_uac1_device_desc(&dlen);
+    cfg = hal_usbd_uac1_config_desc(&clen);
+    ASSERT_TRUE(dlen == 18U && dev[10] == 0x54U && dev[11] == 0x53U,
+                "BIDIR_ADAPTIVE device descriptor VID 0x1209 PID 0x5354");
+    ASSERT_TRUE(clen == 224U && clen <= 320U && cfg[2] == 224U && cfg[3] == 0U && cfg[4] == 4U,
+                "BIDIR_ADAPTIVE config descriptor is 224 B with 4 interfaces");
+
+    bool bidir_out_adapt = false, bidir_in = false, bidir_hid_if3 = false;
+    for (size_t i = 0U; i < clen;) {
+        uint8_t bLen = cfg[i];
+        uint8_t bType = cfg[i + 1U];
+        ASSERT_TRUE(bLen >= 2U && i + bLen <= clen, "BIDIR_ADAPTIVE descriptor framing valid");
+        if (bType == 0x04U && cfg[i + 2U] == 3U && cfg[i + 5U] == 0x03U) bidir_hid_if3 = true;
+        if (bType == 0x05U) {
+            uint8_t ep = cfg[i + 2U];
+            uint16_t wmax = (uint16_t)cfg[i + 4U] | ((uint16_t)cfg[i + 5U] << 8);
+            if (ep == HAL_USBD_UAC1_EP_ISO_OUT && cfg[i + 3U] == 0x09U && wmax == 200U) bidir_out_adapt = true;
+            if (ep == HAL_USBD_UAC1_EP_ISO_IN_FB && cfg[i + 3U] == 0x05U && wmax == 196U) bidir_in = true;
+        }
+        i += bLen;
+    }
+    ASSERT_TRUE(bidir_out_adapt && bidir_in && bidir_hid_if3,
+                "BIDIR_ADAPTIVE has Adaptive ISOOUT 0x08 (200 B), Async ISOIN 0x88 (196 B), IF3 HID");
+
+    /* Concurrent playback + capture roundtrip */
+    hal_usbd_uac1_host_set_streaming(true);
+    hal_usbd_uac1_host_set_capture_streaming(true);
+    int16_t pb_in[512 * 2];
+    for (int i = 0; i < 512; i++) {
+        pb_in[i * 2 + 0] = (int16_t)(10000.0 * sin(2.0 * 3.141592653589793 * 1000.0 * (double)i / 48000.0));
+        pb_in[i * 2 + 1] = -pb_in[i * 2 + 0];
+    }
+    (void)hal_usbd_uac1_host_push_pcm16(pb_in, 512U);
+    float pb_l[128], pb_r[128];
+    for (int b = 0; b < 4; b++) {
+        (void)hal_usbd_uac1_host_push_pcm16(&pb_in[b * 128 * 2], 128U);
+        (void)hal_usbd_uac1_read_resampled(pb_l, pb_r, 128U);
+        hal_usbd_uac1_write_capture(pb_l, pb_r, 128U);
+    }
+    ASSERT_TRUE(hal_usbd_uac1_host_capture_ring_fill() == 512U,
+                "BIDIR_ADAPTIVE concurrent playback -> capture queued 512 frames");
+    nf = hal_usbd_uac1_host_step_capture_sof(sof_pcm);
+    ASSERT_TRUE(nf == 49U, "BIDIR_ADAPTIVE capture SOF outputs 49 frames above target");
+
+    /* M1 PLAYBACK_FB ignores write_capture() */
+    hal_usbd_uac1_host_reset();
+    hal_usbd_uac1_init_profile(HAL_USBD_UAC1_PROF_PLAYBACK_FB);
+    hal_usbd_uac1_host_set_capture_streaming(true);
+    hal_usbd_uac1_write_capture(pb_l, pb_r, 128U);
+    ASSERT_TRUE(hal_usbd_uac1_host_capture_ring_fill() == 0U,
+                "M1 PLAYBACK_FB rejects capture writes (zero iOS mic-hijack)");
+
+    hal_usbd_uac1_host_reset();
+}
+
 int main(void) {
     test_uac1_descriptors();
     test_uac1_resampler_and_drift();
     test_uac1_bitperfect_1to1_snr();
     test_uac1_12khz_hermite_snr();
+    test_uac1_option_b_capture_midi_and_bidir();
     test_wiced_hci_protocol_and_safety();
     test_cybt_a2dp_state_machine();
     test_hal_diag_telemetry_and_log();

@@ -112,6 +112,8 @@ HOT_DSP_SYMBOLS = (
     "uac1_resample_fast_hermite",
     "uac1_resample_ramp_hermite",
     "hal_usbd_uac1_read_resampled",
+    "hal_usbd_uac1_write_capture",
+    "uac1_pack_capture_sof",
     "app_audio_pack_i2s",
     "SPIM3_IRQHandler",
 )

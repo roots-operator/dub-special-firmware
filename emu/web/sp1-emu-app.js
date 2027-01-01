@@ -819,7 +819,10 @@
       $('fwStatus').className = 'status-line ok';
       $('fwEmptyLinks').classList.add('hidden');
       $('stageDropOverlay').classList.add('hidden');
-      $('btnPickFw').textContent = 'Replace';
+      $('stageHudTr')?.classList.remove('hidden');
+      $('stageHudBr')?.classList.remove('hidden');
+      $('btnPickFw').classList.remove('hidden');
+      $('btnPickFw').textContent = 'Swap .bin';
       $('btnPickFw').classList.remove('primary');
       $('badgeState').classList.remove('hidden');
       $('badgeStateTop').textContent = `${Math.round(fwBytes.length / 1024)} KB loaded`;
@@ -1879,6 +1882,23 @@
       stage.setFader(i, faders[i], false);
     }
   }
+
+  document.querySelectorAll('#mobileNavMenu [data-nav-href]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = btn.getAttribute('data-nav-href');
+      if (!target) return;
+      const lang = window.SP1I18n && typeof window.SP1I18n.getLang === 'function' ? window.SP1I18n.getLang() : 'en';
+      if (lang && lang !== 'en') {
+        try {
+          const u = new URL(target, window.location.href);
+          u.searchParams.set('lang', lang);
+          window.location.href = u.href;
+          return;
+        } catch (_) {}
+      }
+      window.location.href = target;
+    });
+  });
 
   window.SP1EmuHelpHost = {
     setActiveTab,

@@ -34,7 +34,9 @@
 #define HID_REQ_SET_IDLE          0x0AU
 #define HID_REQ_SET_PROTOCOL      0x0BU
 
+#define UAC1_EP_MIDI_IDX          1U
 #define UAC1_EP_HID_IDX           2U
+#define UAC1_MIDI_RING_CAP        64U
 
 /* UAC1 Class-Specific Requests */
 #define UAC1_REQ_SET_CUR          0x01U
@@ -47,10 +49,11 @@
 #define UAC1_FU_VOLUME_CONTROL    0x02U
 
 #define UAC1_RING_MASK            (HAL_USBD_UAC1_RING_FRAMES - 1U)
+#define UAC1_CAP_RING_MASK        (HAL_USBD_UAC1_CAP_RING_FRAMES - 1U)
 #define UAC1_MAX_ISO_PKT_BYTES    200U /* up to 50 frames * 2 ch * 2 bytes (headroom for +500 ppm) */
 
-/* Device Descriptor (18 bytes — Composite IAD device) */
-static const uint8_t s_uac1_dev_desc[18] = {
+/* Device Descriptor (18 bytes — Composite IAD device, PID updated per profile) */
+static uint8_t s_uac1_dev_desc[18] = {
     18U, 0x01U,                 /* bLength, bDescriptorType (Device) */
     0x00U, 0x02U,               /* bcdUSB 2.00 */
     0xEFU, 0x02U, 0x01U,        /* Misc / Common Class / IAD */
@@ -64,7 +67,7 @@ static const uint8_t s_uac1_dev_desc[18] = {
     1U                          /* bNumConfigurations */
 };
 
-/* Configuration Descriptor (159 bytes total):
+/* Profile 0 Configuration Descriptor (159 bytes total — M1 Playback + 10.14 FB + WebHID):
  * IAD: IF0..IF1 (Audio)
  * IF0: AudioControl (IT1 -> FU2 -> OT3)
  * IF1 Alt 0: AudioStreaming zero-bandwidth
@@ -131,6 +134,190 @@ static const uint8_t s_uac1_cfg_desc[159] = {
     7U, 0x05U, HAL_USBD_UAC1_EP_HID_OUT, 0x03U, HAL_USBD_UAC1_HID_PKT_BYTES, 0x00U, 16U
 };
 
+/* Profile 1 Configuration Descriptor (240 bytes total — M2 Composite UAC1 Capture + MIDI + WebHID):
+ * IAD #1: IF0..IF1 (Audio Capture: IT1 Mic -> OT2 USB Streaming, ISOIN 0x88 max 196 B)
+ * IAD #2: IF2..IF3 (AudioControl + MIDIStreaming, Bulk EP1 0x01/0x81)
+ * IF4:    Vendor WebHID (0xFF00): INT IN (0x82, 32 B) + INT OUT (0x02, 32 B)
+ */
+#define UAC1_CAP_MIDI_HID_DESC_OFF 217U
+static const uint8_t s_uac1_cfg_capture_midi[240] = {
+    /* Configuration Descriptor (9 B) */
+    9U, 0x02U, 240U, 0x00U, 5U, 1U, 0U, 0x80U, 250U,
+
+    /* IAD #1 for IF0 + IF1 Audio Capture (8 B) */
+    8U, 0x0BU, 0U, 2U, 0x01U, 0x01U, 0x00U, 0U,
+
+    /* IF0: Standard AudioControl Interface (9 B) */
+    9U, 0x04U, 0U, 0U, 0U, 0x01U, 0x01U, 0x00U, 0U,
+
+    /* Class-Specific AC Interface Header (9 B, wTotalLength = 30) */
+    9U, 0x24U, 0x01U, 0x00U, 0x01U, 30U, 0x00U, 1U, 1U,
+
+    /* Input Terminal ID=1: Capture Stereo (0x0201) (12 B) */
+    12U, 0x24U, 0x02U, 0x01U, 0x01U, 0x02U, 0x00U, 2U, 0x03U, 0x00U, 0x00U, 0x00U,
+
+    /* Output Terminal ID=2: USB Streaming (0x0101), source=1 (9 B) */
+    9U, 0x24U, 0x03U, 0x02U, 0x01U, 0x01U, 0x00U, 0x01U, 0x00U,
+
+    /* IF1 Alt 0: AudioStreaming IN zero-bandwidth (9 B) */
+    9U, 0x04U, 1U, 0U, 0U, 0x01U, 0x02U, 0x00U, 0U,
+
+    /* IF1 Alt 1: AudioStreaming IN operational (9 B, 1 endpoint) */
+    9U, 0x04U, 1U, 1U, 1U, 0x01U, 0x02U, 0x00U, 0U,
+
+    /* Class-Specific AS General Interface (bTerminalLink = 2) (7 B) */
+    7U, 0x24U, 0x01U, 0x02U, 1U, 0x01U, 0x00U,
+
+    /* Class-Specific AS Format Type I: 2 ch, 2-byte subframe, 16-bit, 48000 Hz (11 B) */
+    11U, 0x24U, 0x02U, 0x01U, 2U, 2U, 16U, 1U, 0x80U, 0xBBU, 0x00U,
+
+    /* Standard Isochronous IN Endpoint 0x88 (9 B, Async, max 196 B) */
+    9U, 0x05U, HAL_USBD_UAC1_EP_ISO_IN_FB, 0x05U,
+    (uint8_t)(HAL_USBD_UAC1_CAP_MAX_PKT_BYTES & 0xFFU),
+    (uint8_t)(HAL_USBD_UAC1_CAP_MAX_PKT_BYTES >> 8),
+    1U, 0U, 0U,
+
+    /* Class-Specific AS Isochronous Audio Data Endpoint (7 B) */
+    7U, 0x25U, 0x01U, 0x00U, 0x00U, 0x00U, 0x00U,
+
+    /* IAD #2 for IF2 + IF3 Audio/MIDI (8 B) */
+    8U, 0x0BU, 2U, 2U, 0x01U, 0x01U, 0x00U, 0U,
+
+    /* IF2: Standard AudioControl Interface for MIDI (9 B) */
+    9U, 0x04U, 2U, 0U, 0U, 0x01U, 0x01U, 0x00U, 0U,
+
+    /* Class-Specific AC Interface Header for MIDI (9 B, baInterfaceNr=3) */
+    9U, 0x24U, 0x01U, 0x00U, 0x01U, 9U, 0x00U, 1U, 3U,
+
+    /* IF3: Standard MIDIStreaming Interface (9 B, 2 endpoints) */
+    9U, 0x04U, 3U, 0U, 2U, 0x01U, 0x03U, 0x00U, 0U,
+
+    /* Class-Specific MS Interface Header (7 B, wTotalLength = 65) */
+    7U, 0x24U, 0x01U, 0x00U, 0x01U, 65U, 0x00U,
+
+    /* MIDI IN Jack 1 (Embedded) (6 B) */
+    6U, 0x24U, 0x02U, 0x01U, 1U, 0U,
+    /* MIDI IN Jack 2 (External) (6 B) */
+    6U, 0x24U, 0x02U, 0x02U, 2U, 0U,
+    /* MIDI OUT Jack 3 (Embedded) (9 B) */
+    9U, 0x24U, 0x03U, 0x01U, 3U, 1U, 2U, 1U, 0U,
+    /* MIDI OUT Jack 4 (External) (9 B) */
+    9U, 0x24U, 0x03U, 0x02U, 4U, 1U, 1U, 1U, 0U,
+
+    /* Standard Bulk OUT Endpoint 0x01 (9 B) */
+    9U, 0x05U, HAL_USBD_UAC1_EP_MIDI_OUT, 0x02U, 64U, 0U, 0U, 0U, 0U,
+    /* Class-Specific MS Bulk OUT Endpoint (5 B) */
+    5U, 0x25U, 0x01U, 1U, 1U,
+
+    /* Standard Bulk IN Endpoint 0x81 (9 B) */
+    9U, 0x05U, HAL_USBD_UAC1_EP_MIDI_IN, 0x02U, 64U, 0U, 0U, 0U, 0U,
+    /* Class-Specific MS Bulk IN Endpoint (5 B) */
+    5U, 0x25U, 0x01U, 1U, 3U,
+
+    /* IF4: Vendor WebHID Telemetry & Control (9 B) */
+    9U, 0x04U, 4U, 0U, 2U, 0x03U, 0x00U, 0x00U, 0U,
+
+    /* HID Class Descriptor (9 B, Report Desc = 29 B) */
+    9U, 0x21U, 0x11U, 0x01U, 0x00U, 1U, 0x22U, SP1_HID_REPORT_DESC_BYTES, 0x00U,
+
+    /* Interrupt IN Endpoint 0x82 (7 B, 32 B @ 16 ms) */
+    7U, 0x05U, HAL_USBD_UAC1_EP_HID_IN, 0x03U, HAL_USBD_UAC1_HID_PKT_BYTES, 0x00U, 16U,
+
+    /* Interrupt OUT Endpoint 0x02 (7 B, 32 B @ 16 ms) */
+    7U, 0x05U, HAL_USBD_UAC1_EP_HID_OUT, 0x03U, HAL_USBD_UAC1_HID_PKT_BYTES, 0x00U, 16U
+};
+
+/* Profile 2 Configuration Descriptor (224 bytes total — M3 Bidirectional Adaptive UAC1 + WebHID):
+ * IAD: IF0..IF2 (Audio)
+ * IF0: AudioControl (Playback IT1->FU2->OT3 + Capture IT4->OT5)
+ * IF1 Alt 0/1: AudioStreaming OUT (Adaptive ISOOUT 0x08, bmAttributes=0x09, max 200 B)
+ * IF2 Alt 0/1: AudioStreaming IN (Async ISOIN 0x88, bmAttributes=0x05, max 196 B)
+ * IF3: Vendor WebHID (0xFF00): INT IN (0x82, 32 B) + INT OUT (0x02, 32 B)
+ */
+#define UAC1_BIDIR_HID_DESC_OFF 201U
+static const uint8_t s_uac1_cfg_bidir_adaptive[224] = {
+    /* Configuration Descriptor (9 B) */
+    9U, 0x02U, 224U, 0x00U, 4U, 1U, 0U, 0x80U, 250U,
+
+    /* Interface Association Descriptor for IF0..IF2 Audio (8 B) */
+    8U, 0x0BU, 0U, 3U, 0x01U, 0x01U, 0x00U, 0U,
+
+    /* IF0: Standard AudioControl Interface (9 B) */
+    9U, 0x04U, 0U, 0U, 0U, 0x01U, 0x01U, 0x00U, 0U,
+
+    /* Class-Specific AC Interface Header (10 B, wTotalLength = 62, 2 AS IFs: 1, 2) */
+    10U, 0x24U, 0x01U, 0x00U, 0x01U, 62U, 0x00U, 2U, 1U, 2U,
+
+    /* Input Terminal ID=1: Playback USB Streaming Stereo (12 B) */
+    12U, 0x24U, 0x02U, 0x01U, 0x01U, 0x01U, 0x00U, 2U, 0x03U, 0x00U, 0x00U, 0x00U,
+
+    /* Feature Unit ID=2: Mute + Volume on master channel (10 B) */
+    10U, 0x24U, 0x06U, 0x02U, 0x01U, 1U, 0x03U, 0x00U, 0x00U, 0x00U,
+
+    /* Output Terminal ID=3: Speaker / Line Out (9 B) */
+    9U, 0x24U, 0x03U, 0x03U, 0x01U, 0x03U, 0x00U, 0x02U, 0x00U,
+
+    /* Input Terminal ID=4: Capture Stereo (0x0201) (12 B) */
+    12U, 0x24U, 0x02U, 0x04U, 0x01U, 0x02U, 0x00U, 2U, 0x03U, 0x00U, 0x00U, 0x00U,
+
+    /* Output Terminal ID=5: Capture USB Streaming (0x0101), source=4 (9 B) */
+    9U, 0x24U, 0x03U, 0x05U, 0x01U, 0x01U, 0x00U, 0x04U, 0x00U,
+
+    /* IF1 Alt 0: AudioStreaming OUT zero-bandwidth (9 B) */
+    9U, 0x04U, 1U, 0U, 0U, 0x01U, 0x02U, 0x00U, 0U,
+
+    /* IF1 Alt 1: AudioStreaming OUT operational (9 B, 1 endpoint) */
+    9U, 0x04U, 1U, 1U, 1U, 0x01U, 0x02U, 0x00U, 0U,
+
+    /* Class-Specific AS General Interface (bTerminalLink = 1) (7 B) */
+    7U, 0x24U, 0x01U, 0x01U, 1U, 0x01U, 0x00U,
+
+    /* Class-Specific AS Format Type I: 2 ch, 2-byte subframe, 16-bit, 48000 Hz (11 B) */
+    11U, 0x24U, 0x02U, 0x01U, 2U, 2U, 16U, 1U, 0x80U, 0xBBU, 0x00U,
+
+    /* Standard Isochronous OUT Endpoint 0x08 (9 B, Adaptive 0x09, max 200 B) */
+    9U, 0x05U, HAL_USBD_UAC1_EP_ISO_OUT, 0x09U,
+    (uint8_t)(UAC1_MAX_ISO_PKT_BYTES & 0xFFU),
+    (uint8_t)(UAC1_MAX_ISO_PKT_BYTES >> 8),
+    1U, 0U, 0U,
+
+    /* Class-Specific AS Isochronous Audio Data Endpoint (7 B) */
+    7U, 0x25U, 0x01U, 0x00U, 0x00U, 0x00U, 0x00U,
+
+    /* IF2 Alt 0: AudioStreaming IN zero-bandwidth (9 B) */
+    9U, 0x04U, 2U, 0U, 0U, 0x01U, 0x02U, 0x00U, 0U,
+
+    /* IF2 Alt 1: AudioStreaming IN operational (9 B, 1 endpoint) */
+    9U, 0x04U, 2U, 1U, 1U, 0x01U, 0x02U, 0x00U, 0U,
+
+    /* Class-Specific AS General Interface (bTerminalLink = 5) (7 B) */
+    7U, 0x24U, 0x01U, 0x05U, 1U, 0x01U, 0x00U,
+
+    /* Class-Specific AS Format Type I: 2 ch, 2-byte subframe, 16-bit, 48000 Hz (11 B) */
+    11U, 0x24U, 0x02U, 0x01U, 2U, 2U, 16U, 1U, 0x80U, 0xBBU, 0x00U,
+
+    /* Standard Isochronous IN Endpoint 0x88 (9 B, Async 0x05, max 196 B) */
+    9U, 0x05U, HAL_USBD_UAC1_EP_ISO_IN_FB, 0x05U,
+    (uint8_t)(HAL_USBD_UAC1_CAP_MAX_PKT_BYTES & 0xFFU),
+    (uint8_t)(HAL_USBD_UAC1_CAP_MAX_PKT_BYTES >> 8),
+    1U, 0U, 0U,
+
+    /* Class-Specific AS Isochronous Audio Data Endpoint (7 B) */
+    7U, 0x25U, 0x01U, 0x00U, 0x00U, 0x00U, 0x00U,
+
+    /* IF3: Vendor WebHID Telemetry & Control (9 B) */
+    9U, 0x04U, 3U, 0U, 2U, 0x03U, 0x00U, 0x00U, 0U,
+
+    /* HID Class Descriptor (9 B, Report Desc = 29 B) */
+    9U, 0x21U, 0x11U, 0x01U, 0x00U, 1U, 0x22U, SP1_HID_REPORT_DESC_BYTES, 0x00U,
+
+    /* Interrupt IN Endpoint 0x82 (7 B, 32 B @ 16 ms) */
+    7U, 0x05U, HAL_USBD_UAC1_EP_HID_IN, 0x03U, HAL_USBD_UAC1_HID_PKT_BYTES, 0x00U, 16U,
+
+    /* Interrupt OUT Endpoint 0x02 (7 B, 32 B @ 16 ms) */
+    7U, 0x05U, HAL_USBD_UAC1_EP_HID_OUT, 0x03U, HAL_USBD_UAC1_HID_PKT_BYTES, 0x00U, 16U
+};
+
 /* Stereo 16-bit PCM ring buffer (8,192 bytes SRAM total) — strict SPSC */
 static int16_t s_ring_l[HAL_USBD_UAC1_RING_FRAMES];
 static int16_t s_ring_r[HAL_USBD_UAC1_RING_FRAMES];
@@ -150,11 +337,120 @@ static float s_last_l = 0.0f;
 static float s_last_r = 0.0f;
 static bool s_primed = false;
 
+static hal_usbd_uac1_profile_t s_profile = HAL_USBD_UAC1_PROF_PLAYBACK_FB;
 static volatile bool s_uac1_active = false;
 static volatile bool s_streaming = false;
+static volatile bool s_cap_streaming = false;
 static volatile bool s_muted = false;
 static volatile int16_t s_vol_q8 = 1024; /* +4 dB default in UAC1 1/256 dB units (-20..+6 dB range) */
 static volatile uint32_t s_feedback_10_14 = HAL_USBD_UAC1_FB_NOMINAL;
+
+/* Lock-free SPSC capture ring (1024 * 2 int16 = 4,096 bytes SRAM) */
+static int16_t s_cap_ring[HAL_USBD_UAC1_CAP_RING_FRAMES * 2U];
+static volatile uint32_t s_cap_wr = 0U;
+static volatile uint32_t s_cap_rd = 0U;
+static bool s_cap_primed = false;
+static float s_cap_fill_ema = (float)HAL_USBD_UAC1_CAP_TARGET_FILL;
+static uint8_t s_isoin_tx_buf[HAL_USBD_UAC1_CAP_MAX_PKT_BYTES] __attribute__((aligned(4)));
+
+typedef struct {
+    uint8_t pkts[UAC1_MIDI_RING_CAP][4];
+    volatile uint16_t head;
+    volatile uint16_t tail;
+} uac1_midi_ring_t;
+
+static uac1_midi_ring_t s_midi_tx_ring;
+static uac1_midi_ring_t s_midi_rx_ring;
+
+static void update_uac1_dev_desc(void) {
+    uint16_t pid = HAL_USBD_UAC1_PID;
+    if (s_profile == HAL_USBD_UAC1_PROF_CAPTURE_MIDI) {
+        pid = HAL_USBD_UAC1_PID_CAPTURE_MIDI;
+    } else if (s_profile == HAL_USBD_UAC1_PROF_BIDIR_ADAPTIVE) {
+        pid = HAL_USBD_UAC1_PID_BIDIR;
+    }
+    s_uac1_dev_desc[10] = (uint8_t)(pid & 0xFFU);
+    s_uac1_dev_desc[11] = (uint8_t)(pid >> 8);
+}
+
+static bool midi_ring_push(uac1_midi_ring_t *r, const uint8_t pkt4[4]) {
+    uint16_t next = (uint16_t)((r->head + 1U) % UAC1_MIDI_RING_CAP);
+    if (next == r->tail) {
+        return false;
+    }
+    memcpy(r->pkts[r->head], pkt4, 4U);
+    r->head = next;
+    return true;
+}
+
+static bool midi_ring_pop(uac1_midi_ring_t *r, uint8_t pkt4[4]) {
+    if (r->head == r->tail) {
+        return false;
+    }
+    memcpy(pkt4, r->pkts[r->tail], 4U);
+    r->tail = (uint16_t)((r->tail + 1U) % UAC1_MIDI_RING_CAP);
+    return true;
+}
+
+static inline uint32_t cap_ring_fill_unlocked(void) {
+    return (uint32_t)((s_cap_wr - s_cap_rd) & UAC1_CAP_RING_MASK);
+}
+
+static void cap_ring_reset(void) {
+    /* Consumer-only reset: never touches s_cap_wr so I2S_IRQn producer cannot race */
+    s_cap_rd = s_cap_wr;
+    s_cap_primed = false;
+    s_cap_fill_ema = (float)HAL_USBD_UAC1_CAP_TARGET_FILL;
+}
+
+static uint16_t uac1_pack_capture_sof(void) {
+    const uint32_t wr = s_cap_wr;
+    uint32_t rd = s_cap_rd;
+    uint32_t avail = (uint32_t)((wr - rd) & UAC1_CAP_RING_MASK);
+
+    if (!s_cap_primed) {
+        if (avail >= 192U) {
+            s_cap_primed = true;
+            s_cap_fill_ema = (float)avail;
+        } else {
+            for (uint16_t i = 0U; i < 48U * 4U; i++) {
+                s_isoin_tx_buf[i] = 0U;
+            }
+            return 48U;
+        }
+    }
+
+    s_cap_fill_ema += ((float)avail - s_cap_fill_ema) * 0.05f;
+
+    uint16_t n_frames = 48U;
+    if (avail > 768U || s_cap_fill_ema > (float)(HAL_USBD_UAC1_CAP_TARGET_FILL + 64U)) {
+        n_frames = 49U;
+    } else if (avail < 128U || s_cap_fill_ema < (float)(HAL_USBD_UAC1_CAP_TARGET_FILL - 64U)) {
+        n_frames = 47U;
+    }
+
+    uint16_t take = (avail < (uint32_t)n_frames) ? (uint16_t)avail : n_frames;
+    uint16_t pos = 0U;
+    for (uint16_t i = 0U; i < take; i++) {
+        int16_t l = s_cap_ring[rd * 2U + 0U];
+        int16_t r = s_cap_ring[rd * 2U + 1U];
+        s_isoin_tx_buf[pos + 0U] = (uint8_t)((uint16_t)l & 0xFFU);
+        s_isoin_tx_buf[pos + 1U] = (uint8_t)((uint16_t)l >> 8);
+        s_isoin_tx_buf[pos + 2U] = (uint8_t)((uint16_t)r & 0xFFU);
+        s_isoin_tx_buf[pos + 3U] = (uint8_t)((uint16_t)r >> 8);
+        pos += 4U;
+        rd = (rd + 1U) & UAC1_CAP_RING_MASK;
+    }
+    for (uint16_t i = take; i < n_frames; i++) {
+        s_isoin_tx_buf[pos + 0U] = 0U;
+        s_isoin_tx_buf[pos + 1U] = 0U;
+        s_isoin_tx_buf[pos + 2U] = 0U;
+        s_isoin_tx_buf[pos + 3U] = 0U;
+        pos += 4U;
+    }
+    s_cap_rd = rd;
+    return n_frames;
+}
 
 /* 27-entry -20..+6 dB (1 dB step) linear gain LUT (avoids powf in audio loop) */
 static const float s_uac1_db_lut[27] = {
@@ -178,10 +474,13 @@ static inline float uac1_soft_bound(float x) {
 static volatile bool s_usbd_enabled = false;
 static volatile bool s_configured = false;
 static volatile uint8_t s_alt_if1 = 0U;
+static volatile uint8_t s_alt_if2 = 0U;
 static uint8_t s_iso_out_buf[UAC1_MAX_ISO_PKT_BYTES] __attribute__((aligned(4)));
 static uint8_t s_iso_fb_buf[4] __attribute__((aligned(4)));
-static uint8_t s_ep0_tx_buf[192] __attribute__((aligned(4)));
+static uint8_t s_ep0_tx_buf[320] __attribute__((aligned(4)));
 static uint8_t s_ep0_rx_buf[36]  __attribute__((aligned(4)));
+static uint8_t s_midi_in_dma[64] __attribute__((aligned(4)));
+static uint8_t s_midi_out_dma[64] __attribute__((aligned(4)));
 static uint8_t s_hid_in_stage[HAL_USBD_UAC1_HID_PKT_BYTES] __attribute__((aligned(4)));
 static uint8_t s_hid_in_dma[HAL_USBD_UAC1_HID_PKT_BYTES]   __attribute__((aligned(4)));
 static uint8_t s_hid_out_dma[HAL_USBD_UAC1_HID_PKT_BYTES]  __attribute__((aligned(4)));
@@ -192,8 +491,13 @@ static uint8_t s_ep0_rx_req = 0U;
 static uint8_t s_ep0_rx_cs = 0U;
 static uint16_t s_ep0_rx_len = 0U;
 static volatile bool s_fb_pending = false;
+static volatile bool s_cap_isoin_pending = false;
+static uint16_t s_cap_isoin_bytes = 192U;
 static volatile bool s_iso_out_pending = false;
 static volatile uint16_t s_iso_out_pending_sz = 0U;
+static volatile bool s_midi_in_busy = false;
+static volatile bool s_midi_out_pending = false;
+static volatile uint16_t s_midi_out_pending_sz = 0U;
 static volatile bool s_ep0_in_pending = false;
 static volatile uint16_t s_ep0_in_pending_len = 0U;
 static volatile bool s_ep0_out_pending = false;
@@ -219,6 +523,8 @@ static uint32_t s_uac1_last_log_ms = 0U;
 #define UAC1_DMA_ISOIN   (1UL << 3)
 #define UAC1_DMA_HID_IN  (1UL << 4)
 #define UAC1_DMA_HID_OUT (1UL << 5)
+#define UAC1_DMA_MIDI_IN (1UL << 6)
+#define UAC1_DMA_MIDI_OUT (1UL << 7)
 static volatile uint32_t s_uac1_dma_mask = 0UL;
 
 static inline void errata_199_dma_begin(uint32_t ep_bit) {
@@ -246,8 +552,18 @@ static void uac1_send_feedback_dma(void) {
     NRF_USBD->TASKS_STARTISOIN = 1UL;
 }
 
+static void uac1_send_capture_dma(void) {
+    uint16_t bytes = s_cap_isoin_bytes;
+    s_cap_isoin_pending = false;
+    NRF_USBD->EVENTS_ENDISOIN = 0UL;
+    errata_199_dma_begin(UAC1_DMA_ISOIN);
+    NRF_USBD->ISOIN.PTR = (uint32_t)s_isoin_tx_buf;
+    NRF_USBD->ISOIN.MAXCNT = bytes;
+    NRF_USBD->TASKS_STARTISOIN = 1UL;
+}
+
 /* Strict EasyDMA serializer (nRF52840 PS 6.35.10):
- * priority ISOOUT > ISOIN > EP0IN > EP0OUT > HID_IN > HID_OUT */
+ * priority ISOOUT > ISOIN > MIDI_IN > MIDI_OUT > EP0IN > EP0OUT > HID_IN > HID_OUT */
 static void uac1_pump_dma(void) {
     if (s_uac1_dma_mask != 0UL) {
         return;
@@ -260,8 +576,34 @@ static void uac1_pump_dma(void) {
         NRF_USBD->ISOOUT.PTR = (uint32_t)s_iso_out_buf;
         NRF_USBD->ISOOUT.MAXCNT = sz;
         NRF_USBD->TASKS_STARTISOOUT = 1UL;
-    } else if (s_fb_pending && s_streaming) {
+    } else if (s_fb_pending && s_streaming && s_profile == HAL_USBD_UAC1_PROF_PLAYBACK_FB) {
         uac1_send_feedback_dma();
+    } else if (s_cap_isoin_pending && s_cap_streaming && s_profile != HAL_USBD_UAC1_PROF_PLAYBACK_FB) {
+        uac1_send_capture_dma();
+    } else if (s_profile == HAL_USBD_UAC1_PROF_CAPTURE_MIDI && s_configured &&
+               !s_midi_in_busy && s_midi_tx_ring.head != s_midi_tx_ring.tail) {
+        size_t bytes = 0U;
+        uint8_t pkt4[4];
+        while (bytes + 4U <= sizeof(s_midi_in_dma) && midi_ring_pop(&s_midi_tx_ring, pkt4)) {
+            memcpy(&s_midi_in_dma[bytes], pkt4, 4U);
+            bytes += 4U;
+        }
+        if (bytes > 0U) {
+            s_midi_in_busy = true;
+            NRF_USBD->EVENTS_ENDEPIN[UAC1_EP_MIDI_IDX] = 0UL;
+            errata_199_dma_begin(UAC1_DMA_MIDI_IN);
+            NRF_USBD->EPIN[UAC1_EP_MIDI_IDX].PTR = (uint32_t)s_midi_in_dma;
+            NRF_USBD->EPIN[UAC1_EP_MIDI_IDX].MAXCNT = (uint32_t)bytes;
+            NRF_USBD->TASKS_STARTEPIN[UAC1_EP_MIDI_IDX] = 1UL;
+        }
+    } else if (s_profile == HAL_USBD_UAC1_PROF_CAPTURE_MIDI && s_configured && s_midi_out_pending) {
+        uint16_t sz = s_midi_out_pending_sz;
+        s_midi_out_pending = false;
+        NRF_USBD->EVENTS_ENDEPOUT[UAC1_EP_MIDI_IDX] = 0UL;
+        errata_199_dma_begin(UAC1_DMA_MIDI_OUT);
+        NRF_USBD->EPOUT[UAC1_EP_MIDI_IDX].PTR = (uint32_t)s_midi_out_dma;
+        NRF_USBD->EPOUT[UAC1_EP_MIDI_IDX].MAXCNT = sz;
+        NRF_USBD->TASKS_STARTEPOUT[UAC1_EP_MIDI_IDX] = 1UL;
     } else if (s_ep0_in_pending) {
         uint16_t len = s_ep0_in_pending_len;
         s_ep0_in_pending = false;
@@ -709,12 +1051,49 @@ void hal_usbd_uac1_discard(size_t frames) {
     s_rd_frac = 0.0f;
 }
 
+void hal_usbd_uac1_write_capture(const float *in_l, const float *in_r, size_t frames) {
+    if (!s_uac1_active || s_profile == HAL_USBD_UAC1_PROF_PLAYBACK_FB ||
+        !s_cap_streaming || frames == 0U) {
+        return;
+    }
+    uint32_t wr = s_cap_wr;
+    const uint32_t rd = s_cap_rd;
+    for (size_t i = 0U; i < frames; i++) {
+        uint32_t next = (wr + 1U) & UAC1_CAP_RING_MASK;
+        if (next == rd) {
+            break;
+        }
+        float l = in_l ? in_l[i] : 0.0f;
+        float r = in_r ? in_r[i] : 0.0f;
+        if (l > 0.99996948f) l = 0.99996948f;
+        else if (l < -1.0f) l = -1.0f;
+        if (r > 0.99996948f) r = 0.99996948f;
+        else if (r < -1.0f) r = -1.0f;
+        s_cap_ring[wr * 2U + 0U] = (int16_t)(l * 32767.0f);
+        s_cap_ring[wr * 2U + 1U] = (int16_t)(r * 32767.0f);
+        wr = next;
+    }
+#ifndef DUBSPECIAL_HOST_TEST
+    __DSB();
+#endif
+    s_cap_wr = wr;
+}
+
 const uint8_t *hal_usbd_uac1_device_desc(size_t *out_len) {
+    update_uac1_dev_desc();
     if (out_len) *out_len = sizeof(s_uac1_dev_desc);
     return s_uac1_dev_desc;
 }
 
 const uint8_t *hal_usbd_uac1_config_desc(size_t *out_len) {
+    if (s_profile == HAL_USBD_UAC1_PROF_CAPTURE_MIDI) {
+        if (out_len) *out_len = sizeof(s_uac1_cfg_capture_midi);
+        return s_uac1_cfg_capture_midi;
+    }
+    if (s_profile == HAL_USBD_UAC1_PROF_BIDIR_ADAPTIVE) {
+        if (out_len) *out_len = sizeof(s_uac1_cfg_bidir_adaptive);
+        return s_uac1_cfg_bidir_adaptive;
+    }
     if (out_len) *out_len = sizeof(s_uac1_cfg_desc);
     return s_uac1_cfg_desc;
 }
@@ -730,12 +1109,26 @@ int8_t hal_usbd_uac1_get_vol_db(void) {
     return (int8_t)db;
 }
 
+hal_usbd_uac1_profile_t hal_usbd_uac1_get_profile(void) {
+    return s_profile;
+}
+
+void hal_usbd_uac1_deactivate(void) {
+    s_uac1_active = false;
+    s_streaming = false;
+    s_cap_streaming = false;
+}
+
 bool hal_usbd_uac1_is_active(void) {
     return s_uac1_active;
 }
 
 bool hal_usbd_uac1_is_streaming(void) {
     return s_streaming;
+}
+
+bool hal_usbd_uac1_is_capture_streaming(void) {
+    return s_cap_streaming;
 }
 
 bool hal_usbd_uac1_is_fading(void) {
@@ -756,6 +1149,12 @@ uint32_t hal_usbd_uac1_get_ring_fill(void) {
 
 #ifndef DUBSPECIAL_HOST_TEST
 
+static uint16_t uac1_hid_if_num(void) {
+    if (s_profile == HAL_USBD_UAC1_PROF_CAPTURE_MIDI) return 4U;
+    if (s_profile == HAL_USBD_UAC1_PROF_BIDIR_ADAPTIVE) return 3U;
+    return 2U;
+}
+
 static void format_uac1_serial(void) {
     static const char hex[] = "0123456789ABCDEF";
     uint32_t hi = NRF_FICR->DEVICEID[1];
@@ -765,8 +1164,16 @@ static void format_uac1_serial(void) {
         s_serial_str[8 + i] = hex[(lo >> ((7 - i) * 4)) & 0xFU];
     }
     s_serial_str[16] = '-';
-    s_serial_str[17] = 'F';
-    s_serial_str[18] = 'X';
+    if (s_profile == HAL_USBD_UAC1_PROF_CAPTURE_MIDI) {
+        s_serial_str[17] = 'M';
+        s_serial_str[18] = '2';
+    } else if (s_profile == HAL_USBD_UAC1_PROF_BIDIR_ADAPTIVE) {
+        s_serial_str[17] = 'M';
+        s_serial_str[18] = '3';
+    } else {
+        s_serial_str[17] = 'F';
+        s_serial_str[18] = 'X';
+    }
     s_serial_str[19] = '\0';
 }
 
@@ -819,18 +1226,28 @@ static void handle_uac1_ep0_setup(void) {
                 uint8_t dt = (uint8_t)(wVal >> 8);
                 uint8_t di = (uint8_t)(wVal & 0xFFU);
                 if (dt == USB_DESC_DEVICE) {
+                    update_uac1_dev_desc();
                     ep0_send(s_uac1_dev_desc, (uint16_t)sizeof(s_uac1_dev_desc), wLen);
                     return;
                 }
                 if (dt == USB_DESC_CONFIGURATION) {
-                    ep0_send(s_uac1_cfg_desc, (uint16_t)sizeof(s_uac1_cfg_desc), wLen);
+                    size_t clen = 0U;
+                    const uint8_t *cfg = hal_usbd_uac1_config_desc(&clen);
+                    ep0_send(cfg, (uint16_t)clen, wLen);
                     return;
                 }
-                if (dt == USB_DESC_HID && wIdx == 2U) {
-                    ep0_send(&s_uac1_cfg_desc[UAC1_CFG_HID_DESC_OFF], 9U, wLen);
-                    return;
+                if (dt == USB_DESC_HID && wIdx == uac1_hid_if_num()) {
+                    size_t clen = 0U;
+                    const uint8_t *cfg = hal_usbd_uac1_config_desc(&clen);
+                    uint16_t hoff = UAC1_CFG_HID_DESC_OFF;
+                    if (s_profile == HAL_USBD_UAC1_PROF_CAPTURE_MIDI) hoff = UAC1_CAP_MIDI_HID_DESC_OFF;
+                    else if (s_profile == HAL_USBD_UAC1_PROF_BIDIR_ADAPTIVE) hoff = UAC1_BIDIR_HID_DESC_OFF;
+                    if ((size_t)hoff + 9U <= clen) {
+                        ep0_send(&cfg[hoff], 9U, wLen);
+                        return;
+                    }
                 }
-                if (dt == USB_DESC_HID_REPORT && wIdx == 2U) {
+                if (dt == USB_DESC_HID_REPORT && wIdx == uac1_hid_if_num()) {
                     size_t rlen = 0U;
                     const uint8_t *rdesc = sp1_hid_report_desc(&rlen);
                     ep0_send(rdesc, (uint16_t)rlen, wLen);
@@ -845,7 +1262,13 @@ static void handle_uac1_ep0_setup(void) {
                     } else if (di == 1U) {
                         slen = build_string_desc("dub+special", tmp, sizeof(tmp));
                     } else if (di == 2U) {
-                        slen = build_string_desc("dub+special SP-1 FX", tmp, sizeof(tmp));
+                        const char *prod = "dub+special SP-1 FX";
+                        if (s_profile == HAL_USBD_UAC1_PROF_CAPTURE_MIDI) {
+                            prod = "dub+special SP-1 Stems";
+                        } else if (s_profile == HAL_USBD_UAC1_PROF_BIDIR_ADAPTIVE) {
+                            prod = "dub+special SP-1 Bidir";
+                        }
+                        slen = build_string_desc(prod, tmp, sizeof(tmp));
                     } else if (di == 3U) {
                         slen = build_string_desc(s_serial_str, tmp, sizeof(tmp));
                     }
@@ -863,19 +1286,36 @@ static void handle_uac1_ep0_setup(void) {
                      * into 512 B IN + 511 B OUT — required when both ISOOUT & ISOIN are used. */
                     NRF_USBD->ISOSPLIT = 0x0080UL;
                     NRF_USBD->ISOINCONFIG = 0UL;
-                    /* Enable IF2 WebHID EP2 IN/OUT (preserve ISO bits if already set) */
-                    NRF_USBD->EPINEN  = (1UL << 0) | (1UL << UAC1_EP_HID_IDX);
-                    NRF_USBD->EPOUTEN = (1UL << 0) | (1UL << UAC1_EP_HID_IDX);
+                    uint32_t epin_en  = (1UL << 0) | (1UL << UAC1_EP_HID_IDX);
+                    uint32_t epout_en = (1UL << 0) | (1UL << UAC1_EP_HID_IDX);
+                    if (s_profile == HAL_USBD_UAC1_PROF_CAPTURE_MIDI) {
+                        epin_en  |= (1UL << UAC1_EP_MIDI_IDX);
+                        epout_en |= (1UL << UAC1_EP_MIDI_IDX);
+                    }
+                    NRF_USBD->EPINEN  = epin_en;
+                    NRF_USBD->EPOUTEN = epout_en;
                     NRF_USBD->DTOGGLE = (1UL << 8) | UAC1_EP_HID_IDX;
                     NRF_USBD->DTOGGLE = (1UL << 8) | (1UL << 7) | UAC1_EP_HID_IDX;
                     s_hid_in_busy = false;
                     s_hid_out_pending = false;
                     NRF_USBD->SIZE_EPOUT[UAC1_EP_HID_IDX] = 0UL;
+                    if (s_profile == HAL_USBD_UAC1_PROF_CAPTURE_MIDI) {
+                        NRF_USBD->DTOGGLE = (1UL << 8) | UAC1_EP_MIDI_IDX;
+                        NRF_USBD->DTOGGLE = (1UL << 8) | (1UL << 7) | UAC1_EP_MIDI_IDX;
+                        s_midi_in_busy = false;
+                        s_midi_out_pending = false;
+                        NRF_USBD->SIZE_EPOUT[UAC1_EP_MIDI_IDX] = 0UL;
+                    }
                 } else {
                     s_alt_if1 = 0U;
+                    s_alt_if2 = 0U;
                     s_streaming = false;
+                    s_cap_streaming = false;
                     s_fb_pending = false;
+                    s_cap_isoin_pending = false;
                     s_iso_out_pending = false;
+                    s_midi_in_busy = false;
+                    s_midi_out_pending = false;
                     s_ep0_in_pending = false;
                     s_ep0_out_pending = false;
                     s_hid_in_busy = false;
@@ -888,10 +1328,12 @@ static void handle_uac1_ep0_setup(void) {
                 }
                 NRF_USBD->TASKS_EP0STATUS = 1UL;
                 return;
-            case USB_REQ_SET_INTERFACE:
-                if ((NRF_USBD->WINDEXL & 0xFFU) == 1U) {
-                    s_alt_if1 = (uint8_t)(wVal & 0xFFU);
-                    if (s_alt_if1 == 1U) {
+            case USB_REQ_SET_INTERFACE: {
+                uint8_t iface = (uint8_t)(NRF_USBD->WINDEXL & 0xFFU);
+                uint8_t alt   = (uint8_t)(wVal & 0xFFU);
+                if (s_profile == HAL_USBD_UAC1_PROF_PLAYBACK_FB && iface == 1U) {
+                    s_alt_if1 = alt;
+                    if (alt == 1U) {
                         ring_reset();
                         s_iso_out_pending = false;
                         s_fb_pending = false;
@@ -910,11 +1352,63 @@ static void handle_uac1_ep0_setup(void) {
                         NRF_USBD->EPOUTEN &= ~(1UL << 8);
                         NRF_USBD->EPINEN  &= ~(1UL << 8);
                     }
+                } else if (s_profile == HAL_USBD_UAC1_PROF_CAPTURE_MIDI && iface == 1U) {
+                    s_alt_if1 = alt;
+                    if (alt == 1U) {
+                        cap_ring_reset();
+                        s_cap_isoin_pending = false;
+                        s_cap_streaming = true;
+                        NRF_USBD->EPINEN |= (1UL << 8);
+                    } else {
+                        s_cap_streaming = false;
+                        s_cap_isoin_pending = false;
+                        s_uac1_dma_mask &= ~UAC1_DMA_ISOIN;
+                        if (s_uac1_dma_mask == 0UL) {
+                            *(volatile uint32_t *)0x40027C1CUL = 0x00000000UL;
+                        }
+                        NRF_USBD->EPINEN &= ~(1UL << 8);
+                    }
+                } else if (s_profile == HAL_USBD_UAC1_PROF_BIDIR_ADAPTIVE && iface == 1U) {
+                    s_alt_if1 = alt;
+                    if (alt == 1U) {
+                        ring_reset();
+                        s_iso_out_pending = false;
+                        s_streaming = true;
+                        NRF_USBD->EPOUTEN |= (1UL << 8);
+                    } else {
+                        s_streaming = false;
+                        s_iso_out_pending = false;
+                        s_uac1_dma_mask &= ~UAC1_DMA_ISOOUT;
+                        if (s_uac1_dma_mask == 0UL) {
+                            *(volatile uint32_t *)0x40027C1CUL = 0x00000000UL;
+                        }
+                        NRF_USBD->EPOUTEN &= ~(1UL << 8);
+                    }
+                } else if (s_profile == HAL_USBD_UAC1_PROF_BIDIR_ADAPTIVE && iface == 2U) {
+                    s_alt_if2 = alt;
+                    if (alt == 1U) {
+                        cap_ring_reset();
+                        s_cap_isoin_pending = false;
+                        s_cap_streaming = true;
+                        NRF_USBD->EPINEN |= (1UL << 8);
+                    } else {
+                        s_cap_streaming = false;
+                        s_cap_isoin_pending = false;
+                        s_uac1_dma_mask &= ~UAC1_DMA_ISOIN;
+                        if (s_uac1_dma_mask == 0UL) {
+                            *(volatile uint32_t *)0x40027C1CUL = 0x00000000UL;
+                        }
+                        NRF_USBD->EPINEN &= ~(1UL << 8);
+                    }
                 }
                 NRF_USBD->TASKS_EP0STATUS = 1UL;
                 return;
+            }
             case USB_REQ_GET_INTERFACE: {
-                uint8_t alt = ((NRF_USBD->WINDEXL & 0xFFU) == 1U) ? s_alt_if1 : 0U;
+                uint8_t iface = (uint8_t)(NRF_USBD->WINDEXL & 0xFFU);
+                uint8_t alt = 0U;
+                if (iface == 1U) alt = s_alt_if1;
+                else if (iface == 2U && s_profile == HAL_USBD_UAC1_PROF_BIDIR_ADAPTIVE) alt = s_alt_if2;
                 ep0_send(&alt, 1U, wLen);
                 return;
             }
@@ -945,8 +1439,8 @@ static void handle_uac1_ep0_setup(void) {
                 break;
         }
     } else if ((bmReq & 0x60U) == 0x20U) {
-        /* HID class requests on IF2 (wIdx == 2) — checked BEFORE UAC1 FU ID=2 (wIdx == 0x0200) */
-        if (wIdx == 2U) {
+        /* HID class requests on profile WebHID IF — checked BEFORE UAC1 FU ID=2 (wIdx == 0x0200) */
+        if (wIdx == uac1_hid_if_num()) {
             if (bReq == HID_REQ_SET_IDLE || bReq == HID_REQ_SET_PROTOCOL) {
                 NRF_USBD->TASKS_EP0STATUS = 1UL;
                 return;
@@ -973,8 +1467,8 @@ static void handle_uac1_ep0_setup(void) {
             NRF_USBD->TASKS_EP0STALL = 1UL;
             return;
         }
-        /* UAC1 Feature Unit (ID=2) Mute / Volume controls */
-        if ((NRF_USBD->WINDEXH & 0xFFU) != 2U) {
+        /* UAC1 Feature Unit (ID=2) Mute / Volume controls (Playback/Bidir only) */
+        if (s_profile == HAL_USBD_UAC1_PROF_CAPTURE_MIDI || (NRF_USBD->WINDEXH & 0xFFU) != 2U) {
             NRF_USBD->TASKS_EP0STALL = 1UL;
             return;
         }
@@ -1077,10 +1571,12 @@ static void uac1_power_up(void) {
     NRF_USBD->INTENSET =
         (1UL << 0)  | /* USBRESET */
         (1UL << 2)  | /* ENDEPIN0 */
+        (1UL << 3)  | /* ENDEPIN1 (MIDI IN) */
         (1UL << 4)  | /* ENDEPIN2 (WebHID IN) */
         (1UL << 10) | /* EP0DATADONE */
         (1UL << 11) | /* ENDISOIN */
         (1UL << 12) | /* ENDEPOUT0 */
+        (1UL << 13) | /* ENDEPOUT1 (MIDI OUT) */
         (1UL << 14) | /* ENDEPOUT2 (WebHID OUT) */
         (1UL << 20) | /* ENDISOOUT */
         (1UL << 21) | /* SOF */
@@ -1102,13 +1598,18 @@ void hal_usbd_uac1_irq_handler(void) {
         NRF_USBD->LOWPOWER = 0UL;
         s_configured = false;
         s_streaming = false;
+        s_cap_streaming = false;
         s_alt_if1 = 0U;
+        s_alt_if2 = 0U;
         s_ep0_tx_rem = 0U;
         s_ep0_tx_need_zlp = false;
         s_ep0_rx_req = 0U;
         s_ep0_rx_len = 0U;
         s_fb_pending = false;
+        s_cap_isoin_pending = false;
         s_iso_out_pending = false;
+        s_midi_in_busy = false;
+        s_midi_out_pending = false;
         s_ep0_in_pending = false;
         s_ep0_out_pending = false;
         s_hid_in_busy = false;
@@ -1197,8 +1698,10 @@ void hal_usbd_uac1_irq_handler(void) {
     if (NRF_USBD->EVENTS_SOF != 0UL) {
         NRF_USBD->EVENTS_SOF = 0UL;
         if (s_streaming) {
-            /* Refresh 10.14 feedback every SOF: nRF52840 USBD discards unsent ISOIN on next SOF */
-            s_fb_pending = true;
+            if (s_profile == HAL_USBD_UAC1_PROF_PLAYBACK_FB) {
+                /* Refresh 10.14 feedback every SOF: nRF52840 USBD discards unsent ISOIN on next SOF */
+                s_fb_pending = true;
+            }
             /* Queue ISOOUT even if another EasyDMA channel is active (never drop 1 ms audio packet) */
             uint32_t iso_sz = NRF_USBD->SIZE_ISOOUT;
             bool valid_audio = ((iso_sz & (1UL << 16)) == 0UL) &&
@@ -1210,6 +1713,14 @@ void hal_usbd_uac1_irq_handler(void) {
                 s_iso_out_pending_sz = (uint16_t)iso_sz;
                 s_iso_out_pending = true;
             }
+        }
+        if (s_cap_streaming && s_profile != HAL_USBD_UAC1_PROF_PLAYBACK_FB &&
+            (s_uac1_dma_mask & UAC1_DMA_ISOIN) == 0UL) {
+            uint16_t nf = uac1_pack_capture_sof();
+            s_cap_isoin_bytes = (uint16_t)(nf * 4U);
+            s_cap_isoin_pending = true;
+        }
+        if (s_streaming || s_cap_streaming) {
             uac1_pump_dma();
         }
     }
@@ -1233,6 +1744,23 @@ void hal_usbd_uac1_irq_handler(void) {
         uac1_pump_dma();
     }
 
+    if (NRF_USBD->EVENTS_ENDEPIN[UAC1_EP_MIDI_IDX] != 0UL) {
+        NRF_USBD->EVENTS_ENDEPIN[UAC1_EP_MIDI_IDX] = 0UL;
+        errata_199_dma_end(UAC1_DMA_MIDI_IN);
+        uac1_pump_dma();
+    }
+
+    if (NRF_USBD->EVENTS_ENDEPOUT[UAC1_EP_MIDI_IDX] != 0UL) {
+        NRF_USBD->EVENTS_ENDEPOUT[UAC1_EP_MIDI_IDX] = 0UL;
+        errata_199_dma_end(UAC1_DMA_MIDI_OUT);
+        uint32_t amt = NRF_USBD->EPOUT[UAC1_EP_MIDI_IDX].AMOUNT;
+        for (uint32_t i = 0U; i + 4U <= amt; i += 4U) {
+            (void)midi_ring_push(&s_midi_rx_ring, &s_midi_out_dma[i]);
+        }
+        NRF_USBD->SIZE_EPOUT[UAC1_EP_MIDI_IDX] = 0UL;
+        uac1_pump_dma();
+    }
+
     if (NRF_USBD->EVENTS_ENDEPIN[UAC1_EP_HID_IDX] != 0UL) {
         NRF_USBD->EVENTS_ENDEPIN[UAC1_EP_HID_IDX] = 0UL;
         errata_199_dma_end(UAC1_DMA_HID_IN);
@@ -1253,6 +1781,19 @@ void hal_usbd_uac1_irq_handler(void) {
         NRF_USBD->EVENTS_EPDATA = 0UL;
         uint32_t st = NRF_USBD->EPDATASTATUS;
         NRF_USBD->EPDATASTATUS = st;
+        if ((st & (1UL << UAC1_EP_MIDI_IDX)) != 0UL) {
+            s_midi_in_busy = false;
+        }
+        if ((st & (1UL << (16U + UAC1_EP_MIDI_IDX))) != 0UL) {
+            uint32_t sz = NRF_USBD->SIZE_EPOUT[UAC1_EP_MIDI_IDX];
+            if (sz > sizeof(s_midi_out_dma)) sz = sizeof(s_midi_out_dma);
+            if (sz >= 4U) {
+                s_midi_out_pending_sz = (uint16_t)sz;
+                s_midi_out_pending = true;
+            } else {
+                NRF_USBD->SIZE_EPOUT[UAC1_EP_MIDI_IDX] = 0UL;
+            }
+        }
         if ((st & (1UL << UAC1_EP_HID_IDX)) != 0UL) {
             s_hid_in_busy = false;
         }
@@ -1269,16 +1810,29 @@ void hal_usbd_uac1_irq_handler(void) {
     }
 }
 
-void hal_usbd_uac1_init(void) {
+void hal_usbd_uac1_init_profile(hal_usbd_uac1_profile_t profile) {
+    s_profile = profile;
     s_uac1_active = true;
     s_streaming = false;
+    s_cap_streaming = false;
     s_configured = false;
     s_alt_if1 = 0U;
+    s_alt_if2 = 0U;
     s_muted = false;
     s_usbd_enabled = false;
+    s_midi_in_busy = false;
+    s_midi_out_pending = false;
+    s_midi_tx_ring.head = s_midi_tx_ring.tail = 0U;
+    s_midi_rx_ring.head = s_midi_rx_ring.tail = 0U;
     ring_reset();
+    cap_ring_reset();
     format_uac1_serial();
+    update_uac1_dev_desc();
     uac1_power_up();
+}
+
+void hal_usbd_uac1_init(void) {
+    hal_usbd_uac1_init_profile(HAL_USBD_UAC1_PROF_PLAYBACK_FB);
 }
 
 void hal_usbd_uac1_poll(void) {
@@ -1291,14 +1845,19 @@ void hal_usbd_uac1_poll(void) {
         s_usbd_enabled = false;
         s_configured = false;
         s_streaming = false;
+        s_cap_streaming = false;
         s_fb_pending = false;
+        s_cap_isoin_pending = false;
         s_iso_out_pending = false;
+        s_midi_in_busy = false;
+        s_midi_out_pending = false;
         s_ep0_in_pending = false;
         s_ep0_out_pending = false;
         s_hid_in_busy = false;
         s_hid_in_dirty = false;
         s_hid_out_pending = false;
         s_alt_if1 = 0U;
+        s_alt_if2 = 0U;
         s_uac1_dma_mask = 0UL;
         *(volatile uint32_t *)0x40027C1CUL = 0x00000000UL;
     }
@@ -1318,12 +1877,43 @@ void hal_usbd_uac1_poll(void) {
             if (und != s_uac1_log_und) { s_uac1_log_und = und; hal_diag_log_kv("UAC und", und); }
         }
     }
-    if (s_configured && s_hid_in_dirty && !s_hid_in_busy) {
+    if (s_configured && ((s_hid_in_dirty && !s_hid_in_busy) ||
+                         (s_profile == HAL_USBD_UAC1_PROF_CAPTURE_MIDI &&
+                          !s_midi_in_busy && s_midi_tx_ring.head != s_midi_tx_ring.tail))) {
         uint32_t pm = __get_PRIMASK();
         __disable_irq();
         uac1_pump_dma();
         __set_PRIMASK(pm);
     }
+}
+
+bool hal_usbd_uac1_midi_is_active(void) {
+    return s_uac1_active && s_configured && (s_profile == HAL_USBD_UAC1_PROF_CAPTURE_MIDI);
+}
+
+bool hal_usbd_uac1_midi_send_packet(const uint8_t pkt4[4]) {
+    if (!hal_usbd_uac1_midi_is_active() || !pkt4) {
+        return false;
+    }
+    uint32_t pm = __get_PRIMASK();
+    __disable_irq();
+    bool ok = midi_ring_push(&s_midi_tx_ring, pkt4);
+    if (ok) {
+        uac1_pump_dma();
+    }
+    __set_PRIMASK(pm);
+    return ok;
+}
+
+bool hal_usbd_uac1_midi_poll_rx(uint8_t pkt4_out[4]) {
+    if (!hal_usbd_uac1_midi_is_active() || !pkt4_out) {
+        return false;
+    }
+    uint32_t pm = __get_PRIMASK();
+    __disable_irq();
+    bool ok = midi_ring_pop(&s_midi_rx_ring, pkt4_out);
+    __set_PRIMASK(pm);
+    return ok;
 }
 
 bool hal_usbd_uac1_hid_send(const uint8_t pkt32[HAL_USBD_UAC1_HID_PKT_BYTES]) {
@@ -1343,6 +1933,7 @@ bool hal_usbd_uac1_hid_send(const uint8_t pkt32[HAL_USBD_UAC1_HID_PKT_BYTES]) {
 
 static uint8_t s_host_hid_in_buf[HAL_USBD_UAC1_HID_PKT_BYTES];
 static bool s_host_hid_in_valid = false;
+static bool s_host_configured = false;
 
 bool hal_usbd_uac1_hid_send(const uint8_t pkt32[HAL_USBD_UAC1_HID_PKT_BYTES]) {
     if (!pkt32 || !s_uac1_active) {
@@ -1366,31 +1957,80 @@ bool hal_usbd_uac1_host_push_hid_out(const uint8_t in32[HAL_USBD_UAC1_HID_PKT_BY
     return sp1_ctrl_queue_push(in32);
 }
 
-void hal_usbd_uac1_init(void) {
+void hal_usbd_uac1_init_profile(hal_usbd_uac1_profile_t profile) {
+    s_profile = profile;
     s_uac1_active = true;
+    s_host_configured = true;
     s_streaming = false;
+    s_cap_streaming = false;
     s_muted = false;
+    s_midi_tx_ring.head = s_midi_tx_ring.tail = 0U;
+    s_midi_rx_ring.head = s_midi_rx_ring.tail = 0U;
     ring_reset();
+    cap_ring_reset();
+    update_uac1_dev_desc();
+}
+
+void hal_usbd_uac1_init(void) {
+    hal_usbd_uac1_init_profile(HAL_USBD_UAC1_PROF_PLAYBACK_FB);
 }
 
 void hal_usbd_uac1_poll(void) {}
 
+bool hal_usbd_uac1_midi_is_active(void) {
+    return s_uac1_active && s_host_configured && (s_profile == HAL_USBD_UAC1_PROF_CAPTURE_MIDI);
+}
+
+bool hal_usbd_uac1_midi_send_packet(const uint8_t pkt4[4]) {
+    if (!hal_usbd_uac1_midi_is_active() || !pkt4) {
+        return false;
+    }
+    return midi_ring_push(&s_midi_tx_ring, pkt4);
+}
+
+bool hal_usbd_uac1_midi_poll_rx(uint8_t pkt4_out[4]) {
+    if (!hal_usbd_uac1_midi_is_active() || !pkt4_out) {
+        return false;
+    }
+    return midi_ring_pop(&s_midi_rx_ring, pkt4_out);
+}
+
+bool hal_usbd_uac1_host_pop_midi_tx(uint8_t pkt4_out[4]) {
+    if (!pkt4_out) return false;
+    return midi_ring_pop(&s_midi_tx_ring, pkt4_out);
+}
+
+bool hal_usbd_uac1_host_push_midi_rx(const uint8_t pkt4[4]) {
+    if (!pkt4) return false;
+    return midi_ring_push(&s_midi_rx_ring, pkt4);
+}
+
 void hal_usbd_uac1_host_reset(void) {
+    s_profile = HAL_USBD_UAC1_PROF_PLAYBACK_FB;
     s_uac1_active = false;
+    s_host_configured = false;
     s_streaming = false;
+    s_cap_streaming = false;
     s_muted = false;
     s_vol_q8 = 1024;
     s_vol_gain_smooth = 1.584893f;
     s_host_hid_in_valid = false;
+    s_midi_tx_ring.head = s_midi_tx_ring.tail = 0U;
+    s_midi_rx_ring.head = s_midi_rx_ring.tail = 0U;
     memset(s_host_hid_in_buf, 0, sizeof(s_host_hid_in_buf));
     ring_reset();
+    cap_ring_reset();
+    update_uac1_dev_desc();
 }
 
 void hal_usbd_uac1_host_set_streaming(bool streaming) {
-    if (!streaming) {
-        s_streaming = false;
-    } else {
-        s_streaming = true;
+    s_streaming = streaming;
+}
+
+void hal_usbd_uac1_host_set_capture_streaming(bool streaming) {
+    s_cap_streaming = streaming;
+    if (streaming) {
+        cap_ring_reset();
     }
 }
 
@@ -1416,6 +2056,40 @@ uint32_t hal_usbd_uac1_host_feedback_10_14(void) {
 
 float hal_usbd_uac1_host_rate_ratio(void) {
     return s_last_rate;
+}
+
+uint32_t hal_usbd_uac1_host_capture_ring_fill(void) {
+    return cap_ring_fill_unlocked();
+}
+
+size_t hal_usbd_uac1_host_pop_capture_pcm16(int16_t *out_interleaved_lr, size_t max_frames) {
+    if (!out_interleaved_lr || max_frames == 0U) return 0U;
+    uint32_t wr = s_cap_wr;
+    uint32_t rd = s_cap_rd;
+    size_t popped = 0U;
+    while (popped < max_frames && rd != wr) {
+        out_interleaved_lr[popped * 2U + 0U] = s_cap_ring[rd * 2U + 0U];
+        out_interleaved_lr[popped * 2U + 1U] = s_cap_ring[rd * 2U + 1U];
+        rd = (rd + 1U) & UAC1_CAP_RING_MASK;
+        popped++;
+    }
+    s_cap_rd = rd;
+    return popped;
+}
+
+uint16_t hal_usbd_uac1_host_step_capture_sof(int16_t *out_interleaved_lr) {
+    uint16_t nf = uac1_pack_capture_sof();
+    if (out_interleaved_lr) {
+        for (uint16_t i = 0U; i < nf; i++) {
+            uint16_t lo_l = s_isoin_tx_buf[i * 4U + 0U];
+            uint16_t hi_l = s_isoin_tx_buf[i * 4U + 1U];
+            uint16_t lo_r = s_isoin_tx_buf[i * 4U + 2U];
+            uint16_t hi_r = s_isoin_tx_buf[i * 4U + 3U];
+            out_interleaved_lr[i * 2U + 0U] = (int16_t)(lo_l | (hi_l << 8));
+            out_interleaved_lr[i * 2U + 1U] = (int16_t)(lo_r | (hi_r << 8));
+        }
+    }
+    return nf;
 }
 
 #endif /* DUBSPECIAL_HOST_TEST */

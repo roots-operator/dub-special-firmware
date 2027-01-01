@@ -820,6 +820,7 @@ void USBD_IRQHandler(void) {
 }
 
 void hal_usbd_midi1_init(hal_usbd_unit_t unit) {
+    hal_usbd_uac1_deactivate();
     s_unit = unit;
     s_configured = false;
     s_config_val = 0U;
@@ -867,6 +868,9 @@ void hal_usbd_midi1_set_unit(hal_usbd_unit_t unit) {
 }
 
 void hal_usbd_midi1_poll(void) {
+    if (hal_usbd_uac1_is_active()) {
+        return;
+    }
     bool vbus = (NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) != 0UL;
     if (vbus && !s_usbd_enabled) {
         usbd_power_up_sequence();
@@ -894,6 +898,9 @@ void hal_usbd_midi1_poll(void) {
 }
 
 bool hal_usbd_midi1_hid_send(const uint8_t pkt32[HAL_USBD_MIDI1_HID_PKT_BYTES]) {
+    if (hal_usbd_uac1_is_active()) {
+        return hal_usbd_uac1_hid_send(pkt32);
+    }
     if (!pkt32 || !s_configured) {
         return false;
     }
@@ -911,6 +918,9 @@ bool hal_usbd_midi1_is_vbus_present(void) {
 }
 
 bool hal_usbd_midi1_send_packet(const uint8_t pkt4[4]) {
+    if (hal_usbd_uac1_is_active()) {
+        return hal_usbd_uac1_midi_send_packet(pkt4);
+    }
     if (!s_configured || !pkt4) {
         return false;
     }
@@ -930,6 +940,7 @@ static uint8_t s_host_midi_hid_in_buf[HAL_USBD_MIDI1_HID_PKT_BYTES];
 static bool s_host_midi_hid_in_valid = false;
 
 void hal_usbd_midi1_init(hal_usbd_unit_t unit) {
+    hal_usbd_uac1_deactivate();
     s_unit = unit;
     s_configured = true;
     s_tx_ring.head = s_tx_ring.tail = 0U;
@@ -952,6 +963,9 @@ bool hal_usbd_midi1_is_vbus_present(void) {
 }
 
 bool hal_usbd_midi1_send_packet(const uint8_t pkt4[4]) {
+    if (hal_usbd_uac1_is_active()) {
+        return hal_usbd_uac1_midi_send_packet(pkt4);
+    }
     if (!s_configured || !pkt4) {
         return false;
     }
@@ -970,15 +984,24 @@ void hal_usbd_midi1_host_set_device_id(uint32_t id_hi, uint32_t id_lo) {
 
 bool hal_usbd_midi1_host_pop_tx(uint8_t pkt4_out[4]) {
     if (!pkt4_out) return false;
+    if (hal_usbd_uac1_is_active()) {
+        return hal_usbd_uac1_host_pop_midi_tx(pkt4_out);
+    }
     return ring_pop(&s_tx_ring, pkt4_out);
 }
 
 bool hal_usbd_midi1_host_push_rx(const uint8_t pkt4[4]) {
     if (!pkt4) return false;
+    if (hal_usbd_uac1_is_active()) {
+        return hal_usbd_uac1_host_push_midi_rx(pkt4);
+    }
     return ring_push(&s_rx_ring, pkt4);
 }
 
 bool hal_usbd_midi1_hid_send(const uint8_t pkt32[HAL_USBD_MIDI1_HID_PKT_BYTES]) {
+    if (hal_usbd_uac1_is_active()) {
+        return hal_usbd_uac1_hid_send(pkt32);
+    }
     if (!pkt32 || !s_configured) {
         return false;
     }
@@ -1033,6 +1056,9 @@ const uint8_t *hal_usbd_midi1_hid_report_desc(size_t *out_len) {
 }
 
 bool hal_usbd_midi1_is_configured(void) {
+    if (hal_usbd_uac1_is_active()) {
+        return hal_usbd_uac1_midi_is_active();
+    }
     return s_configured;
 }
 
@@ -1047,6 +1073,9 @@ bool hal_usbd_midi1_send_msg(const uint8_t *msg, size_t len) {
 bool hal_usbd_midi1_poll_rx(uint8_t pkt4_out[4]) {
     if (!pkt4_out) {
         return false;
+    }
+    if (hal_usbd_uac1_is_active()) {
+        return hal_usbd_uac1_midi_poll_rx(pkt4_out);
     }
 #ifndef DUBSPECIAL_HOST_TEST
     uint32_t primask = __get_PRIMASK();

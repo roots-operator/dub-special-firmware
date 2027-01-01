@@ -131,6 +131,9 @@ static void app_audio_cb(int32_t *stereo_lr_out, size_t frames, void *user_ctx) 
         }
         if (silent) {
             dsp_zero_words(stereo_lr_out, frames * 2U * sizeof(int32_t));
+            if (s_boot_choice == SP1_BOOT_MODE1 || s_boot_choice == SP1_BOOT_MODE2) {
+                hal_usbd_uac1_write_capture(NULL, NULL, frames);
+            }
             return;
         }
     }
@@ -157,6 +160,9 @@ static void app_audio_cb(int32_t *stereo_lr_out, size_t frames, void *user_ctx) 
         }
 
         hal_diag_pcm_tap_stereo(HAL_DIAG_PCM_TAP_I2S, buf_l, buf_r, n);
+        if (s_boot_choice == SP1_BOOT_MODE1 || s_boot_choice == SP1_BOOT_MODE2) {
+            hal_usbd_uac1_write_capture(buf_l, buf_r, n);
+        }
         const float target_bt_gain = hal_audio_is_bt_out_muted()
                                          ? hal_audio_get_volume_gain()
                                          : 1.0f;
@@ -592,9 +598,15 @@ int main(void) {
     hal_usbd_unit_t init_unit = (s_boot_choice == SP1_BOOT_MODE3_UNIT_B)
                                     ? HAL_USBD_UNIT_B
                                     : HAL_USBD_UNIT_A;
-    if (s_boot_choice == SP1_BOOT_MODE2 || s_boot_choice == SP1_BOOT_MODE4) {
-        /* Modes 2 & 4 enumerate as class-compliant UAC1 USB Audio In (48 kHz stereo) */
-        hal_usbd_uac1_init();
+    if (s_boot_choice == SP1_BOOT_MODE4) {
+        /* UI M1: Playback-only UAC1 + explicit 10.14 feedback + WebHID (PID 0x5352) */
+        hal_usbd_uac1_init_profile(HAL_USBD_UAC1_PROF_PLAYBACK_FB);
+    } else if (s_boot_choice == SP1_BOOT_MODE1) {
+        /* UI M2: Composite UAC1 Capture + USB-MIDI + WebHID (PID 0x5353, DS-17) */
+        hal_usbd_uac1_init_profile(HAL_USBD_UAC1_PROF_CAPTURE_MIDI);
+    } else if (s_boot_choice == SP1_BOOT_MODE2) {
+        /* UI M3: Bidirectional Adaptive UAC1 Audio IN+OUT + WebHID (PID 0x5354, DS-06) */
+        hal_usbd_uac1_init_profile(HAL_USBD_UAC1_PROF_BIDIR_ADAPTIVE);
     } else {
         hal_usbd_midi1_init(init_unit);
     }
@@ -702,22 +714,25 @@ int main(void) {
         bsp_wdt_feed();
         (void)hal_audio_service();
         now = bsp_millis();
-        if (s_boot_choice == SP1_BOOT_MODE2 || s_boot_choice == SP1_BOOT_MODE4) {
+        if (s_boot_choice == SP1_BOOT_MODE1 ||
+            s_boot_choice == SP1_BOOT_MODE2 ||
+            s_boot_choice == SP1_BOOT_MODE4) {
             hal_usbd_uac1_poll();
             hal_cybt_a2dp_poll(now);
-            if (s_boot_choice == SP1_BOOT_MODE4) {
+            if (s_boot_choice == SP1_BOOT_MODE1) {
+                midi_router_poll();
+                mode1_service_io(&s_mode.m1);
+            } else if (s_boot_choice == SP1_BOOT_MODE4) {
                 mode4_service_io(&s_mode.m4);
             }
         } else {
             midi_router_poll();
-            if (s_boot_choice == SP1_BOOT_MODE1) {
-                hal_cybt_a2dp_poll(now);
-                mode1_service_io(&s_mode.m1);
-            }
         }
         if ((uint32_t)(now - last_chg_ms) >= 500U) {
             last_chg_ms = now;
-            bool usb_active = (s_boot_choice == SP1_BOOT_MODE2 || s_boot_choice == SP1_BOOT_MODE4)
+            bool usb_active = (s_boot_choice == SP1_BOOT_MODE1 ||
+                               s_boot_choice == SP1_BOOT_MODE2 ||
+                               s_boot_choice == SP1_BOOT_MODE4)
                                   ? hal_usbd_uac1_is_active()
                                   : ((s_boot_choice == SP1_BOOT_MODE3_UNIT_A ||
                                       s_boot_choice == SP1_BOOT_MODE3_UNIT_B)
@@ -893,7 +908,9 @@ int main(void) {
                 }
                 if (cmd.cmd_id == SP1_CTRL_SET_CHARGE_POLICY) {
                     if (hal_charger_set_policy((hal_charge_policy_t)cmd.val_u16, true)) {
-                        bool usb_active = (s_boot_choice == SP1_BOOT_MODE2 || s_boot_choice == SP1_BOOT_MODE4)
+                        bool usb_active = (s_boot_choice == SP1_BOOT_MODE1 ||
+                                           s_boot_choice == SP1_BOOT_MODE2 ||
+                                           s_boot_choice == SP1_BOOT_MODE4)
                                               ? hal_usbd_uac1_is_active()
                                               : ((s_boot_choice == SP1_BOOT_MODE3_UNIT_A ||
                                                   s_boot_choice == SP1_BOOT_MODE3_UNIT_B)
@@ -990,7 +1007,9 @@ int main(void) {
                     memcpy(last_live_pkt, &live, SP1_LIVE_PACKET_BYTES);
                     last_live_tx_ms = now;
                     live_force_tx = false;
-                    if (s_boot_choice == SP1_BOOT_MODE2 || s_boot_choice == SP1_BOOT_MODE4) {
+                    if (s_boot_choice == SP1_BOOT_MODE1 ||
+                        s_boot_choice == SP1_BOOT_MODE2 ||
+                        s_boot_choice == SP1_BOOT_MODE4) {
                         (void)hal_usbd_uac1_hid_send((const uint8_t *)&live);
                     } else {
                         (void)hal_usbd_midi1_hid_send((const uint8_t *)&live);

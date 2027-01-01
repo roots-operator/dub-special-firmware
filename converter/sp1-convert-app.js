@@ -97,7 +97,14 @@
     if (summary) {
       const last = logEntries[logEntries.length - 1];
       const warnTxt = warnErrCount > 0 ? ` · ${warnErrCount} warning/error` : '';
-      summary.textContent = last ? `Last: [${last.cat}] ${last.msg.slice(0, 64)}${warnTxt}` : 'Idle · 0 events';
+      if (!logOpen) {
+        const count = logEntries.length;
+        summary.textContent = count > 0
+          ? `${count} event${count === 1 ? '' : 's'} logged${warnTxt}`
+          : 'Idle · 0 events';
+      } else {
+        summary.textContent = last ? `Last: [${last.cat}] ${last.msg.slice(0, 64)}${warnTxt}` : 'Idle · 0 events';
+      }
     }
   }
 
@@ -450,8 +457,16 @@
     $('btnTransfer').disabled = busy || !driveReady || !hasChanges || st.overflow;
     $('btnExportImg').disabled = busy || localItems.length === 0;
     const aiBtn = $('btnAiSplit');
+    const aiWrap = $('aiSplitWrap');
     const canAiSplit = queue.some(isAiSplittableItem);
-    if (aiBtn) aiBtn.disabled = busy || !canAiSplit;
+    const tFn = window.SP1I18n && typeof window.SP1I18n.t === 'function' ? window.SP1I18n.t : null;
+    const disabledTip = (tFn && tFn('conv.ai.disabledTip', 'Drop a stereo track first to enable 4-stem AI splitting')) || 'Drop a stereo track first to enable 4-stem AI splitting';
+    const readyTip = 'Separate a queued stereo track into 4 stems locally';
+    if (aiBtn) {
+      aiBtn.disabled = busy || !canAiSplit;
+      aiBtn.title = canAiSplit ? readyTip : disabledTip;
+    }
+    if (aiWrap) aiWrap.title = canAiSplit ? readyTip : disabledTip;
     const mobileNote = $('aiSplitMobileNote');
     if (mobileNote) {
       const plat = D.detectPlatform();
@@ -1683,6 +1698,23 @@
     });
     $('btnClearLog').addEventListener('click', () => {
       logEntries = []; warnErrCount = 0; updateConsoleHeader(); renderFullLog();
+    });
+
+    document.querySelectorAll('#mobileNavMenu [data-nav-href]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.getAttribute('data-nav-href');
+        if (!target) return;
+        const lang = window.SP1I18n && typeof window.SP1I18n.getLang === 'function' ? window.SP1I18n.getLang() : 'en';
+        if (lang && lang !== 'en') {
+          try {
+            const u = new URL(target, window.location.href);
+            u.searchParams.set('lang', lang);
+            window.location.href = u.href;
+            return;
+          } catch (_) {}
+        }
+        window.location.href = target;
+      });
     });
 
     renderQueue();

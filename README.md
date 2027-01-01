@@ -30,9 +30,9 @@ Power-on chords are sampled **only at boot** so button combos such as `•• + 
 | --- | --- | --- |
 | `T1 + T4` *(at USB plug-in)* | **Stock Bootloader** | Preserved native recovery mode (`LED_TRACK1` solid) |
 | `•• + Vol−` *(at boot)* | **USB Drive Mode (FAT32)** | Class-compliant USB Mass Storage (`PID 0x5352`, `bcdDevice 0x0103`, `100 mA` `bMaxPower`). Exposes real FAT32 (`DUBSPECIAL`, `32 KB` clusters) or safe read-only `SP1 SETUP` (`HOW_TO_FORMAT.TXT` + hold `T1 + T2` for `2 s` to quick-format). Wait `1.5 s` calm LED + OS Eject before unplugging |
-| `••` *(3 s wake / default)* | **Mode 1 — 4-Way Preamp** | Auto-switching local eMMC `0 dB` master ↔ `48 kHz` UAC1 USB Audio In → mono-low (`< 500 Hz`) / stereo-high `LR4` isolator (`38–250 / 250–500 / 500–3k / 3–20k Hz`), pre-fader Echo sends, Dub Siren, Syndrum, 4-stage Phaser |
-| `•• + T1` *(or `T1`)* | **Mode 2 — 4-Track Stem Deck** | 4-stem eMMC playback (`CMD18` async `SPIM3` + `64 KB` 8-slot ring) supporting FAT32 `/stems/<TrackName>/` + `/tracks/`, read-only `SP1F` v1–v3, `R1TX`, and stock `ALBUM_PRESENT`, direct stem faders, unified Mode 1 FX/synth surface, `24-PPQN` MIDI clock |
-| `•• + T2` *(or `T2`)* | **Mode 3 — FX & Synths** | Dub Siren, Syndrum, and 24 kHz Lickshot bank + Varispeed Echo & 6-stage stereo Phaser + background UAC1 USB Audio In |
+| `••` *(3 s wake / default)* | **Mode 1 — 4-Way Preamp** | Auto-switching local eMMC `0 dB` master ↔ `48 kHz` playback-only UAC1 USB Audio In (`PID 0x5352`, `10.14` FB + WebHID, zero capture mic-hijack) → mono-low (`< 500 Hz`) / stereo-high `LR4` isolator (`38–250 / 250–500 / 500–3k / 3–20k Hz`), pre-fader Echo sends, Dub Siren, Syndrum, 4-stage Phaser |
+| `•• + T1` *(or `T1`)* | **Mode 2 — 4-Track Stem Deck** | 4-stem eMMC playback (`CMD18` async `SPIM3` + `64 KB` 8-slot ring) supporting FAT32 `/stems/<TrackName>/` + `/tracks/`, read-only `SP1F` v1–v3, `R1TX`, and stock `ALBUM_PRESENT`, direct stem faders, unified Mode 1 FX/synth surface, composite `48 kHz` / 16-bit UAC1 Recording Out (`ISOIN 0x88`) + USB-MIDI (`24-PPQN` clock) + WebHID (`PID 0x5353`) |
+| `•• + T2` *(or `T2`)* | **Mode 3 — FX & Synths** | Dub Siren, Syndrum, and 24 kHz Lickshot bank + Varispeed Echo & 6-stage stereo Phaser + bidirectional Adaptive UAC1 Audio IN+OUT (`ISOSPLIT=0x0080`) + WebHID (`PID 0x5354`) |
 | `•• + T3` *(or `T3`)* | **Mode 4 — MIDI Unit 1** | Class-compliant USB-MIDI 1.0 (`PID 0x5350`, Ch 1) + simultaneous 3.5 mm TRS Type-A MIDI Out (`CS42L42` HP guard engaged) |
 | `•• + T4` *(NOT `T1+T4`)* | **Mode 4 — MIDI Unit 2** | Second simultaneous MIDI unit (`PID 0x5351`, Ch 2) for dual-controller setups |
 
@@ -117,7 +117,7 @@ make clean
 
 ## USB Vendor / Product ID Notice (`pid.codes`)
 
-`VID 0x1209` / `PID 0x5350` (`"dub+special SP-1 #1"`), `PID 0x5351` (`"dub+special SP-1 #2"`), and `PID 0x5352` (`"dub+special SP-1 FX"` UAC1 audio in Modes 1 & 3, and `"dub+special SP-1 Drive"` `bcdDevice 0x0103`, `bMaxPower = 50` / `100 mA` USB Mass Storage BOT+SCSI in `•• + Vol−` USB Drive Mode) in `firmware/hal/hal_usbd_midi1.h`, `firmware/hal/hal_usbd_uac1.h`, and `firmware/hal/hal_usbd_msc.h` are **local development IDs only** and are **not yet registered on `pid.codes`**. Do not ship public prebuilt binaries or commercial hardware using these IDs until officially assigned PIDs are merged.
+`VID 0x1209` / `PID 0x5350` (`"dub+special SP-1 #1"`), `PID 0x5351` (`"dub+special SP-1 #2"`), `PID 0x5352` (Mode 1 playback-only UAC1 + `10.14` feedback + WebHID, and `"dub+special SP-1 Drive"` `bcdDevice 0x0103`, `bMaxPower = 50` / `100 mA` USB Mass Storage BOT+SCSI in `•• + Vol−` USB Drive Mode), `PID 0x5353` (Mode 2 composite 48 kHz / 16-bit UAC1 Recording Out + USB-MIDI + WebHID), and `PID 0x5354` (Mode 3 bidirectional Adaptive UAC1 Audio IN+OUT + WebHID) in `firmware/hal/hal_usbd_midi1.h`, `firmware/hal/hal_usbd_uac1.h`, and `firmware/hal/hal_usbd_msc.h` are **local development IDs only** and are **not yet registered on `pid.codes`**. Do not ship public prebuilt binaries or commercial hardware using these IDs until officially assigned PIDs are merged.
 
 ---
 

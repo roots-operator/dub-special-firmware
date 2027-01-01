@@ -1023,6 +1023,16 @@ static int run_dub_special_suite(const char *bin_path, const char *wav_out) {
         printf("  [M2 Stems 4-up] frames=%zu rms=%.2f dBFS peak=%.2f dBFS nan=%zu emmc_blk_rd=%u\n",
                cap.frames, m2_db, cap.peak > 1e-9 ? 20.0 * log10(cap.peak) : -120.0,
                cap.nan_count, g_soc.emmc_blocks_read);
+        printf("  [M2 USB Enum] state=%u VID=0x%04X PID=0x%04X uac_in=%u isoin_pkts=%u midi=%u usb_midi_tx=%u hid=%u\n",
+               g_soc.usbh_state, g_soc.usbh_vid, g_soc.usbh_pid,
+               g_soc.usbh_has_uac_in, g_soc.usbh_isoin_packets,
+               g_soc.usbh_has_midi, g_soc.usbd_midi_tx_total, g_soc.usbh_has_hid);
+        if (g_soc.usbh_state != 7U || g_soc.usbh_pid != 0x5353U ||
+            !g_soc.usbh_has_uac_in || !g_soc.usbh_has_midi || !g_soc.usbh_has_hid ||
+            g_soc.usbh_isoin_packets == 0U || g_soc.usbd_midi_tx_total == 0U) {
+            fprintf(stderr, "FAIL: M2 composite UAC1 Capture + MIDI + HID check failed!\n");
+            fails++;
+        }
         /* Solo Stem 1 (Drums) for 500 ms */
         in.faders[0] = 1.0f; in.faders[1] = 0.0f; in.faders[2] = 0.0f; in.faders[3] = 0.0f;
         sp1_board_apply_inputs(&g_soc, &in);
@@ -1060,6 +1070,17 @@ static int run_dub_special_suite(const char *bin_path, const char *wav_out) {
     printf("  [M3 Siren T1] halt=%u i2s_blk=%u frames=%zu rms=%.2f dBFS undef=%u\n",
            g_soc.cpu.halt_reason, g_soc.i2s_blocks_sent, cap.frames,
            m3_rms > 1e-9 ? 20.0 * log10(m3_rms) : -120.0, g_soc.cpu.undef_count);
+    printf("  [M3 USB Enum] state=%u VID=0x%04X PID=0x%04X uac_out=%u uac_in=%u isosplit=0x%04X isoin_pkts=%u hid=%u\n",
+           g_soc.usbh_state, g_soc.usbh_vid, g_soc.usbh_pid,
+           g_soc.usbh_has_uac_out, g_soc.usbh_has_uac_in,
+           g_soc.usbd_isosplit, g_soc.usbh_isoin_packets, g_soc.usbh_has_hid);
+    if (g_soc.cpu.halt_reason != CM4_HALT_NONE || g_soc.cpu.undef_count != 0U ||
+        g_soc.usbh_state != 7U || g_soc.usbh_pid != 0x5354U ||
+        !g_soc.usbh_has_uac_out || !g_soc.usbh_has_uac_in || !g_soc.usbh_has_hid ||
+        g_soc.usbd_isosplit != 0x0080U || g_soc.usbh_isoin_packets == 0U) {
+        fprintf(stderr, "FAIL: M3 bidirectional UAC1 check failed!\n");
+        fails++;
+    }
 
     /* --- 5. Mode 4 (MIDI Controller Unit 1): boot FN + T3 --- */
     nrf_init(&g_soc);
