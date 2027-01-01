@@ -474,6 +474,69 @@ static bool fat32_dir_iter(const emmc_unified_album_t *album,
     return true;
 }
 
+static bool fat32_read_file_at(const emmc_unified_album_t *album,
+                               uint32_t first_clus,
+                               uint32_t file_size,
+                               uint32_t byte_offset,
+                               fat_sec_cache_t *fcache,
+                               uint8_t *dst,
+                               size_t max_bytes,
+                               size_t *out_bytes) {
+    if (!fat32_clus_valid(album, first_clus) || byte_offset >= file_size || max_bytes == 0U) {
+        return false;
+    }
+    uint32_t clus_bytes = (uint32_t)album->sec_per_clus * 512U;
+    if (clus_bytes == 0U) return false;
+    uint32_t skip_clus = byte_offset / clus_bytes;
+    uint32_t clus_off  = byte_offset % clus_bytes;
+    uint32_t clus = first_clus;
+
+    for (uint32_t i = 0U; i < skip_clus; i++) {
+        uint32_t next_c = 0U;
+        bool eof = false;
+        if (!fat32_next_cluster(album, clus, fcache, &next_c, &eof) || eof) return false;
+        clus = next_c;
+        if ((i & 31U) == 0U) {
+            (void)hal_audio_service();
+            bsp_wdt_feed();
+        }
+    }
+
+    uint32_t rem_file = file_size - byte_offset;
+    size_t target = (rem_file < max_bytes) ? (size_t)rem_file : max_bytes;
+    size_t done = 0U;
+    uint32_t max_steps = (uint32_t)((target + clus_off + clus_bytes - 1U) / clus_bytes) + 1U;
+    uint32_t steps = 0U;
+
+    while (done < target && steps < max_steps) {
+        if (!fat32_clus_valid(album, clus)) return false;
+        uint32_t clus_lba = fat32_clus_to_lba(album, clus);
+        uint32_t sec_idx = clus_off / 512U;
+        uint32_t sec_off = clus_off % 512U;
+        while (done < target && sec_idx < album->sec_per_clus) {
+            uint8_t sec512[512];
+            if (!hal_emmc_read_blocks(clus_lba + sec_idx, 1U, sec512)) return false;
+            size_t avail = 512U - sec_off;
+            size_t take = (target - done < avail) ? (target - done) : avail;
+            memcpy(dst + done, sec512 + sec_off, take);
+            done += take;
+            sec_idx++;
+            sec_off = 0U;
+            (void)hal_audio_service();
+            bsp_wdt_feed();
+        }
+        clus_off = 0U;
+        if (done >= target) break;
+        uint32_t next_c = 0U;
+        bool eof = false;
+        if (!fat32_next_cluster(album, clus, fcache, &next_c, &eof) || eof) break;
+        clus = next_c;
+        steps++;
+    }
+    if (out_bytes) *out_bytes = done;
+    return done > 0U;
+}
+
 static bool fat32_read_file_to_buf(const emmc_unified_album_t *album,
                                    uint32_t first_clus,
                                    uint32_t file_size,
@@ -932,7 +995,7 @@ typedef struct {
     uint32_t total_frames;
 } fat32_audio_probe_t;
 
-static bool match_audio_ext(const char *name, uint8_t *out_codec) {
+static bool match_audio_ext(const char *name, bool is_stem, uint8_t *out_codec) {
     if (ends_with_ci(name, ".ima.wav")) {
         *out_codec = R1_CODEC_IMA;
         return true;
@@ -949,6 +1012,10 @@ static bool match_audio_ext(const char *name, uint8_t *out_codec) {
         *out_codec = R1_CODEC_FLAC;
         return true;
     }
+    if (!is_stem && ends_with_ci(name, ".mp3")) {
+        *out_codec = R1_CODEC_MP3;
+        return true;
+    }
     return false;
 }
 
@@ -961,9 +1028,11 @@ static bool probe_audio_file(const emmc_unified_album_t *album,
                              fat_sec_cache_t *fcache,
                              fat32_audio_probe_t *out) {
     uint8_t codec = 0U;
-    if (!match_audio_ext(name, &codec)) return false;
+    if (!match_audio_ext(name, is_stem, &codec)) return false;
 
-    size_t want = (codec == R1_CODEC_FLAC) ? 4096U : ((codec == R1_CODEC_QOA) ? 512U : 2048U);
+    size_t want = (codec == R1_CODEC_FLAC || codec == R1_CODEC_MP3)
+                      ? 4096U
+                      : ((codec == R1_CODEC_QOA) ? 512U : 2048U);
     size_t got = 0U;
     if (!fat32_read_file_to_buf(album, first_clus, file_size, fcache, probe_buf, want, &got)) {
         return false;
@@ -1022,6 +1091,31 @@ static bool probe_audio_file(const emmc_unified_album_t *album,
         out->block_param = si.max_blocksize;
         out->sample_rate = si.sample_rate;
         out->total_frames = si.total_samples;
+        return true;
+    }
+
+    if (codec == R1_CODEC_MP3) {
+        if (is_stem) return false;
+        uint32_t id3_skip = r1_mp3_parse_id3v2(probe_buf, got, NULL, NULL);
+        r1_mp3_info_t mi;
+        bool ok = false;
+        if (id3_skip < (uint32_t)got) {
+            ok = r1_mp3_probe_audio(probe_buf + id3_skip, got - id3_skip, id3_skip, file_size, &mi);
+        } else if (id3_skip < file_size) {
+            /* Skip large ID3v2 tags / embedded artwork in O(1) cluster walks */
+            size_t got2 = 0U;
+            if (fat32_read_file_at(album, first_clus, file_size, id3_skip, fcache, probe_buf, 4096U, &got2)) {
+                ok = r1_mp3_probe_audio(probe_buf, got2, id3_skip, file_size, &mi);
+            }
+        }
+        if (!ok || mi.channels == 0U || mi.channels > 2U || mi.sample_rate == 0U) {
+            return false;
+        }
+        out->channels = mi.channels;
+        out->bits_per_sample = 16U;
+        out->block_param = mi.bitrate_kbps;
+        out->sample_rate = mi.sample_rate;
+        out->total_frames = mi.total_frames;
         return true;
     }
 
@@ -1179,7 +1273,7 @@ static bool scan_stem_file_cb(const fat32_dir_entry_t *ent, void *ctx_v) {
     if (ent->is_dir) return true;
 
     uint8_t ext_codec = 0U;
-    if (!match_audio_ext(ent->lfn, &ext_codec)) {
+    if (!match_audio_ext(ent->lfn, true, &ext_codec)) {
         return true; /* ignore non-audio sidecar files */
     }
     if (sctx->count >= 4U) {
@@ -1363,7 +1457,7 @@ __attribute__((noinline)) bool emmc_fat32_probe_and_mount(emmc_unified_album_t *
 /* =========================== Track Metadata Resolution =========================== */
 
 static void strip_audio_ext_inplace(char *s) {
-    static const char *const k_exts[] = { ".ima.wav", ".flac", ".qoa", ".wav" };
+    static const char *const k_exts[] = { ".ima.wav", ".flac", ".qoa", ".wav", ".mp3" };
     size_t sl = strlen(s);
     for (size_t i = 0U; i < sizeof(k_exts) / sizeof(k_exts[0]); i++) {
         size_t xl = strlen(k_exts[i]);
@@ -1651,6 +1745,43 @@ __attribute__((noinline)) bool emmc_fat32_read_song_meta(const emmc_unified_albu
 
     if (lfn[0] != '\0') {
         parse_lfn_artist_title(lfn, is_stem, out_meta->artist, out_meta->title);
+    }
+
+    /* For Mode 1 stereo MP3 tracks, prefer embedded ID3v2 (TIT2/TPE1) or ID3v1 tags
+     * over filename fallback; /playlist.json still overrides both below. */
+    if (!is_stem && s->codec == R1_CODEC_MP3 && s->stream_bytes[0] >= 16U) {
+        char id3_artist[28];
+        char id3_title[28];
+        id3_artist[0] = '\0';
+        id3_title[0] = '\0';
+        uint32_t mp3_clus = s->stream_lba512[0] & 0x0FFFFFFFUL;
+        size_t got_hdr = 0U;
+        if (fat32_read_file_to_buf(album, mp3_clus, s->stream_bytes[0], &fcache,
+                                   arena->sector_ring[0], 4096U, &got_hdr)) {
+            (void)r1_mp3_parse_id3v2(arena->sector_ring[0], got_hdr, id3_artist, id3_title);
+        }
+        if ((id3_title[0] == '\0' || id3_artist[0] == '\0') && s->stream_bytes[0] >= 128U) {
+            uint8_t tail128[128];
+            size_t got_tail = 0U;
+            if (fat32_read_file_at(album, mp3_clus, s->stream_bytes[0],
+                                   s->stream_bytes[0] - 128U, &fcache,
+                                   tail128, 128U, &got_tail) && got_tail == 128U) {
+                char v1_artist[28];
+                char v1_title[28];
+                v1_artist[0] = '\0';
+                v1_title[0] = '\0';
+                if (r1_mp3_parse_id3v1(tail128, v1_artist, v1_title)) {
+                    if (id3_title[0] == '\0' && v1_title[0] != '\0') {
+                        memcpy(id3_title, v1_title, sizeof(id3_title));
+                    }
+                    if (id3_artist[0] == '\0' && v1_artist[0] != '\0') {
+                        memcpy(id3_artist, v1_artist, sizeof(id3_artist));
+                    }
+                }
+            }
+        }
+        if (id3_title[0] != '\0') memcpy(out_meta->title, id3_title, sizeof(out_meta->title));
+        if (id3_artist[0] != '\0') memcpy(out_meta->artist, id3_artist, sizeof(out_meta->artist));
     }
 
     /* Check optional /playlist.json overrides (paced via hal_audio_service / bsp_wdt_feed) */

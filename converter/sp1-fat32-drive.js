@@ -53,12 +53,13 @@
     return low === 'system volume information' || low === '$recycle.bin' || low === '__macosx';
   }
 
-  function getAudioExtInfo(filename) {
+  function getAudioExtInfo(filename, isStem = false) {
     const low = String(filename || '').toLowerCase();
     if (low.endsWith('.ima.wav')) return { ext: 'ima.wav', codec: 'ima', stemPrefix: filename.slice(0, -8) };
     if (low.endsWith('.qoa')) return { ext: 'qoa', codec: 'qoa', stemPrefix: filename.slice(0, -4) };
     if (low.endsWith('.flac')) return { ext: 'flac', codec: 'flac', stemPrefix: filename.slice(0, -5) };
     if (low.endsWith('.wav')) return { ext: 'wav', codec: 'wav', stemPrefix: filename.slice(0, -4) };
+    if (!isStem && low.endsWith('.mp3')) return { ext: 'mp3', codec: 'mp3', stemPrefix: filename.slice(0, -4) };
     return null;
   }
 
@@ -119,6 +120,137 @@
     return String(a || '').localeCompare(String(b || ''), undefined, { numeric: true, sensitivity: 'base' });
   }
 
+  function decodeId3TextJs(bytes) {
+    if (!bytes || bytes.length < 2) return '';
+    const enc = bytes[0];
+    const body = bytes.subarray(1);
+    let str = '';
+    try {
+      if (enc === 3) {
+        str = new TextDecoder('utf-8').decode(body);
+      } else if (enc === 1 || enc === 2) {
+        let off = 0;
+        let encName = 'utf-16be';
+        if (enc === 1 && body.length >= 2) {
+          if (body[0] === 0xFF && body[1] === 0xFE) { encName = 'utf-16le'; off = 2; }
+          else if (body[0] === 0xFE && body[1] === 0xFF) { encName = 'utf-16be'; off = 2; }
+        }
+        str = new TextDecoder(encName).decode(body.subarray(off));
+      } else if (enc === 0) {
+        str = new TextDecoder('iso-8859-1').decode(body);
+      }
+    } catch (_e) {
+      return '';
+    }
+    return str.replace(/\0.*$/, '').trim();
+  }
+
+  function parseId3v2Js(head) {
+    const out = { id3Bytes: 0, artist: '', title: '' };
+    if (!head || head.length < 10) return out;
+    if (head[0] !== 0x49 || head[1] !== 0x44 || head[2] !== 0x33) return out; // "ID3"
+    const ver = head[3];
+    if (ver < 2 || ver > 4 || head[4] === 0xFF) return out;
+    if ((head[6] | head[7] | head[8] | head[9]) & 0x80) return out;
+    const flags = head[5];
+    const tagSize = ((head[6] & 0x7F) << 21) | ((head[7] & 0x7F) << 14) | ((head[8] & 0x7F) << 7) | (head[9] & 0x7F);
+    out.id3Bytes = 10 + tagSize + ((flags & 0x10) ? 10 : 0);
+    const bodyEnd = Math.min(head.length, 10 + tagSize);
+    let pos = 10;
+    if ((flags & 0x40) && pos + 4 <= bodyEnd) {
+      const ext = ver === 4
+        ? (((head[pos] & 0x7F) << 21) | ((head[pos + 1] & 0x7F) << 14) | ((head[pos + 2] & 0x7F) << 7) | (head[pos + 3] & 0x7F))
+        : ((((head[pos] << 24) | (head[pos + 1] << 16) | (head[pos + 2] << 8) | head[pos + 3]) >>> 0) + 4);
+      if (ext > bodyEnd - pos) return out;
+      pos += ext;
+    }
+    const hdrSz = ver === 2 ? 6 : 10;
+    while (pos + hdrSz <= bodyEnd && (!out.title || !out.artist)) {
+      if (head[pos] === 0) break;
+      const fid = String.fromCharCode(...head.subarray(pos, pos + (ver === 2 ? 3 : 4)));
+      const fsz = ver === 2
+        ? ((head[pos + 3] << 16) | (head[pos + 4] << 8) | head[pos + 5])
+        : (ver === 4
+          ? (((head[pos + 4] & 0x7F) << 21) | ((head[pos + 5] & 0x7F) << 14) | ((head[pos + 6] & 0x7F) << 7) | (head[pos + 7] & 0x7F))
+          : (((head[pos + 4] << 24) | (head[pos + 5] << 16) | (head[pos + 6] << 8) | head[pos + 7]) >>> 0));
+      pos += hdrSz;
+      if (fsz === 0 || fsz > bodyEnd - pos) break;
+      if (!out.title && (fid === 'TIT2' || fid === 'TT2')) out.title = decodeId3TextJs(head.subarray(pos, pos + fsz));
+      else if (!out.artist && (fid === 'TPE1' || fid === 'TP1')) out.artist = decodeId3TextJs(head.subarray(pos, pos + fsz));
+      pos += fsz;
+    }
+    return out;
+  }
+
+  function parseMp3FrameHdrJs(buf, off) {
+    if (off + 4 > buf.length) return null;
+    if (buf[off] !== 0xFF || (buf[off + 1] & 0xE0) !== 0xE0) return null;
+    const ver = (buf[off + 1] >> 3) & 3;
+    const lay = (buf[off + 1] >> 1) & 3;
+    const bri = (buf[off + 2] >> 4) & 15;
+    const sri = (buf[off + 2] >> 2) & 3;
+    const pad = (buf[off + 2] >> 1) & 1;
+    const chm = (buf[off + 3] >> 6) & 3;
+    if (ver === 1 || lay !== 1 || bri === 0 || bri === 15 || sri === 3) return null;
+    const srTbl = [[44100, 48000, 32000], [22050, 24000, 16000], [11025, 12000, 8000]];
+    const brM1 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+    const brM2 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    const isM1 = ver === 3;
+    const sr = srTbl[isM1 ? 0 : (ver === 2 ? 1 : 2)][sri];
+    const kbps = isM1 ? brM1[bri] : brM2[bri];
+    const spf = isM1 ? 1152 : 576;
+    const fbytes = Math.floor(((isM1 ? 144000 : 72000) * kbps) / sr) + pad;
+    if (fbytes < 24 || fbytes > 2880) return null;
+    return { sr, kbps, ch: chm === 3 ? 1 : 2, spf, fbytes, isM1 };
+  }
+
+  function probeMp3AudioJs(buf, baseOffset, fileSize) {
+    for (let i = 0; i + 4 <= buf.length; i++) {
+      const h = parseMp3FrameHdrJs(buf, i);
+      if (!h) continue;
+      if (i + h.fbytes + 4 <= buf.length) {
+        const h2 = parseMp3FrameHdrJs(buf, i + h.fbytes);
+        if (!h2 || h2.sr !== h.sr || h2.isM1 !== h.isM1) continue;
+      }
+      let audioOff = baseOffset + i;
+      let totalFrames = 0;
+      const xOff = h.isM1 ? (h.ch === 1 ? 21 : 36) : (h.ch === 1 ? 13 : 21);
+      if (i + xOff + 12 <= buf.length && xOff + 12 <= h.fbytes) {
+        const tag = String.fromCharCode(buf[i + xOff], buf[i + xOff + 1], buf[i + xOff + 2], buf[i + xOff + 3]);
+        if (tag === 'Xing' || tag === 'Info') {
+          const fl = ((buf[i + xOff + 4] << 24) | (buf[i + xOff + 5] << 16) | (buf[i + xOff + 6] << 8) | buf[i + xOff + 7]) >>> 0;
+          if (fl & 1) {
+            const nf = ((buf[i + xOff + 8] << 24) | (buf[i + xOff + 9] << 16) | (buf[i + xOff + 10] << 8) | buf[i + xOff + 11]) >>> 0;
+            totalFrames = nf * h.spf;
+          }
+          if (audioOff + h.fbytes < fileSize) audioOff += h.fbytes;
+        }
+      }
+      if (!totalFrames && i + 54 <= buf.length && 54 <= h.fbytes) {
+        const tag = String.fromCharCode(buf[i + 36], buf[i + 37], buf[i + 38], buf[i + 39]);
+        if (tag === 'VBRI') {
+          const nf = ((buf[i + 50] << 24) | (buf[i + 51] << 16) | (buf[i + 52] << 8) | buf[i + 53]) >>> 0;
+          totalFrames = nf * h.spf;
+          if (audioOff + h.fbytes < fileSize) audioOff += h.fbytes;
+        }
+      }
+      if (!totalFrames && fileSize > audioOff && h.kbps > 0) {
+        totalFrames = Math.round((((fileSize - audioOff) * 8) / (h.kbps * 1000)) * h.sr);
+      }
+      return {
+        codec: 'mp3',
+        ext: 'mp3',
+        channels: h.ch,
+        bitsPerSample: 16,
+        sampleRate: h.sr,
+        totalFrames,
+        blockParam: h.kbps,
+        size: fileSize
+      };
+    }
+    return null;
+  }
+
   async function inspectAudioFile(file) {
     const info = getAudioExtInfo(file.name);
     if (!info) return null;
@@ -128,16 +260,37 @@
       ? Math.min(fsize, 512)
       : Math.min(fsize, 4096);
 
-    const readHead = async (len) => {
-      if (len <= 0) return new Uint8Array(0);
+    const readSlice = async (start, len) => {
+      if (len <= 0 || start >= fsize) return new Uint8Array(0);
+      const end = Math.min(fsize, start + len);
       if (typeof file.slice === 'function') {
-        return new Uint8Array(await file.slice(0, len).arrayBuffer());
+        return new Uint8Array(await file.slice(start, end).arrayBuffer());
       }
       if (typeof file.arrayBuffer === 'function') {
-        return new Uint8Array(await file.arrayBuffer());
+        const all = new Uint8Array(await file.arrayBuffer());
+        return all.subarray(start, end);
       }
       return new Uint8Array(0);
     };
+    const readHead = (len) => readSlice(0, len);
+
+    if (info.codec === 'mp3') {
+      const head = await readSlice(0, Math.min(fsize, 8192));
+      const id3 = parseId3v2Js(head);
+      let mp3 = null;
+      if (id3.id3Bytes < head.length) {
+        mp3 = probeMp3AudioJs(head.subarray(id3.id3Bytes), id3.id3Bytes, fsize);
+      } else if (id3.id3Bytes < fsize) {
+        const audioBuf = await readSlice(id3.id3Bytes, 4096);
+        mp3 = probeMp3AudioJs(audioBuf, id3.id3Bytes, fsize);
+      }
+      if (mp3) {
+        mp3.id3Artist = id3.artist;
+        mp3.id3Title = id3.title;
+        return mp3;
+      }
+      return null;
+    }
 
     const parseHead = (head) => {
       if (C && head.length >= 12) {
@@ -408,8 +561,8 @@
             blockParam: meta.blockParam,
             streamBytes: [f.size],
             streamNames: [cand.name],
-            artist: trunc(at.artist, 27),
-            title: trunc(at.title, 27),
+            artist: trunc((meta.id3Artist && meta.id3Artist.trim()) || at.artist, 27),
+            title: trunc((meta.id3Title && meta.id3Title.trim()) || at.title, 27),
             bpmX100: 0
           });
         }
@@ -432,7 +585,7 @@
           usedBytes += await computeDirUsedBytes(fhandle, 2);
           continue;
         }
-        const extInfo = getAudioExtInfo(fname);
+        const extInfo = getAudioExtInfo(fname, true);
         if (!extInfo) {
           try {
             const nf = await fhandle.getFile();
@@ -830,6 +983,7 @@
     formatTrackFilename,
     formatStemFolderName,
     formatStemFilename,
+    inspectAudioFile,
     readDriveInventory,
     buildCompactPlaylistJson,
     syncToDrive,

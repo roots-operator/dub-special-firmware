@@ -489,6 +489,7 @@
     $('dropZone').classList.toggle('is-locked', busy);
     $('selCodec').disabled = busy;
     $('chkHeadroom').disabled = busy;
+    if ($('chkMp3Pass')) $('chkMp3Pass').disabled = busy;
     if ($('btnRefresh')) $('btnRefresh').disabled = busy;
     if ($('btnChangeDrive')) $('btnChangeDrive').disabled = busy;
     if ($('btnOpenDrive')) $('btnOpenDrive').disabled = busy;
@@ -1368,6 +1369,25 @@
 
       if (/\.(mp3|m4a|ogg|qoa|flac)$/i.test(f.name)) {
         const at = parseArtistTitle(f.name);
+        const mp3PassOn = Boolean($('chkMp3Pass') && $('chkMp3Pass').checked && !headroomOn && /\.mp3$/i.test(f.name));
+        if (mp3PassOn && window.SP1Fat32Drive && typeof window.SP1Fat32Drive.inspectAudioFile === 'function') {
+          const mp3Meta = await window.SP1Fat32Drive.inspectAudioFile(f);
+          if (mp3Meta && mp3Meta.codec === 'mp3') {
+            queue.push({
+              id: seqId++, origin: 'local', name: f.name,
+              artist: C.truncateUtf8Bytes((mp3Meta.id3Artist && mp3Meta.id3Artist.trim()) || at.artist, 27),
+              title: C.truncateUtf8Bytes((mp3Meta.id3Title && mp3Meta.id3Title.trim()) || at.title, 27),
+              isStem: false, stemWav: false, channels: mp3Meta.channels || 2,
+              bitsPerSample: 16, sampleRate: mp3Meta.sampleRate || 44100,
+              totalFrames: mp3Meta.totalFrames || 0,
+              sourceFiles: [f], passthroughFile: f, passthroughSize: f.size, encodedStreams: null,
+              codec: 'mp3', ext: 'mp3', blockParam: mp3Meta.blockParam || 0,
+              passthrough: true, status: 'Pass-through', statusTone: 'pass', progressPct: 100
+            });
+            added++;
+            continue;
+          }
+        }
         queue.push({
           id: seqId++, origin: 'local', name: f.name,
           artist: C.truncateUtf8Bytes(at.artist, 27), title: C.truncateUtf8Bytes(at.title, 27),
@@ -1673,6 +1693,51 @@
     };
     $('selCodec').addEventListener('change', reencodeOnChange);
     $('chkHeadroom').addEventListener('change', reencodeOnChange);
+    if ($('chkMp3Pass')) {
+      $('chkMp3Pass').addEventListener('change', async () => {
+        encodeVersion++;
+        const mp3PassOn = Boolean($('chkMp3Pass').checked && !$('chkHeadroom').checked);
+        let needRe = false;
+        for (const q of queue) {
+          if (q.origin !== 'local' || q.isStem || q.stemWav) continue;
+          const src = q.sourceFiles && q.sourceFiles.length === 1 ? q.sourceFiles[0] : null;
+          if (!src || !/\.mp3$/i.test(src.name)) continue;
+          if (mp3PassOn && window.SP1Fat32Drive && typeof window.SP1Fat32Drive.inspectAudioFile === 'function') {
+            const mp3Meta = await window.SP1Fat32Drive.inspectAudioFile(src);
+            if (mp3Meta && mp3Meta.codec === 'mp3') {
+              q.passthrough = true;
+              q.passthroughFile = src;
+              q.passthroughSize = src.size;
+              q.encodedStreams = null;
+              q.codec = 'mp3';
+              q.ext = 'mp3';
+              q.channels = mp3Meta.channels || 2;
+              q.sampleRate = mp3Meta.sampleRate || 44100;
+              q.totalFrames = mp3Meta.totalFrames || 0;
+              q.status = 'Pass-through';
+              q.statusTone = 'pass';
+              q.progressPct = 100;
+              continue;
+            }
+          }
+          if (q.passthrough && q.codec === 'mp3') {
+            q.passthrough = false;
+            q.passthroughFile = null;
+            q.passthroughSize = 0;
+            q.encodedStreams = null;
+            q.codec = $('selCodec').value;
+            q.ext = q.codec;
+            q.sampleRate = 48000;
+            q.status = 'Queued';
+            q.statusTone = 'pending';
+            q.progressPct = 0;
+            needRe = true;
+          }
+        }
+        renderQueue();
+        if (needRe && !activeOp) encodePendingItems();
+      });
+    }
     $('btnOptionsToggle').addEventListener('click', () => {
       const open = $('optionsDrawer').hidden;
       $('optionsDrawer').hidden = !open;

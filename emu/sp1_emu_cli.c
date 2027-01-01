@@ -6,6 +6,7 @@
  */
 
 #include "sp1_board.h"
+#include "demo_mp3_44k1.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -431,6 +432,77 @@ static void emu_build_demo_fat32(emu_rw_disk_t *d) {
         emu_fat32_write_dir_ent(d, st_dir_lba, s * 4U + 1U, sfn, 0x20U, 9U + s, (uint32_t)q_sz);
         emu_fat32_write_lfn_ent(d, st_dir_lba, s * 4U + 2U, ad_lfn, ad_sfn);
         emu_fat32_write_dir_ent(d, st_dir_lba, s * 4U + 3U, ad_sfn, 0x20U, 13U, sizeof(apple_dbl));
+    }
+}
+
+/* Builds a real FAT32 image with a 44.1 kHz stereo MP3 (ID3v2.3 + 1 kHz sine) in /tracks/. */
+static void emu_build_demo_mp3_fat32(emu_rw_disk_t *d) {
+    const uint32_t total = 7733248U;
+    const uint32_t part_lba = 2048U;
+    const uint32_t part_secs = total - part_lba;
+    const uint8_t  spc = 64U; /* 32 KB clusters */
+    const uint32_t rsvd = 32U;
+    const uint32_t fat_sz32 = 944U;
+    const uint32_t fat1_lba = part_lba + rsvd;
+    const uint32_t data_lba = fat1_lba + 2U * fat_sz32;
+
+    emu_rw_disk_init(d, total);
+
+    uint8_t sec[512];
+    memset(sec, 0, sizeof(sec));
+    sec[446U + 4U] = 0x0CU;
+    emu_wr_le32(&sec[446U + 8U], part_lba);
+    emu_wr_le32(&sec[446U + 12U], part_secs);
+    sec[510U] = 0x55U; sec[511U] = 0xAAU;
+    emu_rw_write512(d, 0U, sec);
+
+    memset(sec, 0, sizeof(sec));
+    sec[0] = 0xEBU; sec[1] = 0x58U; sec[2] = 0x90U;
+    memcpy(&sec[3], "MSWIN4.1", 8U);
+    emu_wr_le16(&sec[11], 512U);
+    sec[13] = spc;
+    emu_wr_le16(&sec[14], (uint16_t)rsvd);
+    sec[16] = 2U;
+    sec[21] = 0xF8U;
+    emu_wr_le32(&sec[28], part_lba);
+    emu_wr_le32(&sec[32], part_secs);
+    emu_wr_le32(&sec[36], fat_sz32);
+    emu_wr_le32(&sec[44], 2U);
+    emu_wr_le16(&sec[48], 1U);
+    emu_wr_le16(&sec[50], 6U);
+    sec[64] = 0x80U; sec[66] = 0x29U;
+    memcpy(&sec[71], "DUBSPECIAL ", 11U);
+    memcpy(&sec[82], "FAT32   ", 8U);
+    sec[510U] = 0x55U; sec[511U] = 0xAAU;
+    emu_rw_write512(d, part_lba, sec);
+
+    emu_fat32_set_clus(d, fat1_lba, fat_sz32, 0U, 0x0FFFFFF8UL);
+    emu_fat32_set_clus(d, fat1_lba, fat_sz32, 1U, 0x0FFFFFFFUL);
+    for (uint32_t c = 2U; c <= 12U; c++) emu_fat32_set_clus(d, fat1_lba, fat_sz32, c, 0x0FFFFFFFUL);
+
+    uint32_t root_lba = data_lba;
+    emu_fat32_write_dir_ent(d, root_lba, 0U, "DUBSPECIAL ", 0x08U, 0U, 0U);
+    emu_fat32_write_dir_ent(d, root_lba, 1U, "TRACKS     ", 0x10U, 3U, 0U);
+    emu_fat32_write_dir_ent(d, root_lba, 2U, "STEMS      ", 0x10U, 4U, 0U);
+
+    /* Write 44.1 kHz stereo MP3 into cluster 5 (< 32 KB -> single cluster) */
+    emu_fat32_write_bytes(d, data_lba, spc, 5U, k_demo_mp3_44k1, sizeof(k_demo_mp3_44k1));
+    uint32_t trk_lba = data_lba + (3U - 2U) * spc;
+    emu_fat32_write_lfn_ent(d, trk_lba, 0U, "01_Roots.mp3", "01_ROOTSMP3");
+    emu_fat32_write_dir_ent(d, trk_lba, 1U, "01_ROOTSMP3", 0x20U, 5U, (uint32_t)sizeof(k_demo_mp3_44k1));
+
+    /* Also place a 4-MP3 stem folder under /stems/ to prove Mode 2 rejects .mp3 stems */
+    uint32_t stems_lba = data_lba + (4U - 2U) * spc;
+    emu_fat32_write_lfn_ent(d, stems_lba, 0U, "BadMp3Stems", "BADMP3ST   ");
+    emu_fat32_write_dir_ent(d, stems_lba, 1U, "BADMP3ST   ", 0x10U, 6U, 0U);
+    uint32_t st_dir_lba = data_lba + (6U - 2U) * spc;
+    for (uint32_t s = 0U; s < 4U; s++) {
+        char sfn[12] = "1_ST    MP3";
+        char lfn[16] = "1_Stem.mp3";
+        sfn[0] = (char)('1' + s);
+        lfn[0] = (char)('1' + s);
+        emu_fat32_write_lfn_ent(d, st_dir_lba, s * 2U + 0U, lfn, sfn);
+        emu_fat32_write_dir_ent(d, st_dir_lba, s * 2U + 1U, sfn, 0x20U, 5U, (uint32_t)sizeof(k_demo_mp3_44k1));
     }
 }
 
@@ -1255,6 +1327,83 @@ static int run_dub_special_suite(const char *bin_path, const char *wav_out) {
             fails++;
         }
         free(f32);
+    }
+
+    /* --- 8. Mode 1 Native 44.1 kHz Stereo MP3 Playback (4-Way LR4 + Varispeed Echo + Phaser CPU%) --- */
+    {
+        emu_rw_disk_t *mp3_disk = (emu_rw_disk_t *)calloc(1U, sizeof(*mp3_disk));
+        if (!mp3_disk) return fails + 1;
+        emu_build_demo_mp3_fat32(mp3_disk);
+
+        nrf_init(&g_soc);
+        g_soc.cpu.on_undef = on_undef_log;
+        load_hex_or_bin(&g_soc, bin_path, &vtor);
+        nrf_attach_emmc_rw(&g_soc, emu_rw_read512, emu_rw_write512, mp3_disk, mp3_disk->total_blocks);
+        memset(&cap, 0, sizeof(cap));
+        cap.cap = 48000U * 2U;
+        cap.pcm = (int16_t *)calloc(cap.cap * 2U, sizeof(int16_t));
+        g_soc.audio_cb = audio_sink;
+        g_soc.audio_ctx = &cap;
+
+        in.faders[0] = in.faders[1] = in.faders[2] = in.faders[3] = 0.72f;
+        in.buttons = 0U;
+        in.usb_vbus = true;
+        sp1_board_apply_inputs(&g_soc, &in);
+        nrf_reset(&g_soc, vtor, (1U << 20));
+        run_ms(&g_soc, 1500U);
+
+        /* Start MP3 playback (FN + PLAY) — dry 4-way LR4 pitch verification inside clean [60..240 ms] window */
+        in.buttons = SP1_BTN_FN; sp1_board_apply_inputs(&g_soc, &in); run_ms(&g_soc, 60U);
+        in.buttons = SP1_BTN_FN | SP1_BTN_PLAY; sp1_board_apply_inputs(&g_soc, &in); run_ms(&g_soc, 100U);
+        in.buttons = SP1_BTN_FN; sp1_board_apply_inputs(&g_soc, &in); run_ms(&g_soc, 60U);
+        in.buttons = 0U; sp1_board_apply_inputs(&g_soc, &in);
+        run_ms(&g_soc, 80U);
+
+        cap.frames = 0U; cap.sum_sq = 0.0; cap.peak = 0.0f; cap.nan_count = 0U;
+        run_ms(&g_soc, 160U);
+        double dry_rms = cap.frames ? sqrt(cap.sum_sq / (double)cap.frames) : 0.0;
+        size_t zc = 0U;
+        size_t n_cap = cap.frames < cap.cap ? cap.frames : cap.cap;
+        for (size_t i = 1U; i < n_cap; i++) {
+            int16_t prev = cap.pcm[(i - 1U) * 2U];
+            int16_t cur  = cap.pcm[i * 2U];
+            if ((prev < 0 && cur >= 0) || (prev >= 0 && cur < 0)) zc++;
+        }
+        double est_hz = (n_cap > 0U) ? ((double)zc * 48000.0) / (2.0 * (double)n_cap) : 0.0;
+        uint8_t dry_dsp_avg = g_soc.usbd_hid_last_in[30];
+        uint8_t dry_dsp_pk  = g_soc.usbd_hid_last_in[31];
+
+        /* Now enable 4-stage Phaser (FN + T3) and hold T2 (pre-fader Varispeed Echo send) */
+        in.buttons = SP1_BTN_FN; sp1_board_apply_inputs(&g_soc, &in); run_ms(&g_soc, 60U);
+        in.buttons = SP1_BTN_FN | SP1_BTN_T3; sp1_board_apply_inputs(&g_soc, &in); run_ms(&g_soc, 100U);
+        in.buttons = SP1_BTN_FN; sp1_board_apply_inputs(&g_soc, &in); run_ms(&g_soc, 60U);
+        in.buttons = SP1_BTN_T2; sp1_board_apply_inputs(&g_soc, &in);
+        cap.frames = 0U; cap.sum_sq = 0.0; cap.peak = 0.0f; cap.nan_count = 0U;
+        run_ms(&g_soc, 800U);
+        double fx_rms = cap.frames ? sqrt(cap.sum_sq / (double)cap.frames) : 0.0;
+        uint8_t fx_dsp_avg = g_soc.usbd_hid_last_in[30];
+        uint8_t fx_dsp_pk  = g_soc.usbd_hid_last_in[31];
+        uint8_t hid_magic  = g_soc.usbd_hid_last_in[0];
+        in.buttons = 0U; sp1_board_apply_inputs(&g_soc, &in);
+
+        printf("  [M1 FAT32 MP3 44.1k->48k] dry_rms=%.4f (%.1f dBFS) pitch=%.1f Hz dsp_isr=%u%%/%u%% | LR4+Echo+Phaser: rms=%.4f (%.1f dBFS) dsp_isr=%u%%/%u%% (hid=0x%02X) nan=%zu halt=%u undef=%u\n",
+               dry_rms, dry_rms > 1e-9 ? 20.0 * log10(dry_rms) : -120.0,
+               est_hz, dry_dsp_avg, dry_dsp_pk,
+               fx_rms, fx_rms > 1e-9 ? 20.0 * log10(fx_rms) : -120.0,
+               fx_dsp_avg, fx_dsp_pk, hid_magic,
+               cap.nan_count, g_soc.cpu.halt_reason, g_soc.cpu.undef_count);
+
+        if (g_soc.cpu.halt_reason != CM4_HALT_NONE || g_soc.cpu.undef_count != 0U ||
+            cap.nan_count > 0U || dry_rms < 0.02 || fx_rms < 0.02 ||
+            est_hz < 970.0 || est_hz > 1030.0 ||
+            hid_magic != 0x51U || fx_dsp_avg > 45U || fx_dsp_pk > 75U) {
+            print_diag_log(&g_soc);
+            fprintf(stderr, "FAIL: M1 FAT32 MP3 + LR4/Echo/Phaser check failed (rms=%.4f hz=%.1f dsp=%u%%/%u%%)\n",
+                    dry_rms, est_hz, fx_dsp_avg, fx_dsp_pk);
+            fails++;
+        }
+        free(cap.pcm);
+        free(mp3_disk);
     }
 
     return fails;

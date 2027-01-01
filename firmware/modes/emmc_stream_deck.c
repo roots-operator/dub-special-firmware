@@ -126,6 +126,12 @@ void emmc_stream_deck_reset_ring(emmc_stream_deck_t *d) {
         for (uint8_t s = 0U; s < 4U; s++) {
             r1_flac_dec_reset(&d->codec_st.flac_dec[s]);
         }
+    } else if (d->active_codec == R1_CODEC_MP3) {
+        r1_mp3_dec_init(&d->arena.mp3.dec);
+        uint32_t sr = (d->song_idx < d->album.num_songs)
+                          ? d->album.songs[d->song_idx].sample_rate
+                          : 48000U;
+        r1_mp3_resamp_init(&d->arena.mp3.resamp, sr, d->r1_str[0].channels);
     } else {
         memset(&d->codec_st, 0, sizeof(d->codec_st));
     }
@@ -337,12 +343,23 @@ static inline uint8_t *deck_r1_flac_bs_buf(emmc_stream_deck_t *d, uint8_t s) {
                : d->arena.flac.p1.bs_buf;
 }
 
+static inline uint8_t *deck_r1_in_buf_ptr(emmc_stream_deck_t *d, uint8_t codec, uint8_t s) {
+    if (codec == R1_CODEC_FLAC) return deck_r1_flac_bs_buf(d, s);
+    if (codec == R1_CODEC_QOA)  return d->arena.qoa.in_buf[s];
+    if (codec == R1_CODEC_MP3)  return d->arena.mp3.in_buf;
+    return d->arena.r1_pcm.in_buf[s];
+}
+
 static void deck_r1_out_m1_ptrs(emmc_stream_deck_t *d,
                                 float **out_l, float **out_r, uint32_t *out_cap) {
     if (d->active_codec == R1_CODEC_QOA) {
         *out_l = d->arena.qoa.out.m1.l;
         *out_r = d->arena.qoa.out.m1.r;
         *out_cap = EMMC_PCM_OUT_QOA_M1_FRAMES;
+    } else if (d->active_codec == R1_CODEC_MP3) {
+        *out_l = d->arena.mp3.out_l;
+        *out_r = d->arena.mp3.out_r;
+        *out_cap = EMMC_PCM_OUT_MP3_M1_FRAMES;
     } else if (d->active_codec == R1_CODEC_FLAC) {
         if (d->active_stream_count == 4U) {
             *out_l = d->arena.flac.p4.out.m1.l;
@@ -440,6 +457,41 @@ static bool deck_r1_init_stream(emmc_stream_deck_t *d) {
             int32_t *p0 = (nstr == 4U) ? d->arena.flac.p4.pcm4[s][0] : d->arena.flac.p1.pcm1[0];
             int32_t *p1 = (nstr == 4U) ? d->arena.flac.p4.pcm4[s][1] : d->arena.flac.p1.pcm1[1];
             r1_flac_dec_init(&d->codec_st.flac_dec[s], &si, max_bs, 12U, p0, p1);
+        } else if (song->codec == R1_CODEC_MP3) {
+            if (nstr != 1U || d->stem_only_mode) return false;
+            size_t take = (st->total_bytes < R1_MP3_IN_RING_BYTES)
+                              ? st->total_bytes
+                              : R1_MP3_IN_RING_BYTES;
+            if (!deck_r1_read_bytes_s(d, 0U, 0U, d->arena.mp3.in_buf, take)) return false;
+            uint32_t id3_skip = r1_mp3_parse_id3v2(d->arena.mp3.in_buf, take, NULL, NULL);
+            r1_mp3_info_t mi;
+            bool ok = false;
+            if (id3_skip < (uint32_t)take) {
+                ok = r1_mp3_probe_audio(d->arena.mp3.in_buf + id3_skip,
+                                        take - id3_skip, id3_skip, st->total_bytes, &mi);
+            } else if (id3_skip < st->total_bytes) {
+                size_t take2 = ((st->total_bytes - id3_skip) < R1_MP3_IN_RING_BYTES)
+                                   ? (size_t)(st->total_bytes - id3_skip)
+                                   : R1_MP3_IN_RING_BYTES;
+                if (deck_r1_read_bytes_s(d, 0U, id3_skip, d->arena.mp3.in_buf, take2)) {
+                    ok = r1_mp3_probe_audio(d->arena.mp3.in_buf, take2,
+                                            id3_skip, st->total_bytes, &mi);
+                }
+            }
+            if (!ok || mi.channels == 0U || mi.channels > 2U || mi.sample_rate == 0U) {
+                return false;
+            }
+            st->audio_start = mi.audio_offset;
+            st->byte_pos = mi.audio_offset;
+            st->cons_pos = mi.audio_offset;
+            st->channels = mi.channels;
+            st->bps = 16U;
+            if (mi.total_frames > 0U) {
+                uint64_t out48 = ((uint64_t)mi.total_frames * 48000ULL) / (uint64_t)mi.sample_rate;
+                d->song_frames = (out48 > 0xFFFFFFFFULL) ? 0xFFFFFFFFUL : (uint32_t)out48;
+            }
+            r1_mp3_dec_init(&d->arena.mp3.dec);
+            r1_mp3_resamp_init(&d->arena.mp3.resamp, mi.sample_rate, mi.channels);
         } else {
             return false;
         }
@@ -574,11 +626,7 @@ static __attribute__((noinline)) void deck_r1_refill_one_stem(emmc_stream_deck_t
     emmc_r1_str_st_t *st = &d->r1_str[s];
     if (st->total_bytes <= st->audio_start) return;
     const uint16_t cap = 4096U;
-    uint8_t *buf = (codec == R1_CODEC_FLAC)
-                       ? deck_r1_flac_bs_buf(d, s)
-                       : ((codec == R1_CODEC_QOA)
-                              ? d->arena.qoa.in_buf[s]
-                              : d->arena.r1_pcm.in_buf[s]);
+    uint8_t *buf = deck_r1_in_buf_ptr(d, codec, s);
     for (;;) {
         if (st->byte_pos >= st->total_bytes) {
             st->byte_pos = st->audio_start;
@@ -590,7 +638,7 @@ static __attribute__((noinline)) void deck_r1_refill_one_stem(emmc_stream_deck_t
         uint16_t space = (uint16_t)(cap - used);
         uint32_t rem_file = st->total_bytes - st->byte_pos;
         if (active_play) {
-            if (codec == R1_CODEC_FLAC) {
+            if (codec == R1_CODEC_FLAC || codec == R1_CODEC_MP3) {
                 if (space < 512U && (uint32_t)space < rem_file) break;
             } else {
                 if (space < 2560U && used >= 1024U && (uint32_t)space < rem_file) break;
@@ -709,7 +757,7 @@ static void deck_r1_refill_in_bufs(emmc_stream_deck_t *d) {
             if (used >= cap) continue;
             uint16_t space = (uint16_t)(cap - used);
             uint32_t rem_file = st->total_bytes - bp;
-            bool need = (codec == R1_CODEC_FLAC)
+            bool need = (codec == R1_CODEC_FLAC || codec == R1_CODEC_MP3)
                             ? (space >= 512U || (uint32_t)space >= rem_file)
                             : (space >= 2560U || used < 1024U || (uint32_t)space >= rem_file);
             if (need && used < best_used) {
@@ -731,7 +779,7 @@ static void deck_r1_refill_in_bufs(emmc_stream_deck_t *d) {
                 if ((uint32_t)contig < take) take = contig;
                 if (rem_file < take) take = rem_file;
                 uint32_t nblks = take >> 9;
-                uint32_t max_blks = (codec == R1_CODEC_FLAC) ? 4U : 6U;
+                uint32_t max_blks = (codec == R1_CODEC_FLAC || codec == R1_CODEC_MP3) ? 4U : 6U;
                 if (nblks > max_blks) nblks = max_blks;
                 uint32_t phys_lba = 0U;
                 bool lba_ok = true;
@@ -743,11 +791,7 @@ static void deck_r1_refill_in_bufs(emmc_stream_deck_t *d) {
                 } else {
                     phys_lba = song->stream_lba512[s] + (bp >> 9);
                 }
-                uint8_t *buf = (codec == R1_CODEC_FLAC)
-                                   ? deck_r1_flac_bs_buf(d, s)
-                                   : ((codec == R1_CODEC_QOA)
-                                          ? d->arena.qoa.in_buf[s]
-                                          : d->arena.r1_pcm.in_buf[s]);
+                uint8_t *buf = deck_r1_in_buf_ptr(d, codec, s);
                 if (lba_ok && nblks > 0U &&
                     hal_emmc_poll_read_start(phys_lba, (uint8_t)nblks, buf + widx)) {
                     st->byte_pos = bp;
@@ -835,6 +879,11 @@ static bool deck_r1_prep_consume_s(emmc_stream_deck_t *d,
         st->cons_pos = st->audio_start;
         if (d->active_codec == R1_CODEC_FLAC) {
             r1_flac_dec_reset(&d->codec_st.flac_dec[s]);
+        } else if (d->active_codec == R1_CODEC_MP3) {
+            r1_mp3_dec_init(&d->arena.mp3.dec);
+            r1_mp3_resamp_init(&d->arena.mp3.resamp, d->arena.mp3.resamp.src_rate, st->channels);
+            st->pcm_pos = 0U;
+            st->pcm_len = 0U;
         } else if (d->active_codec == R1_CODEC_QOA) {
             st->qoa_frame_rem = 0U;
             st->qoa_slice_pos = 0U;
@@ -1238,6 +1287,96 @@ static __attribute__((noinline)) bool deck_r1_read_flac_s(emmc_stream_deck_t *d,
     return false;
 }
 
+static __attribute__((noinline)) bool deck_r1_read_mp3_s(emmc_stream_deck_t *d, uint8_t s,
+                                                         float *out_l, float *out_r, size_t n) {
+    emmc_r1_str_st_t *st = &d->r1_str[s];
+    size_t pos = 0U;
+    uint8_t skip_budget = 4U;
+
+    while (pos < n) {
+        if (st->pcm_pos < st->pcm_len) {
+            size_t got = r1_mp3_resamp_process(&d->arena.mp3.resamp,
+                                               d->arena.mp3.frame_pcm,
+                                               st->pcm_len,
+                                               &st->pcm_pos,
+                                               out_l + pos,
+                                               out_r + pos,
+                                               n - pos);
+            pos += got;
+            if (pos >= n) return false;
+            if (st->pcm_pos < st->pcm_len) continue;
+        }
+
+        if (hal_audio_needs_fill()) {
+            (void)hal_audio_service();
+        }
+        bsp_wdt_feed();
+
+        uint16_t avail_file = 0U;
+        if (!deck_r1_prep_consume_s(d, s, 2048U, &avail_file)) {
+            return true;
+        }
+        uint16_t take_in = (avail_file > R1_MP3_WRAP_BYTES) ? R1_MP3_WRAP_BYTES : avail_file;
+        uint16_t ridx = (uint16_t)(st->read_off & (R1_MP3_IN_RING_BYTES - 1U));
+        uint16_t contig = (uint16_t)(R1_MP3_IN_RING_BYTES - ridx);
+        const uint8_t *src = d->arena.mp3.in_buf + ridx;
+        if (take_in > contig) {
+            memcpy(d->arena.mp3.wrap_buf, d->arena.mp3.in_buf + ridx, contig);
+            memcpy(d->arena.mp3.wrap_buf + contig, d->arena.mp3.in_buf, take_in - contig);
+            src = d->arena.mp3.wrap_buf;
+        }
+
+        r1_mp3_frame_out_t fo;
+        bool decoded = r1_mp3_decode_frame(&d->arena.mp3.dec, src, take_in,
+                                           d->arena.mp3.frame_pcm, &fo);
+        if (decoded && fo.bytes_consumed > 0U && fo.bytes_consumed <= take_in) {
+            __DSB();
+            st->read_off = (uint16_t)(st->read_off + fo.bytes_consumed);
+            st->cons_pos += fo.bytes_consumed;
+            st->pcm_pos = 0U;
+            st->pcm_len = fo.samples_per_ch;
+            if (fo.sample_rate > 0U &&
+                (fo.sample_rate != d->arena.mp3.resamp.src_rate ||
+                 fo.channels != d->arena.mp3.resamp.channels)) {
+                r1_mp3_resamp_init(&d->arena.mp3.resamp, fo.sample_rate, fo.channels);
+            }
+            continue;
+        }
+
+        /* Non-audio / corrupt / trailing ID3v1 frame handling (bounded so WDT never stalls) */
+        uint32_t file_rem = st->total_bytes - st->cons_pos;
+        if (fo.bytes_consumed > 0U && fo.bytes_consumed <= take_in) {
+            __DSB();
+            st->read_off = (uint16_t)(st->read_off + fo.bytes_consumed);
+            st->cons_pos += fo.bytes_consumed;
+        } else if ((uint32_t)avail_file == file_rem && st->cons_pos > st->audio_start) {
+            /* Trailing ID3v1 tag or partial frame at EOF: advance to EOF and loop cleanly */
+            __DSB();
+            st->read_off = (uint16_t)(st->read_off + avail_file);
+            st->cons_pos += avail_file;
+            continue;
+        } else if (avail_file > 0U) {
+            uint16_t skip = (avail_file > 64U) ? 64U : avail_file;
+            __DSB();
+            st->read_off = (uint16_t)(st->read_off + skip);
+            st->cons_pos += skip;
+        } else {
+            return true;
+        }
+
+        if (skip_budget == 0U) {
+            /* Graceful silence instead of blocking audio or starving WDT */
+            for (; pos < n; pos++) {
+                out_l[pos] = 0.0f;
+                out_r[pos] = 0.0f;
+            }
+            return false;
+        }
+        skip_budget--;
+    }
+    return false;
+}
+
 static __attribute__((noinline)) bool deck_r1_read_stream(emmc_stream_deck_t *d, uint8_t s,
                                                           float *out_l, float *out_r, size_t n) {
     switch (d->active_codec) {
@@ -1245,6 +1384,7 @@ static __attribute__((noinline)) bool deck_r1_read_stream(emmc_stream_deck_t *d,
         case R1_CODEC_IMA:  return deck_r1_read_ima_s(d, s, out_l, out_r, n);
         case R1_CODEC_QOA:  return deck_r1_read_qoa_s(d, s, out_l, out_r, n);
         case R1_CODEC_FLAC: return deck_r1_read_flac_s(d, s, out_l, out_r, n);
+        case R1_CODEC_MP3:  return deck_r1_read_mp3_s(d, s, out_l, out_r, n);
         default:            return true;
     }
 }
@@ -1411,6 +1551,11 @@ static bool deck_r1_stream_ready_s(emmc_stream_deck_t *d, uint8_t s, size_t chun
         st->cons_pos = st->audio_start;
         if (d->active_codec == R1_CODEC_FLAC) {
             r1_flac_dec_reset(&d->codec_st.flac_dec[s]);
+        } else if (d->active_codec == R1_CODEC_MP3) {
+            r1_mp3_dec_init(&d->arena.mp3.dec);
+            r1_mp3_resamp_init(&d->arena.mp3.resamp, d->arena.mp3.resamp.src_rate, st->channels);
+            st->pcm_pos = 0U;
+            st->pcm_len = 0U;
         } else if (d->active_codec == R1_CODEC_IMA) {
             st->pcm_pos = 0U;
             st->pcm_len = 0U;
@@ -1434,6 +1579,12 @@ static bool deck_r1_stream_ready_s(emmc_stream_deck_t *d, uint8_t s, size_t chun
             return true;
         }
         return ((size_t)avail >= 3200U || (uint32_t)avail >= file_rem) && avail > 0U;
+    }
+    if (d->active_codec == R1_CODEC_MP3) {
+        if (st->pcm_pos < st->pcm_len) {
+            return true;
+        }
+        return ((size_t)avail >= 2048U || (uint32_t)avail >= file_rem) && avail > 0U;
     }
     return false;
 }

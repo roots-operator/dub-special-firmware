@@ -21,6 +21,7 @@
 #include "emmc_stock_reader.h"
 #include "r1_codec_flac.h"
 #include "r1_codec_ima.h"
+#include "r1_codec_mp3.h"
 #include "r1_codec_qoa.h"
 #include "r1_codec_wav.h"
 #include <stdbool.h>
@@ -44,6 +45,7 @@ extern "C" {
 #define EMMC_PCM_OUT_FLAC4_M1_FRAMES 2048U
 #define EMMC_PCM_OUT_FLAC4_M2_FRAMES 1024U
 #define EMMC_PCM_OUT_FLAC1_M1_FRAMES 1024U
+#define EMMC_PCM_OUT_MP3_M1_FRAMES   2048U
 
 typedef struct {
     uint32_t lba512;
@@ -117,6 +119,15 @@ typedef union {
         } p1;
     } flac;
     struct {
+        r1_mp3_dec_t    dec;                                            /* 22,976 B (mp3dec_t + scratch) */
+        uint8_t         in_buf[R1_MP3_IN_RING_BYTES] __attribute__((aligned(4))); /* 4,096 B */
+        uint8_t         wrap_buf[R1_MP3_WRAP_BYTES]  __attribute__((aligned(4))); /* 2,880 B */
+        int16_t         frame_pcm[R1_MP3_MAX_FRAME_PCM];                /* 4,608 B */
+        float           out_l[EMMC_PCM_OUT_MP3_M1_FRAMES];              /* 8,192 B */
+        float           out_r[EMMC_PCM_OUT_MP3_M1_FRAMES];              /* 8,192 B */
+        r1_mp3_resamp_t resamp;                                         /* ~64 B */
+    } mp3;
+    struct {
         uint8_t                codec_reserved[EMMC_FAT32_EXT_ARENA_OFFSET];
         emmc_fat32_ext_table_t ext;
     } fat32;
@@ -128,6 +139,8 @@ _Static_assert(sizeof(((emmc_deck_arena_t *)0)->qoa) <= EMMC_FAT32_EXT_ARENA_OFF
                "qoa arena must not overlap fat32.ext");
 _Static_assert(sizeof(((emmc_deck_arena_t *)0)->flac) <= EMMC_FAT32_EXT_ARENA_OFFSET,
                "flac arena must not overlap fat32.ext");
+_Static_assert(sizeof(((emmc_deck_arena_t *)0)->mp3) <= EMMC_FAT32_EXT_ARENA_OFFSET,
+               "mp3 arena must not overlap fat32.ext");
 _Static_assert(sizeof(emmc_deck_arena_t) == 65536U,
                "emmc_deck_arena_t must remain exactly 65,536 bytes (0 B growth)");
 
@@ -204,6 +217,10 @@ static inline uint32_t emmc_stream_deck_elapsed_frames(const emmc_stream_deck_t 
 
 static inline uint32_t emmc_stream_deck_elapsed_seconds(const emmc_stream_deck_t *d) {
     if (!d || d->song_idx >= d->album.num_songs) return 0U;
+    /* MP3 is resampled to 48 kHz output frames; played_frames tracks 48 kHz I2S frames */
+    if (d->album.songs[d->song_idx].codec == R1_CODEC_MP3) {
+        return d->played_frames / 48000U;
+    }
     uint32_t sr = d->album.songs[d->song_idx].sample_rate;
     if (sr == 0U) sr = 48000U;
     return d->played_frames / sr;

@@ -170,7 +170,7 @@ emu-wasm: $(EMU_WASM_OBJS)
 	$(WASM_LD) --no-entry --export-dynamic --gc-sections -O3 --initial-memory=4194304 --max-memory=8388608 $(EMU_WASM_OBJS) -o $(BUILD_EMU)/sp1-emu.wasm
 	@ls -lh $(BUILD_EMU)/sp1-emu.wasm
 
-test-emu: $(EMU_CORE) $(EMU_DIR)/sp1_emu_cli.c $(EMU_DIR)/cm4_core.h $(EMU_DIR)/nrf52840_soc.h $(EMU_DIR)/sp1_board.h
+test-emu: $(EMU_CORE) $(EMU_DIR)/sp1_emu_cli.c $(EMU_DIR)/cm4_core.h $(EMU_DIR)/nrf52840_soc.h $(EMU_DIR)/sp1_board.h $(EMU_DIR)/demo_mp3_44k1.h
 	@mkdir -p $(BUILD_HOST)
 	$(HOST_CC) -std=c11 -O3 -Wall -Wextra -Werror $(EMU_CORE) $(EMU_DIR)/sp1_emu_cli.c -lm -o $(BUILD_HOST)/sp1_emu_cli
 	./$(BUILD_HOST)/sp1_emu_cli $(BIN) $(BUILD_HOST)/emu_m1_siren.wav

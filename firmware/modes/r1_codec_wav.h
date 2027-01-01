@@ -21,7 +21,8 @@ typedef enum {
     R1_CODEC_IMA   = 2,
     R1_CODEC_QOA   = 3,
     R1_CODEC_FLAC  = 4,
-    R1_CODEC_SP1F  = 5
+    R1_CODEC_SP1F  = 5,
+    R1_CODEC_MP3   = 6
 } r1_codec_id_t;
 
 typedef struct {
