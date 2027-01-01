@@ -1,10 +1,11 @@
 /*
- * dub+special SP-1 3.5mm TRS Type-A MIDI TX HAL
+ * dub+special SP-1 3.5mm TRS Type-A MIDI TX HAL (right 3.5mm MIDI/PO-sync jack)
  * - UARTE1 TX-only @ 31,250 baud on P0.20 (Tip) + P0.23 GPIO_ACTIVE_LOW Ring PNP
+ *   (separate connector wired directly to MCU; center headphone jack is CS42L42-only)
  * - Two-tier priority TX ring: Tier 0 real-time (0xF8/0xFA/0xFB/0xFC) strictly
  *   preempts Tier 1 channel voice/CCs
- * - TIMER2 1 us/tick byte pacing (320 us / byte)
- * - Calls hal_audio_set_hp_midi_guard(enabled) whenever enabled/disabled
+ * - EVENTS_ENDTX byte pacing with TIMER2 1 us/tick safety timeout fallback
+ * - Operates independently of CS42L42 headphones (simultaneous HP + TRS MIDI)
  *
  * SPDX-License-Identifier: MIT
  */

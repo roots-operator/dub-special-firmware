@@ -487,7 +487,6 @@ static void app_enter_transfer_mode(void) {
     hal_cybt_a2dp_power_off();
     hal_audio_stop();
     hal_trs_midi_set_enabled(false);
-    hal_charger_set_high_current(false);
     if (!hal_emmc_is_ready()) {
         (void)hal_emmc_init();
     }
@@ -667,9 +666,9 @@ int main(void) {
         hal_audio_start();
         hal_diag_log("M4 ready");
     } else {
-        /* Mode 3: initialize TWIM0/CS42L42 so TRS MIDI guard mutes/Hi-Zs headphone driver */
-        (void)hal_audio_init(NULL, NULL);
-        hal_audio_set_volume(0U);
+        /* Mode 3 (UI M4): pure MIDI controller — leave 3.072 MHz osc, CS42L42, and TAS2505
+         * in hardware reset (bsp_early_init default) to save battery power. Right 3.5mm TRS
+         * MIDI jack (P0.20/P0.23) is wired separately from CS42L42 per timknapen/SP-1-dev. */
         bool boot_override = (s_boot_choice == SP1_BOOT_MODE3_UNIT_A ||
                               s_boot_choice == SP1_BOOT_MODE3_UNIT_B);
         mode3_init(&s_mode.m3, boot_override, init_unit);

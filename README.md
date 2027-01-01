@@ -33,7 +33,7 @@ Power-on chords are sampled **only at boot** so button combos such as `•• + 
 | `••` *(3 s wake / default)* | **Mode 1 — 4-Way Preamp** | Auto-switching local eMMC `0 dB` master ↔ `48 kHz` playback-only UAC1 USB Audio In (`PID 0x5352`, `10.14` FB + WebHID, zero capture mic-hijack) → mono-low (`< 500 Hz`) / stereo-high `LR4` isolator (`38–250 / 250–500 / 500–3k / 3–20k Hz`), pre-fader Echo sends, Dub Siren, Syndrum, 4-stage Phaser |
 | `•• + T1` *(or `T1`)* | **Mode 2 — 4-Track Stem Deck** | 4-stem eMMC playback (`CMD18` async `SPIM3` + `64 KB` 8-slot ring) supporting FAT32 `/stems/<TrackName>/` + `/tracks/`, read-only `SP1F` v1–v3, `R1TX`, and stock `ALBUM_PRESENT`, direct stem faders, unified Mode 1 FX/synth surface, composite `48 kHz` / 16-bit UAC1 Recording Out (`ISOIN 0x88`) + USB-MIDI (`24-PPQN` clock) + WebHID (`PID 0x5353`) |
 | `•• + T2` *(or `T2`)* | **Mode 3 — FX & Synths** | Dub Siren, Syndrum, and 24 kHz Lickshot bank + Varispeed Echo & 6-stage stereo Phaser + bidirectional Adaptive UAC1 Audio IN+OUT (`ISOSPLIT=0x0080`) + WebHID (`PID 0x5354`) |
-| `•• + T3` *(or `T3`)* | **Mode 4 — MIDI Unit 1** | Class-compliant USB-MIDI 1.0 (`PID 0x5350`, Ch 1) + simultaneous 3.5 mm TRS Type-A MIDI Out (`CS42L42` HP guard engaged) |
+| `•• + T3` *(or `T3`)* | **Mode 4 — MIDI Unit 1** | Class-compliant USB-MIDI 1.0 (`PID 0x5350`, Ch 1) + simultaneous right 3.5 mm TRS Type-A MIDI Out |
 | `•• + T4` *(NOT `T1+T4`)* | **Mode 4 — MIDI Unit 2** | Second simultaneous MIDI unit (`PID 0x5351`, Ch 2) for dual-controller setups |
 
 ---

@@ -19,7 +19,7 @@ All firmware, BSP, HAL, and DSP components in `firmware/` are clean-room C11 imp
 - **License:** MIT License (scoped to custom controller firmware & utilities)
 - **Usage:** Referenced for community findings on:
   - Preserving the native `0x00000000..0x0001FFFF` `T1 + T4` USB bootloader region (`0x00020000` app origin)
-  - 3.5mm TRS Type-A MIDI TX electrical path (`P0.20` Tip UART TX + `P0.23` active-LOW Ring PNP current source) and the critical safety requirement to mute and power-down/Hi-Z the `CS42L42` headphone output via I2C while TRS MIDI is active
+  - Right 3.5mm TRS Type-A MIDI TX electrical path (`P0.20` Tip UART TX + `P0.23` active-LOW Ring PNP current source on the dedicated right MIDI/PO-sync jack, separate from the center `CS42L42` headphone jack per `timknapen/SP-1-dev`)
   - `SP-1` MIDI controller workflow conventions (multi-bank layouts, fader pickup, `••` chord navigation)
   - Keeping `P1.10` (`BTN_COM`) HIGH continuously and avoiding SAADC offset calibration at init (`controls.c`, `buttons.c`)
 - **Compliance:** Clean-room implementation in `firmware/hal/hal_trs_midi.c` and `firmware/hal/hal_audio.c` with zero copied source files; MIT attribution documented here.

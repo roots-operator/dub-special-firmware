@@ -55,12 +55,13 @@
 #define SP1_PIN_VBAT_ADC        SP1_PIN(0, 28)  /* AIN4 */
 #define SP1_PIN_BTN_FN          SP1_PIN(0, 27)  /* Active-LOW, pull-up, SYSTEM_OFF wake */
 
-/* 3.5mm TRS Type-A MIDI Out (shared jack, requires CS42L42 HP guard!) */
+/* Right 3.5mm TRS Type-A MIDI / PO Sync Jack (separate from center CS42L42 HP jack;
+ * wired directly to nRF52840 per timknapen/SP-1-dev & feldd-sp1-firmware) */
 #define SP1_PIN_TRS_MIDI_TX     SP1_PIN(0, 20)  /* Tip TX (31250 baud UARTE1) */
 #define SP1_PIN_TRS_MIDI_RING   SP1_PIN(0, 23)  /* Ring PNP current source (active-LOW) */
 
-/* Battery Charger (TI BQ24232) */
-#define SP1_PIN_CHG_ISET        SP1_PIN(1, 0)
+/* Battery Charger (TI BQ24232 — hardware-configured for 500 mA max USB draw per SP-1-dev) */
+#define SP1_PIN_CHG_ISET        SP1_PIN(1, 0)   /* BQ24232 ISET pin via divider (SP-1-dev: current monitor; NOT EN1/EN2) */
 #define SP1_PIN_CHG_NCE         SP1_PIN(0, 21)  /* Active-LOW charge enable */
 #define SP1_PIN_CHG_NCHG        SP1_PIN(0, 22)  /* Open-drain active-LOW charging status */
 #define SP1_PIN_CHG_NPGOOD      SP1_PIN(0, 24)  /* Open-drain active-LOW USB power good */

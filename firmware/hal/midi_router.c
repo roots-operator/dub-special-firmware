@@ -57,7 +57,7 @@ const midi_sink_t *midi_router_usb_sink(void) {
 }
 
 /* =========================================================================
- * Built-in 3.5mm TRS Type-A Sink (triggers CS42L42 HP guard!)
+ * Built-in Right 3.5mm TRS Type-A MIDI Out Sink (P0.20 Tip / P0.23 Ring PNP)
  * ========================================================================= */
 static bool trs_sink_send_msg(const uint8_t *msg, size_t len, void *ctx) {
     (void)ctx;

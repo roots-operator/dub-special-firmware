@@ -383,7 +383,7 @@ void mode3_init(mode3_midi_controller_t *m, bool boot_override, hal_usbd_unit_t 
 
     fader_pickup_init(&m->pickup, FADER_PICKUP_DEFAULT_THRESH);
 
-    /* Mode 3 enables both USB-MIDI 1.0 and TRS Type-A MIDI Out (engaging CS42L42 HP guard!) */
+    /* Mode 3 (UI M4) enables both USB-MIDI 1.0 and right 3.5mm TRS Type-A MIDI Out */
     midi_router_set_sink_enabled("usb_midi1", true);
     midi_router_set_sink_enabled("trs_midi", true);
     midi_router_set_rx_callback(mode3_rx_trampoline, m);

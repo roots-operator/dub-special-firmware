@@ -2,7 +2,7 @@
  * dub+special SP-1 Pluggable MIDI Router
  * Routes outgoing MIDI & 24-PPQN clock to pluggable midi_sink_t backends:
  * - usb_midi1_sink (USB-MIDI 1.0)
- * - trs_midi_sink  (3.5mm TRS Type-A w/ CS42L42 HP guard)
+ * - trs_midi_sink  (right 3.5mm TRS Type-A MIDI/PO-sync jack)
  * - Optional clean-room CYBT-353027-02 UART0 WICED-HCI 0xF0 BLE-MIDI hook
  *   (#ifdef CONFIG_DUBSPECIAL_CYBT_BLE_MIDI, compiled OFF by default; zero blobs)
  *

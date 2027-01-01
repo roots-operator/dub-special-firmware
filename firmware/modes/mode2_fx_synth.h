@@ -17,7 +17,7 @@
  *   T4 (hold) + Vol+/Vol-  -> Echo Wet Return
  * •• + Play resets everything to clean defaults while keeping physical fader positions.
  * UAC1 48 kHz stereo USB Audio In mixes seamlessly in the background whenever streaming.
- * TRS Type-A MIDI defaults OFF (CS42L42 headphone safe).
+ * Right 3.5mm TRS Type-A MIDI Out defaults OFF (toggle with •• + Vol+).
  *
  * Copyright (c) 2026 dub+special contributors — MIT
  */

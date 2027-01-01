@@ -482,11 +482,11 @@ static void test_mode1_emmc_gating_clock_and_trs_guard(void) {
     step_buttons(&bl, 0U, 30U, 10U, &ev);
     mode1_handle_controls(m1, &ev, stem_up, bsp_millis());
 
-    /* ••+Vol+ on FX page enables TRS Type-A clock + CS42L42 HP guard */
+    /* ••+Vol+ on FX page enables right 3.5mm TRS Type-A clock independently of center HP */
     step_buttons(&bl, SP1_BTN_FN | SP1_BTN_VOL_UP, 40U, 10U, &ev);
     mode1_handle_controls(m1, &ev, stem_up, bsp_millis());
     ASSERT_TRUE(m1->trs_enabled && hal_trs_midi_is_enabled(), "FX page ••+Vol+ enables TRS MIDI");
-    ASSERT_TRUE(hal_audio_is_hp_midi_guarded(), "CS42L42 HP muted/Hi-Z when TRS enabled");
+    ASSERT_TRUE(!hal_audio_is_hp_midi_guarded(), "CS42L42 center HP stays active alongside right TRS MIDI");
     ASSERT_TRUE(!bsp_gpio_read(SP1_PIN_TRS_MIDI_RING), "P0.23 Ring PNP active LOW when TRS enabled");
     step_buttons(&bl, 0U, 400U, 20U, &ev);
     mode1_handle_controls(m1, &ev, stem_up, bsp_millis());
@@ -1026,7 +1026,7 @@ static void test_mode3_midi_dual_units_feedback_and_trs_preemption(void) {
     mode3_midi_controller_t m3a;
     mode3_init(&m3a, true, HAL_USBD_UNIT_A);
     ASSERT_TRUE(hal_trs_midi_is_enabled(), "Mode 3 enables TRS Type-A MIDI Out");
-    ASSERT_TRUE(hal_audio_is_hp_midi_guarded(), "Mode 3 guards CS42L42 HP driver");
+    ASSERT_TRUE(!hal_audio_is_hp_midi_guarded(), "Mode 3 TRS MIDI does not force CS42L42 HP guard");
     ASSERT_TRUE(!bsp_gpio_read(SP1_PIN_TRS_MIDI_RING), "Mode 3 activates P0.23 Ring PNP");
 
     hal_usbd_identity_t id_a;

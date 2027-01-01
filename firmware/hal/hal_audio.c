@@ -515,10 +515,11 @@ static void apply_output_routing(void) {
     if (!s_twim0_initialized) {
         return;
     }
-    /* Mute HP DAC when either TRS MIDI guard OR BT Audio OUT is active.
+    /* Mute HP DAC when either the software TRS MIDI HP-mute hook OR BT Audio OUT is active.
      * Stock CS42L42 HP_CTL values: 0x0D = muted, 0x01 = unmuted.
-     * Only power down HP amp (Hi-Z, PWR_CTL1=0x9E) for TRS MIDI guard; always keep
-     * CS42L42 ASP_DAI / I2S master clocks running so CYBT gets 48 kHz stereo audio. */
+     * Note: CS42L42 drives only the center headphone jack (the right MIDI/PO-sync jack is
+     * separate on the SP-1 PCB per SP-1-dev). Always keep CS42L42 ASP_DAI / I2S master
+     * clocks running so CYBT still receives 48 kHz stereo audio. */
     (void)hal_audio_service();
     if (s_hp_midi_guard || s_bt_out_mute) {
         cs42_write_reg16(0x2001U, 0x0DU); /* Mute HP */

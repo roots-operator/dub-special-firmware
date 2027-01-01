@@ -40,9 +40,12 @@ uint8_t hal_charger_mv_to_percent(uint16_t vbat_mv) {
 void hal_charger_init(void) {
     bsp_gpio_cfg_input(SP1_PIN_CHG_NCHG, GPIO_PIN_CNF_PULL_Pullup);
     bsp_gpio_cfg_input(SP1_PIN_CHG_NPGOOD, GPIO_PIN_CNF_PULL_Pullup);
-    /* nCE is active-LOW; ISET HIGH selects 500 mA USB current limit */
+    /* nCE (P0.21) is active-LOW charge enable.
+     * Per timknapen/SP-1-dev (Battery-Charger), SP-1 hardware fixes BQ24232 max USB draw at
+     * 500 mA and wires P1.00 (PIN_BQ_ISET) to BQ24232 ISET via a voltage divider as a current
+     * monitor (not EN1/EN2). Keep P1.00 as a Hi-Z input with no pull so we never back-drive ISET. */
     bsp_gpio_cfg_output(SP1_PIN_CHG_NCE, !s_charge_enabled);
-    bsp_gpio_cfg_output(SP1_PIN_CHG_ISET, s_iset_high);
+    bsp_gpio_cfg_input(SP1_PIN_CHG_ISET, GPIO_PIN_CNF_PULL_Disabled);
 }
 
 void hal_charger_load_policy_nvs(void) {
@@ -86,18 +89,15 @@ void hal_charger_set_enabled(bool enable) {
 }
 
 void hal_charger_set_high_current(bool high_current) {
-    if (high_current != s_iset_high) {
-        s_iset_high = high_current;
-        bsp_gpio_write(SP1_PIN_CHG_ISET, high_current);
-    }
+    /* No-op on P1.00 (BQ24232 ISET is a current-monitoring divider pin per SP-1-dev;
+     * USB input current limit is hardware-fixed at 500 mA max). Keep P1.00 Hi-Z. */
+    (void)high_current;
 }
 
 void hal_charger_service(uint16_t vbat_mv, bool usb_active) {
-    s_auto_100ma = usb_active;
-
-    /* Throttle to 100 mA while USB audio/MIDI is active or in Battery Care / Quiet Pause */
-    const bool want_high = (!usb_active) && (s_policy == HAL_CHARGE_POLICY_FULL);
-    hal_charger_set_high_current(want_high);
+    (void)usb_active;
+    s_iset_high = true;   /* SP-1 hardware fixed max 500 mA USB configuration per SP-1-dev */
+    s_auto_100ma = false; /* P1.00 is not EN1/EN2 and never switches hardware USB current limit */
 
     bool want_enable = true;
     if (s_policy == HAL_CHARGE_POLICY_CARE_80) {

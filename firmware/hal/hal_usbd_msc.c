@@ -2193,8 +2193,8 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
         NRF_I2S->ENABLE = 0UL;
     }
 
-    /* Match bMaxPower = 50 (100 mA) on hardware BQ24232 input limit */
-    hal_charger_set_high_current(false);
+    /* USB descriptor reports bMaxPower = 50 (100 mA) for iOS/iPadOS adapter compatibility;
+     * P1.00 (BQ24232 ISET) stays Hi-Z per SP-1-dev. */
     bsp_ladder_power(true);
 
     if (!hal_emmc_is_ready()) {

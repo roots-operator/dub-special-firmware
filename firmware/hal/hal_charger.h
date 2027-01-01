@@ -25,8 +25,8 @@ typedef struct {
     bool                power_good;     /* USB VBUS valid */
     bool                charging;       /* BQ24232 actively charging */
     bool                charge_enabled;
-    bool                iset_high;      /* 500 mA USB mode when true, 100 mA when false */
-    bool                auto_100ma;     /* True when active USB audio/MIDI throttles ISET */
+    bool                iset_high;      /* Always true (SP-1 PCB fixes BQ24232 max USB draw at 500 mA; P1.00 kept Hi-Z) */
+    bool                auto_100ma;     /* Always false (P1.00 is BQ24232 ISET divider pin per SP-1-dev, not EN1/EN2) */
     hal_charge_policy_t policy;
 } hal_charger_status_t;
 

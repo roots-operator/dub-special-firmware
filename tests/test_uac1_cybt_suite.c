@@ -1607,23 +1607,23 @@ static void test_hal_charger_battery_care(void) {
     hal_host_sim_reset();
     hal_charger_status_t st;
 
-    /* Default FULL: 500 mA idle, auto 100 mA when USB active, charge enabled */
+    /* Default FULL: charge enabled, P1.00 kept Hi-Z (PCB fixed 500 mA USB max per SP-1-dev) */
     hal_charger_load_policy_nvs();
     ASSERT_TRUE(hal_charger_get_policy() == HAL_CHARGE_POLICY_FULL, "Default policy is FULL");
     hal_charger_service(3900U, false);
     hal_charger_read_status(&st);
     ASSERT_TRUE(st.iset_high && !st.auto_100ma && st.charge_enabled,
-                "FULL idle selects 500 mA & charging enabled");
+                "FULL idle keeps charging enabled & P1.00 Hi-Z (fixed 500 mA PCB)");
     hal_charger_service(3900U, true);
     hal_charger_read_status(&st);
-    ASSERT_TRUE(!st.iset_high && st.auto_100ma && st.charge_enabled,
-                "FULL with active USB throttles ISET to 100 mA");
+    ASSERT_TRUE(st.iset_high && !st.auto_100ma && st.charge_enabled,
+                "FULL with active USB does not back-drive P1.00 ISET");
 
-    /* CARE_80: pause >= 4000 mV, hysteresis at 3950 mV, resume <= 3880 mV, ISET=100 mA */
+    /* CARE_80: pause >= 4000 mV, hysteresis at 3950 mV, resume <= 3880 mV */
     ASSERT_TRUE(hal_charger_set_policy(HAL_CHARGE_POLICY_CARE_80, true), "Set CARE_80 w/ NVS");
     hal_charger_service(4000U, false);
     hal_charger_read_status(&st);
-    ASSERT_TRUE(!st.iset_high && !st.charge_enabled, "CARE_80 pauses >= 4000 mV & 100 mA");
+    ASSERT_TRUE(!st.charge_enabled, "CARE_80 pauses >= 4000 mV via nCE");
     hal_charger_service(3950U, false);
     hal_charger_read_status(&st);
     ASSERT_TRUE(!st.charge_enabled, "CARE_80 hysteresis stays paused at 3950 mV");
@@ -1635,7 +1635,7 @@ static void test_hal_charger_battery_care(void) {
     ASSERT_TRUE(hal_charger_set_policy(HAL_CHARGE_POLICY_QUIET_PAUSE, true), "Set QUIET_PAUSE w/ NVS");
     hal_charger_service(3800U, true);
     hal_charger_read_status(&st);
-    ASSERT_TRUE(!st.charge_enabled && !st.iset_high, "QUIET_PAUSE pauses at 3800 mV");
+    ASSERT_TRUE(!st.charge_enabled, "QUIET_PAUSE pauses at 3800 mV via nCE");
     hal_charger_service(3450U, true);
     hal_charger_read_status(&st);
     ASSERT_TRUE(!st.charge_enabled, "QUIET_PAUSE stays paused at 3450 mV");
@@ -1659,8 +1659,8 @@ static void test_hal_charger_battery_care(void) {
                 (pf & SP1_PWR_FLAG_PGOOD) &&
                 (pf & SP1_PWR_FLAG_CHARGING) &&
                 (pf & SP1_PWR_FLAG_CHG_EN) &&
-                !(pf & SP1_PWR_FLAG_ISET_HIGH) &&
-                (pf & SP1_PWR_FLAG_AUTO_100MA),
+                (pf & SP1_PWR_FLAG_ISET_HIGH) &&
+                !(pf & SP1_PWR_FLAG_AUTO_100MA),
                 "hal_charger_pack_power_flags matches SP1_PWR_FLAG_* layout");
     ASSERT_TRUE(!hal_charger_set_policy((hal_charge_policy_t)9U, false),
                 "Invalid charge policy rejected");

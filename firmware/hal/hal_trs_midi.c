@@ -5,7 +5,6 @@
  */
 
 #include "hal_trs_midi.h"
-#include "hal_audio.h"
 #include "../bsp/bsp_sp1.h"
 
 #define TRS_RT_RING_SIZE    32U
@@ -181,9 +180,8 @@ void hal_trs_midi_init(void) {
 
 void hal_trs_midi_set_enabled(bool enable) {
     if (enable) {
-        /* Guard CS42L42 headphone driver BEFORE disabling IRQs or enabling Ring PNP */
-        hal_audio_set_hp_midi_guard(true);
-
+        /* Right 3.5mm MIDI/PO-sync jack (P0.20 Tip / P0.23 Ring PNP) is electrically
+         * separate from the center CS42L42 headphone jack per timknapen/SP-1-dev. */
         uint32_t primask = __get_PRIMASK();
         __disable_irq();
         s_enabled = true;
@@ -206,9 +204,6 @@ void hal_trs_midi_set_enabled(bool enable) {
         s_voice_ring.head = s_voice_ring.tail = 0U;
         bsp_gpio_write(SP1_PIN_TRS_MIDI_RING, true); /* Active-LOW -> OFF */
         __set_PRIMASK(primask);
-
-        /* Unguard CS42L42 headphone driver AFTER disabling Ring PNP and outside IRQ lock */
-        hal_audio_set_hp_midi_guard(false);
     }
 }
 
@@ -297,12 +292,10 @@ void hal_trs_midi_init(void) {
 void hal_trs_midi_set_enabled(bool enable) {
     s_enabled = enable;
     if (enable) {
-        hal_audio_set_hp_midi_guard(true);
         bsp_gpio_write(SP1_PIN_TRS_MIDI_RING, false);
     } else {
         s_host_pacing_rem_us = 0U;
         bsp_gpio_write(SP1_PIN_TRS_MIDI_RING, true);
-        hal_audio_set_hp_midi_guard(false);
     }
 }
 

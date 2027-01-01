@@ -3,7 +3,7 @@
  * - TWIM0 (P1.11 SCL, P1.07 SDA) -> CS42L42 (0x48, RST P0.15) & TAS2505 (0x18, RST P0.09)
  * - 3.072 MHz Oscillator (OSC_EN P0.13)
  * - I2S 48 kHz stereo DMA (SCK P0.12, LRCK P0.11 master from CS42L42, SDOUT P1.09)
- * - Explicit TRS-MIDI / Headphone electrical guard: hal_audio_set_hp_midi_guard(bool)
+ * - Optional software HP mute hook: hal_audio_set_hp_midi_guard(bool)
  *
  * SPDX-License-Identifier: MIT
  */
@@ -39,10 +39,11 @@ void hal_audio_set_speaker_enabled(bool enable);
 void hal_audio_poll_jack(void);
 bool hal_audio_is_hp_plugged(void);
 
-/* CRITICAL ELECTRICAL GUARD:
- * Because the 3.5mm jack is shared between CS42L42 headphone out and
- * TRS Type-A MIDI TX (P0.20 Tip / P0.23 Ring PNP), enabling TRS MIDI MUST
- * mute & power-down/Hi-Z the CS42L42 headphone driver via I2C. */
+/* Software headphone output mute/power-down hook (legacy guard):
+ * Per timknapen/SP-1-dev, CS42L42 is wired ONLY to the center 3.5mm headphone
+ * jack, while the right 3.5mm MIDI/PO-sync jack (P0.20 Tip / P0.23 Ring PNP)
+ * is a separate connector wired directly to the MCU. Calling this mutes and
+ * powers down the CS42L42 headphone driver via I2C while keeping I2S clocks alive. */
 void hal_audio_set_hp_midi_guard(bool trs_midi_active);
 bool hal_audio_is_hp_midi_guarded(void);
 

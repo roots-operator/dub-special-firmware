@@ -266,7 +266,7 @@ void mode2_init(mode2_fx_synth_t *m, sp1_dsp_rack_t *dsp) {
 
     mode2_load_clean_defaults(m);
 
-    /* TRS MIDI OFF by default in audio Mode 2 so CS42L42 HP stays enabled */
+    /* Right 3.5mm TRS Type-A MIDI Out defaults OFF in Mode 2 (toggle with •• + Vol+) */
     mode2_set_trs_enabled(m, false);
 
     mode2_apply_fx_params(m);
