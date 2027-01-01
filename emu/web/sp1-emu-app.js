@@ -74,6 +74,7 @@
   window.__sp1EmuDebug = dbg;
 
   // Theme
+  let stage = null;
   const btnTheme = $('btnTheme');
   function applyTheme(theme, persist) {
     document.documentElement.setAttribute('data-theme', theme);
@@ -83,6 +84,9 @@
     btnTheme.textContent = '◐';
     btnTheme.setAttribute('aria-pressed', String(theme === 'dark'));
     btnTheme.title = theme === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme';
+    if (typeof stage !== 'undefined' && stage && typeof stage.setStageTheme === 'function') {
+      stage.setStageTheme(theme);
+    }
   }
   applyTheme(document.documentElement.getAttribute('data-theme') || 'light', false);
   btnTheme.addEventListener('click', () => {
@@ -629,7 +633,7 @@
     top: [0.22, 1.12, 15.8],
     bottom: [0.18, -1.24, 15.8]
   };
-  const stage = E.createSP1Stage($('stageContainer'), $('calloutSvg'), {
+  stage = E.createSP1Stage($('stageContainer'), $('calloutSvg'), {
     initialYaw: 0.34,
     initialPitch: 0.08,
     initialDist: 23.5,
@@ -645,6 +649,12 @@
     onRockerDown: (dir) => { ptrMask |= (dir === 'fwd' ? BTN.FWD : BTN.RWD); pushButtons(); },
     onRockerUp: (dir) => { ptrMask &= ~(dir === 'fwd' ? BTN.FWD : BTN.RWD); pushButtons(); }
   });
+  if (typeof stage.setStageTheme === 'function') {
+    stage.setStageTheme(document.documentElement.getAttribute('data-theme') || 'light');
+    new MutationObserver(() => {
+      stage.setStageTheme(document.documentElement.getAttribute('data-theme') || 'light');
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+  }
   for (let i = 0; i < 4; i++) {
     stage.setFader(i, faders[i], false);
     const rng = $('fr' + i);
