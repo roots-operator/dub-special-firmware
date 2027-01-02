@@ -45,6 +45,10 @@ SECTIONS
 
     .text : ALIGN(4)
     {
+        . = ALIGN(32);
+        __sp1_dsp_hot_start = .;
+        *(.text.sp1_dsp_hot*)
+        __sp1_dsp_hot_end = .;
         *(.text*)
         *(.rodata*)
 

@@ -26,22 +26,6 @@ static inline float wheel_up_decode_ulaw_byte(uint8_t u_val) {
     return (float)t * (1.0f / 32768.0f);
 }
 
-static inline uint8_t wheel_up_encode_ulaw(float x) {
-    float clamped = dsp_clampf(x, -0.9999f, 0.9999f);
-    int32_t pcm = (int32_t)(clamped * 32767.0f);
-    uint8_t sign = 0U;
-    if (pcm < 0) {
-        pcm = -pcm;
-        sign = 0x80U;
-    }
-    if (pcm > 32635) pcm = 32635;
-    pcm += WHEEL_UP_ULAW_BIAS;
-    /* pcm is strictly in [132 .. 32767]: MSB is in bits 7..14 -> exp = 24 - clz(pcm) in [0..7] */
-    uint32_t exp = (uint32_t)(24 - __builtin_clz((uint32_t)pcm));
-    uint32_t mantissa = (uint32_t)(pcm >> (exp + 3U)) & 0x0FU;
-    return (uint8_t)~(sign | (exp << 4) | mantissa);
-}
-
 void wheel_up_init(wheel_up_t *w, float sample_rate_hz) {
     (void)sample_rate_hz;
     if (!w) return;
@@ -79,7 +63,7 @@ void wheel_up_cancel(wheel_up_t *w) {
     w->unmute_fade = 0.0f;
 }
 
-__attribute__((noinline)) void wheel_up_capture_block(wheel_up_t *w,
+__attribute__((noinline)) SP1_DSP_HOT void wheel_up_capture_block(wheel_up_t *w,
                                                       const float *in_l,
                                                       const float *in_r,
                                                       size_t n) {
@@ -157,7 +141,7 @@ __attribute__((noinline)) bool wheel_up_process_block(wheel_up_t *w,
         return false;
     }
 
-    /* WHEEL_UP_SPINBACK (0..96,000 samples = 2.00 s @ 48 kHz) */
+    /* WHEEL_UP_SPINBACK (0..96,000 samples = 2.00 s @ 48 kHz; 24 kHz core + 2:1 linear upsample) */
     uint32_t ps = w->phase_sample;
     float vel = w->vel;
     float rpos = w->read_pos;
@@ -168,27 +152,33 @@ __attribute__((noinline)) bool wheel_up_process_block(wheel_up_t *w,
     uint32_t lfsr = w->lfsr;
     const bool has_aud = w->has_audio;
     const float fmask = (float)WHEEL_UP_RING_SIZE;
+    float prev_dry = (ps == 0U) ? 0.0f : out_mono[0]; /* refreshed below via hp/lp? Track locally */
+    (void)prev_dry;
+    float last_dry = w->cap_acc; /* Reuse idle cap_acc during spin-back for exact 24->48k continuity */
+    if (ps == 0U) last_dry = 0.0f;
 
-    for (size_t i = 0U; i < n; i++) {
+    size_t i = 0U;
+    while (i < n) {
         if (ps >= WHEEL_UP_SPINBACK_SAMPLES) {
             out_mono[i] = 0.0f;
             echo_send_mono[i] = 0.0f;
+            i++;
             continue;
         }
 
         float env = 1.0f;
         if (ps < WHEEL_UP_BRAKE_END) {
             /* Quick finger-grab brake: +1.0x -> -1.5x over 0.12 s */
-            vel += (-2.5f / (float)WHEEL_UP_BRAKE_END);
+            vel += (-5.0f / (float)WHEEL_UP_BRAKE_END);
         } else if (ps < WHEEL_UP_THROW_END) {
             /* Hard reverse throw peaking near -5.5x */
-            vel += (-5.5f - vel) * 0.00024f;
+            vel += (-5.5f - vel) * 0.00048f;
         } else if (ps < WHEEL_UP_FADE_START) {
             /* Exponential platter spin-down toward -0.6x */
-            vel += (-0.6f - vel) * 0.000055f;
+            vel += (-0.6f - vel) * 0.00011f;
         } else {
             /* Click-free fade-out 1.85..2.00 s while easing toward stop */
-            vel += (0.0f - vel) * 0.00035f;
+            vel += (0.0f - vel) * 0.00070f;
             env = (float)(WHEEL_UP_SPINBACK_SAMPLES - ps) * (1.0f / (float)WHEEL_UP_FADE_LEN);
             if (env < 0.0f) env = 0.0f;
         }
@@ -202,7 +192,8 @@ __attribute__((noinline)) bool wheel_up_process_block(wheel_up_t *w,
 
         float y;
         if (has_aud) {
-            rpos += vel * 0.25f;
+            /* 12 kHz ring -> 24 kHz step is 0.5x per core sample */
+            rpos += vel * 0.5f;
             if (rpos < 0.0f) rpos += fmask;
             else if (rpos >= fmask) rpos -= fmask;
 
@@ -214,30 +205,40 @@ __attribute__((noinline)) bool wheel_up_process_block(wheel_up_t *w,
             float raw = s0 + (s1 - s0) * frac;
 
             /* Subtle resonant vinyl/stylus texture */
-            lp += (raw - lp) * (0.28f + 0.30f * speed_norm);
+            lp += (raw - lp) * (0.42f + 0.36f * speed_norm);
             float high = raw - lp;
-            hp += (high - hp) * 0.22f;
+            hp += (high - hp) * 0.34f;
             y = raw * 0.92f + hp * 0.24f + noise * (0.018f * speed_norm);
         } else {
             /* Cold-boot fallback: synthesized vinyl pull-up / stylus whoosh sweep */
             float freq_hz = 160.0f + 520.0f * speed_norm;
-            sp += freq_hz * (1.0f / 48000.0f);
+            sp += freq_hz * (1.0f / 24000.0f);
             if (sp >= 1.0f) sp -= 1.0f;
             float tone = fast_sin_turns(sp) * 0.28f + fast_sin_turns(sp * 2.0f) * 0.10f;
-            lp += (noise - lp) * (0.06f + 0.34f * speed_norm);
-            hp += (lp - hp) * 0.035f;
+            lp += (noise - lp) * (0.12f + 0.45f * speed_norm);
+            hp += (lp - hp) * 0.07f;
             float whoosh = (lp - hp) * (0.75f + 0.55f * speed_norm);
             y = (tone + whoosh) * (0.35f + 0.65f * speed_norm);
         }
 
-        const float dry_out = fast_softclip_cubic(y * env);
-        out_mono[i] = dry_out;
-        echo_send_mono[i] = dry_out * WHEEL_UP_ECHO_SEND_GAIN;
+        const float dry_cur = fast_softclip_cubic(y * env);
+        const float dry_mid = 0.5f * (last_dry + dry_cur);
+        out_mono[i] = dry_mid;
+        echo_send_mono[i] = dry_mid * WHEEL_UP_ECHO_SEND_GAIN;
+        if (i + 1U < n) {
+            out_mono[i + 1U] = dry_cur;
+            echo_send_mono[i + 1U] = dry_cur * WHEEL_UP_ECHO_SEND_GAIN;
+            i += 2U;
+        } else {
+            i++;
+        }
+        last_dry = dry_cur;
 
-        cacc += fabsf(vel) * (1.0f / 680.0f);
-        ps++;
+        cacc += fabsf(vel) * (1.0f / 340.0f);
+        ps += 2U;
     }
 
+    w->cap_acc = (ps >= WHEEL_UP_SPINBACK_SAMPLES) ? 0.0f : last_dry;
     w->phase_sample = ps;
     w->vel = vel;
     w->read_pos = rpos;

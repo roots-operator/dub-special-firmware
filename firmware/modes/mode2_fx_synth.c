@@ -11,6 +11,7 @@
  */
 
 #include "mode2_fx_synth.h"
+#include "mode_scratch.h"
 #include "../bsp/bsp_sp1.h"
 #include "../hal/hal_audio.h"
 #include "../hal/hal_diag.h"
@@ -607,14 +608,19 @@ void mode2_handle_controls(mode2_fx_synth_t *m,
     }
 }
 
-/* File-scope scratch buffers (keeps stack tiny; reuses phs_out_l/r with zero new RAM) */
-static float s_m2_sir_dry[MODE2_BLOCK_SCRATCH];
-static float s_m2_syn_dry[MODE2_BLOCK_SCRATCH];
-static float s_m2_pad_dry[MODE2_BLOCK_SCRATCH], s_m2_pad_echo[MODE2_BLOCK_SCRATCH];
-static float s_m2_usb_l[MODE2_BLOCK_SCRATCH], s_m2_usb_r[MODE2_BLOCK_SCRATCH];
-static float s_m2_echo_in_l[MODE2_BLOCK_SCRATCH], s_m2_echo_in_r[MODE2_BLOCK_SCRATCH];
-static float s_m2_echo_out_l[MODE2_BLOCK_SCRATCH], s_m2_echo_out_r[MODE2_BLOCK_SCRATCH];
-static float s_m2_phs_out_l[MODE2_BLOCK_SCRATCH], s_m2_phs_out_r[MODE2_BLOCK_SCRATCH];
+/* Shared mode scratch union (saves SRAM across mutually exclusive modes) */
+#define s_m2_sir_dry    (g_sp1_mode_scratch.m2.sir_dry)
+#define s_m2_syn_dry    (g_sp1_mode_scratch.m2.syn_dry)
+#define s_m2_pad_dry    (g_sp1_mode_scratch.m2.pad_dry)
+#define s_m2_pad_echo   (g_sp1_mode_scratch.m2.pad_echo)
+#define s_m2_usb_l      (g_sp1_mode_scratch.m2.usb_l)
+#define s_m2_usb_r      (g_sp1_mode_scratch.m2.usb_r)
+#define s_m2_echo_in_l  (g_sp1_mode_scratch.m2.echo_in_l)
+#define s_m2_echo_in_r  (g_sp1_mode_scratch.m2.echo_in_r)
+#define s_m2_echo_out_l (g_sp1_mode_scratch.m2.echo_out_l)
+#define s_m2_echo_out_r (g_sp1_mode_scratch.m2.echo_out_r)
+#define s_m2_phs_out_l  (g_sp1_mode_scratch.m2.phs_out_l)
+#define s_m2_phs_out_r  (g_sp1_mode_scratch.m2.phs_out_r)
 
 bool mode2_is_silent(const mode2_fx_synth_t *m) {
     if (!m || !m->dsp) return true;
@@ -779,31 +785,6 @@ static __attribute__((noinline)) void mode2_mix_echo_in(mode2_fx_synth_t *m,
     }
 }
 
-static __attribute__((noinline)) void mode2_mix_phaser_limit(mode2_fx_synth_t *m,
-                                                             float pwet,
-                                                             float *out_l,
-                                                             float *out_r,
-                                                             size_t n) {
-    float cur_p = m->cur_pwet;
-    tpt_fx2_process_block(&m->dsp->fx2, out_l, out_r, s_m2_phs_out_l, s_m2_phs_out_r, n);
-    if (fabsf(cur_p - pwet) < 1e-5f) {
-        cur_p = pwet;
-        const float dry_w = 1.0f - cur_p;
-        for (size_t i = 0U; i < n; i++) {
-            out_l[i] = dsp_master_limit(out_l[i] * dry_w + s_m2_phs_out_l[i] * cur_p);
-            out_r[i] = dsp_master_limit(out_r[i] * dry_w + s_m2_phs_out_r[i] * cur_p);
-        }
-    } else {
-        for (size_t i = 0U; i < n; i++) {
-            cur_p += (pwet - cur_p) * 0.008f;
-            const float dry_w = 1.0f - cur_p;
-            out_l[i] = dsp_master_limit(out_l[i] * dry_w + s_m2_phs_out_l[i] * cur_p);
-            out_r[i] = dsp_master_limit(out_r[i] * dry_w + s_m2_phs_out_r[i] * cur_p);
-        }
-    }
-    m->cur_pwet = cur_p;
-}
-
 static __attribute__((noinline)) void mode2_apply_limit_pair(float *out_l, float *out_r, size_t n) {
     for (size_t i = 0U; i < n; i++) {
         out_l[i] = dsp_master_limit(out_l[i]);
@@ -858,7 +839,7 @@ static __attribute__((noinline)) void mode2_sum_master(mode2_fx_synth_t *m,
     m->cur_ewet = cur_e;
 
     if (phs_active) {
-        mode2_mix_phaser_limit(m, pwet, out_l, out_r, n);
+        tpt_fx2_process_blend_limit(&m->dsp->fx2, out_l, out_r, &m->cur_pwet, pwet, n);
     } else {
         m->cur_pwet = pwet;
         mode2_apply_limit_pair(out_l, out_r, n);
@@ -964,6 +945,7 @@ void mode2_process_block(mode2_fx_synth_t *m,
         return;
     }
 
+    sp1_mode_scratch_acquire(SP1_MODE_SCRATCH_TAG_M2);
     const bool uac_on    = hal_usbd_uac1_is_fading();
     bool usb_has_audio   = false;
     bool uac_pre_read    = false;
@@ -1006,6 +988,7 @@ void mode2_process_block(mode2_fx_synth_t *m,
     if (!usb_has_audio && !siren_on && !synare_on && !pads_on && !echo_tail && !phs_tail) {
         mode2_zero_fbuf(out_l, frames);
         mode2_zero_fbuf(out_r, frames);
+        sp1_mode_scratch_release(SP1_MODE_SCRATCH_TAG_M2);
         return;
     }
 
@@ -1032,6 +1015,7 @@ void mode2_process_block(mode2_fx_synth_t *m,
                             out_l + offset, out_r + offset, n);
         offset += n;
     }
+    sp1_mode_scratch_release(SP1_MODE_SCRATCH_TAG_M2);
 }
 
 void mode2_fill_led_view(const mode2_fx_synth_t *m,

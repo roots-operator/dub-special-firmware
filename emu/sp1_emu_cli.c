@@ -876,9 +876,55 @@ static int cm4_simd_regression_test(void) {
                 g_soc.cpu.r[3], g_soc.cpu.apsr, g_soc.cpu.halt_reason, g_soc.cpu.undef_count);
         fails++;
     }
-    printf("  [CM4 SIMD Regression] QADD/QDADD/QSUB/QDSUB/SSUB16/QSUB16/SEL/GE: %s\n",
+
+    /* SMLAWB / SMLAWT / SMULWB / SMULWT (positive, negative, and Q saturation) */
+    nrf_init(&g_soc);
+    g_soc.cpu.on_undef = on_undef_log;
+    wr_le32(&g_soc.flash[0U], 0x20040000U);
+    wr_le32(&g_soc.flash[4U], 0x00000101U);
+    put_t2(g_soc.flash, 0x100U, 0xFB31U, 0xF002U); /* SMULWB r0, r1, r2 */
+    put_t2(g_soc.flash, 0x104U, 0xFB31U, 0xF312U); /* SMULWT r3, r1, r2 */
+    put_t2(g_soc.flash, 0x108U, 0xFB31U, 0x4502U); /* SMLAWB r5, r1, r2, r4 */
+    put_t2(g_soc.flash, 0x10CU, 0xFB31U, 0x6712U); /* SMLAWT r7, r1, r2, r6 */
+    nrf_reset(&g_soc, 0U, 0U);
+    g_soc.cpu.r[1] = 0x00040000U; /* 262144 */
+    g_soc.cpu.r[2] = 0xC0004000U; /* top = -16384, bot = +16384 */
+    g_soc.cpu.r[4] = 1000U;
+    g_soc.cpu.r[6] = 0x80000000U; /* force negative saturation with negative prod */
+    cm4_step(&g_soc.cpu); /* SMULWB: (262144 * 16384) >> 16 = 65536 */
+    cm4_step(&g_soc.cpu); /* SMULWT: (262144 * -16384) >> 16 = -65536 */
+    cm4_step(&g_soc.cpu); /* SMLAWB: 65536 + 1000 = 66536 */
+    cm4_step(&g_soc.cpu); /* SMLAWT: -65536 + INT32_MIN -> wraps, sets Q */
+    if (g_soc.cpu.r[0] != 65536U || (int32_t)g_soc.cpu.r[3] != -65536 ||
+        g_soc.cpu.r[5] != 66536U || (g_soc.cpu.apsr & k_apsr_q) == 0U ||
+        g_soc.cpu.undef_count != 0U) {
+        fprintf(stderr, "FAIL: SMLAW* r0=%u r3=%d r5=%u apsr=0x%08X undef=%u\n",
+                g_soc.cpu.r[0], (int32_t)g_soc.cpu.r[3], g_soc.cpu.r[5],
+                g_soc.cpu.apsr, g_soc.cpu.undef_count);
+        fails++;
+    }
+    printf("  [CM4 SIMD Regression] QADD/QDADD/QSUB/QDSUB/SSUB16/QSUB16/SEL/GE/SMLAW*: %s\n",
            fails == 0 ? "PASS" : "FAIL");
     return fails;
+}
+
+static uint32_t count_i2s_replay_underruns(const int16_t *pcm, size_t frames) {
+    uint32_t nblk = (uint32_t)(frames / 128U);
+    uint32_t und = 0U;
+    for (uint32_t b = 2U; b < nblk; b++) {
+        const int16_t *cur = &pcm[(size_t)b * 256U];
+        const int16_t *prev2 = &pcm[(size_t)(b - 2U) * 256U];
+        int32_t pk = 0;
+        for (size_t i = 0U; i < 256U; i++) {
+            int32_t v = cur[i];
+            if (v < 0) v = -v;
+            if (v > pk) pk = v;
+        }
+        if (pk > 64 && memcmp(cur, prev2, 256U * sizeof(int16_t)) == 0) {
+            und++;
+        }
+    }
+    return und;
 }
 
 static int run_dub_special_suite(const char *bin_path, const char *wav_out) {
@@ -1364,6 +1410,7 @@ static int run_dub_special_suite(const char *bin_path, const char *wav_out) {
         double dry_rms = cap.frames ? sqrt(cap.sum_sq / (double)cap.frames) : 0.0;
         size_t zc = 0U;
         size_t n_cap = cap.frames < cap.cap ? cap.frames : cap.cap;
+        uint32_t dry_replay_und = count_i2s_replay_underruns(cap.pcm, n_cap);
         for (size_t i = 1U; i < n_cap; i++) {
             int16_t prev = cap.pcm[(i - 1U) * 2U];
             int16_t cur  = cap.pcm[i * 2U];
@@ -1381,25 +1428,28 @@ static int run_dub_special_suite(const char *bin_path, const char *wav_out) {
         cap.frames = 0U; cap.sum_sq = 0.0; cap.peak = 0.0f; cap.nan_count = 0U;
         run_ms(&g_soc, 800U);
         double fx_rms = cap.frames ? sqrt(cap.sum_sq / (double)cap.frames) : 0.0;
+        size_t fx_cap = cap.frames < cap.cap ? cap.frames : cap.cap;
+        uint32_t fx_replay_und = count_i2s_replay_underruns(cap.pcm, fx_cap);
+        uint32_t replay_und = dry_replay_und + fx_replay_und;
         uint8_t fx_dsp_avg = g_soc.usbd_hid_last_in[30];
         uint8_t fx_dsp_pk  = g_soc.usbd_hid_last_in[31];
         uint8_t hid_magic  = g_soc.usbd_hid_last_in[0];
         in.buttons = 0U; sp1_board_apply_inputs(&g_soc, &in);
 
-        printf("  [M1 FAT32 MP3 44.1k->48k] dry_rms=%.4f (%.1f dBFS) pitch=%.1f Hz dsp_isr=%u%%/%u%% | LR4+Echo+Phaser: rms=%.4f (%.1f dBFS) dsp_isr=%u%%/%u%% (hid=0x%02X) nan=%zu halt=%u undef=%u\n",
+        printf("  [M1 FAT32 MP3 44.1k->48k] dry_rms=%.4f (%.1f dBFS) pitch=%.1f Hz dsp_isr=%u%%/%u%% | LR4+Echo+Phaser: rms=%.4f (%.1f dBFS) dsp_isr=%u%%/%u%% replay_und=%u (hid=0x%02X) nan=%zu halt=%u undef=%u\n",
                dry_rms, dry_rms > 1e-9 ? 20.0 * log10(dry_rms) : -120.0,
                est_hz, dry_dsp_avg, dry_dsp_pk,
                fx_rms, fx_rms > 1e-9 ? 20.0 * log10(fx_rms) : -120.0,
-               fx_dsp_avg, fx_dsp_pk, hid_magic,
+               fx_dsp_avg, fx_dsp_pk, replay_und, hid_magic,
                cap.nan_count, g_soc.cpu.halt_reason, g_soc.cpu.undef_count);
 
         if (g_soc.cpu.halt_reason != CM4_HALT_NONE || g_soc.cpu.undef_count != 0U ||
             cap.nan_count > 0U || dry_rms < 0.02 || fx_rms < 0.02 ||
-            est_hz < 970.0 || est_hz > 1030.0 ||
+            est_hz < 980.0 || est_hz > 1020.0 || replay_und != 0U ||
             hid_magic != 0x51U || fx_dsp_avg > 45U || fx_dsp_pk > 75U) {
             print_diag_log(&g_soc);
-            fprintf(stderr, "FAIL: M1 FAT32 MP3 + LR4/Echo/Phaser check failed (rms=%.4f hz=%.1f dsp=%u%%/%u%%)\n",
-                    dry_rms, est_hz, fx_dsp_avg, fx_dsp_pk);
+            fprintf(stderr, "FAIL: M1 FAT32 MP3 + LR4/Echo/Phaser check failed (rms=%.4f hz=%.1f replay_und=%u dsp=%u%%/%u%%)\n",
+                    dry_rms, est_hz, replay_und, fx_dsp_avg, fx_dsp_pk);
             fails++;
         }
         free(cap.pcm);

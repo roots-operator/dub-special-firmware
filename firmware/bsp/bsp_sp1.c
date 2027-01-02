@@ -12,8 +12,21 @@ static volatile uint32_t s_millis = 0;
 
 #ifndef DUBSPECIAL_HOST_TEST
 
+static volatile uint32_t s_rtc_last_cnt = 0U;
+static volatile uint32_t s_rtc_frac = 0U;
+static volatile bool s_use_systick = false;
+
 void SysTick_Handler(void) {
-    s_millis++;
+    if (s_use_systick) {
+        s_millis++;
+    }
+}
+
+void RTC1_IRQHandler(void) {
+    if (NRF_RTC1->EVENTS_TICK != 0UL) {
+        NRF_RTC1->EVENTS_TICK = 0UL;
+        (void)NRF_RTC1->EVENTS_TICK;
+    }
 }
 
 void bsp_gpio_cfg_output(uint32_t pin, bool initial_high) {
@@ -134,24 +147,64 @@ void bsp_early_init(void) {
         for (uint32_t g = 200000UL; NRF_CLOCK->EVENTS_HFCLKSTARTED == 0UL && g > 0UL; g--) {}
     }
 
-    /* 5. Ensure LFCLK is running WITHOUT calling TASKS_LFCLKSTOP (WDT locks LFCLK ON!) */
-    if ((NRF_CLOCK->LFCLKSTAT & (1UL << 16)) == 0UL) {
-        NRF_CLOCK->LFCLKSRC = CLOCK_LFCLKSRC_SRC_RC;
-        NRF_CLOCK->EVENTS_LFCLKSTARTED = 0UL;
-        NRF_CLOCK->TASKS_LFCLKSTART = 1UL;
-        for (uint32_t g = 200000UL; NRF_CLOCK->EVENTS_LFCLKSTARTED == 0UL && g > 0UL; g--) {}
-    }
-
-    /* 6. Enable DWT CYCCNT for microsecond delays */
+    /* 5. Enable DWT CYCCNT early for deterministic microsecond delays */
     CoreDebug->DEMCR |= (1UL << 24); /* TRCENA */
     DWT->CYCCNT = 0UL;
     DWT->CTRL |= 1UL;
 
-    /* 7. Configure SysTick for 1 ms tick @ 64 MHz and enable global IRQs */
-    SysTick->LOAD = (64000000UL / 1000UL) - 1UL;
+    /* 6. Explicitly request system LFCLK (RC) if LFCLKRUN==0 even when WDT already
+     *    forced private LFRC on (LFCLKSTAT bit 16 can read 1 while LFCLKRUN==0,
+     *    leaving RTC1 unclocked per nRF52840 PS 6.36.1). Never call TASKS_LFCLKSTOP. */
+    if ((NRF_CLOCK->LFCLKRUN & 1UL) == 0UL) {
+        NRF_CLOCK->LFCLKSRC = CLOCK_LFCLKSRC_SRC_RC;
+        NRF_CLOCK->EVENTS_LFCLKSTARTED = 0UL;
+        NRF_CLOCK->TASKS_LFCLKSTART = 1UL;
+        for (uint32_t w = 0U; w < 100U && NRF_CLOCK->EVENTS_LFCLKSTARTED == 0UL; w++) {
+            bsp_delay_us(100U);
+        }
+    }
+
+    /* 7. Disable SysTick and drive bsp_millis() from LFCLK-backed RTC1 @ 1,024 Hz
+     *    (PRESCALER = 31 -> 32,768 / 32 = 1,024 Hz; keeps running during __WFI()).
+     *    nRF52840 PS 6.22.4 / 6.22.8: STOP and CLEAR require up to 46 us to sync
+     *    into the 32.768 kHz LFCLK domain; wait > 3 LFCLK ticks after each. */
+    SysTick->CTRL = 0UL;
     SysTick->VAL  = 0UL;
-    SysTick->CTRL = (1UL << 2) | (1UL << 1) | (1UL << 0); /* CLKSOURCE | TICKINT | ENABLE */
+    NRF_RTC1->TASKS_STOP = 1UL;
+    bsp_delay_us(100U);
+    NRF_RTC1->TASKS_CLEAR = 1UL;
+    bsp_delay_us(100U);
+    NRF_RTC1->PRESCALER = 31UL;
+    NRF_RTC1->EVENTS_TICK = 0UL;
+    (void)NRF_RTC1->EVENTS_TICK;
+    NRF_RTC1->EVTENCLR = 0xFFFFFFFFUL;
+    NRF_RTC1->EVTENSET = 1UL;
+    NRF_RTC1->INTENCLR = 0xFFFFFFFFUL;
+    NRF_RTC1->INTENSET = 1UL; /* TICK interrupt wakes __WFI() every ~0.976 ms */
+    s_rtc_last_cnt = 0U;
+    s_rtc_frac = 0U;
+    s_millis = 0U;
+    s_use_systick = false;
+    NVIC_ClearPendingIRQ(RTC1_IRQn);
+    NVIC_SetPriority(RTC1_IRQn, 7U);
+    NVIC_EnableIRQ(RTC1_IRQn);
+    NRF_RTC1->TASKS_START = 1UL;
+    bsp_delay_us(100U);
     __enable_irq();
+
+    /* Boot self-verify: confirm RTC1 COUNTER advances within 6 ms, else fall back to SysTick */
+    for (uint32_t w = 0U; w < 60U && (NRF_RTC1->COUNTER & 0x00FFFFFFUL) == 0UL; w++) {
+        bsp_delay_us(100U);
+    }
+    if ((NRF_RTC1->COUNTER & 0x00FFFFFFUL) == 0UL) {
+        s_use_systick = true;
+        NVIC_DisableIRQ(RTC1_IRQn);
+        SysTick->LOAD = (64000000UL / 1000UL) - 1UL;
+        SysTick->VAL  = 0UL;
+        SysTick->CTRL = 7UL;
+        hal_diag_log_kv("RTC1 fb", (NRF_CLOCK->LFCLKSTAT & 0xFFFF0003UL) |
+                                   ((NRF_CLOCK->LFCLKRUN & 1UL) << 8));
+    }
 
     /* 8. Safe hardware pin defaults */
     /* P1.10 (LADDER_PWR) MUST use H0H1 high-drive (~10 mA) so pressing low-R rungs
@@ -196,6 +249,9 @@ void bsp_system_off(void) {
     NRF_UARTE0->ENABLE = 0UL;
     NRF_UARTE1->ENABLE = 0UL;
     NRF_SPIM3->ENABLE = 0UL;
+    NRF_RTC1->INTENCLR = 0xFFFFFFFFUL;
+    NRF_RTC1->TASKS_STOP = 1UL;
+    NVIC_DisableIRQ(RTC1_IRQn);
 
     /* Stop PWM2/PWM3 and park all 8 LED pins LOW (GPIO state persists in SYSTEM_OFF) */
     bsp_stop_pwm(NRF_PWM2);
@@ -277,7 +333,39 @@ void bsp_delay_ms(uint32_t ms) {
 }
 
 uint32_t bsp_millis(void) {
-    return s_millis;
+    if (s_use_systick) {
+        return s_millis;
+    }
+    const uint32_t cnt = NRF_RTC1->COUNTER & 0x00FFFFFFUL;
+    uint32_t prim = 0U;
+    if (__get_IPSR() == 0U) {
+        prim = __get_PRIMASK();
+        __disable_irq();
+    }
+    const uint32_t last = s_rtc_last_cnt;
+    const uint32_t frac = s_rtc_frac;
+    const uint32_t ms   = s_millis;
+    const uint32_t delta = (cnt - last) & 0x00FFFFFFUL;
+    uint32_t out_ms = ms;
+    if (delta != 0U) {
+        const uint32_t total = delta * 125U + frac;
+        const uint32_t ms_add = total >> 7; /* exact 1000 / 1024 = 125 / 128 conversion */
+        out_ms = ms + ms_add;
+        if (__get_IPSR() == 0U) {
+            /* Main thread only: atomic advance with zero drift & no ISR torn read */
+            s_rtc_last_cnt = cnt;
+            s_rtc_frac = total & 127U;
+            s_millis = out_ms;
+        }
+    }
+    if (__get_IPSR() == 0U) {
+        __set_PRIMASK(prim);
+    }
+    return out_ms;
+}
+
+bool bsp_rtc_is_active(void) {
+    return !s_use_systick;
 }
 
 #if defined(__arm__)
@@ -417,6 +505,10 @@ void bsp_delay_ms(uint32_t ms) {
 
 uint32_t bsp_millis(void) {
     return s_millis;
+}
+
+bool bsp_rtc_is_active(void) {
+    return true;
 }
 
 void bsp_host_advance_millis(uint32_t delta_ms) {

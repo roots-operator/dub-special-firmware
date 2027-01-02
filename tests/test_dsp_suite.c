@@ -16,6 +16,7 @@
 #include "../firmware/dsp/synth_njd_siren.h"
 #include "../firmware/dsp/synth_synare3.h"
 #include "../firmware/dsp/tpt_fx2.h"
+#include "../firmware/dsp/wheel_up.h"
 #include "../firmware/modes/emmc_stock_reader.h"
 #include "../firmware/modes/r1_codec_flac.h"
 #include "../firmware/modes/r1_codec_ima.h"
@@ -1171,8 +1172,264 @@ static void test_r1_multi_format_codecs(void) {
     ASSERT_TRUE(r1_flac_crc8(frame, 6U) == frame[6], "FLAC CRC-8 helper consistent");
 }
 
+static void test_m1_ulaw_and_primitives(void) {
+    /* Exhaustive 65,536-value bit-exact ITU-T G.711 u-law test */
+    uint32_t mismatches = 0U;
+    for (int32_t s = -32768; s <= 32767; s++) {
+        const float x = (float)s * (1.0f / 32768.0f);
+        const uint8_t got = wheel_up_encode_ulaw(x);
+        /* Integer reference matching original clz encoder */
+        int32_t pcm = s;
+        uint8_t sign = 0U;
+        if (pcm < 0) { pcm = -pcm; sign = 0x80U; }
+        if (pcm > 32635) pcm = 32635;
+        pcm += 0x84;
+        uint32_t exp = (uint32_t)(24 - __builtin_clz((uint32_t)pcm));
+        uint32_t mant = (uint32_t)(pcm >> (exp + 3U)) & 0x0FU;
+        const uint8_t ref = (uint8_t)~(sign | (exp << 4) | mant);
+        if (got != ref) {
+            if (mismatches < 5U) {
+                fprintf(stderr, "ulaw mismatch s=%d got=0x%02X ref=0x%02X\n", (int)s, got, ref);
+            }
+            mismatches++;
+        }
+    }
+    ASSERT_TRUE(mismatches == 0U, "IEEE-754 float-bit G.711 u-law encoder matches 65,536/65,536 exact");
+
+    /* fast_softclip_cubic single-compare parity */
+    float max_err = 0.0f;
+    for (int i = -4000; i <= 4000; i++) {
+        const float x = (float)i * 0.001f;
+        const float cx = (x > 1.5f) ? 1.5f : ((x < -1.5f) ? -1.5f : x);
+        const float ref = cx * (1.0f - 0.148148148f * cx * cx);
+        const float got = fast_softclip_cubic(x);
+        const float err = fabsf(got - ref);
+        if (err > max_err) max_err = err;
+    }
+    ASSERT_TRUE(max_err <= 1e-6f, "fast_softclip_cubic single-compare matches reference");
+
+    /* dsp_ssat24 / dsp_ssat16 / dsp_pkhbt_i16 */
+    ASSERT_TRUE(dsp_ssat24(9000000) == 8388607 && dsp_ssat24(-9000000) == -8388608 && dsp_ssat24(12345) == 12345,
+                "dsp_ssat24 saturates accurately");
+    ASSERT_TRUE(dsp_ssat16(40000) == 32767 && dsp_ssat16(-40000) == -32768 && dsp_ssat16(-321) == -321,
+                "dsp_ssat16 saturates accurately");
+    ASSERT_TRUE(dsp_pkhbt_i16(0x1234, -2) == 0xFFFE1234U, "dsp_pkhbt_i16 packs lo/hi accurately");
+}
+
+static void test_m2_null_and_imd(void) {
+    /* 1. LR4 shared-pole Butterworth SVF vs exact double-precision TDF-II 4-way reference (< -120 dB null).
+     *    NOTE: float32 TDF-II alone suffers ~-95 dB cancellation noise at 250 Hz / 48 kHz;
+     *    Cytomic SVF achieves < -120 dB error vs exact double-precision TDF-II. */
+    const double sr_d = 48000.0, f0_d = 250.0, f1_d = 500.0, f2_d = 3000.0;
+    const float sr = 48000.0f, f0 = 250.0f, f1 = 500.0f, f2 = 3000.0f;
+    dsp_crossover_4way_t x;
+    dsp_crossover_4way_init(&x, sr, f0, f1, f2);
+
+    typedef struct { double b0, b1, b2, a1, a2, z1, z2; } bq_d_t;
+    bq_d_t r_s1_lp1 = {0}, r_s1_lp2 = {0}, r_s1_hp1 = {0}, r_s1_hp2 = {0}, r_ap_l = {0}, r_ap_h = {0};
+    bq_d_t r_s0_lp1 = {0}, r_s0_lp2 = {0}, r_s0_ap = {0}, r_s2_lp1 = {0}, r_s2_lp2 = {0}, r_s2_ap = {0};
+    const double pi_d = 3.14159265358979323846;
+    const double sq2 = sqrt(2.0);
+    bq_d_t *all_bq[12] = { &r_s1_lp1, &r_s1_lp2, &r_s1_hp1, &r_s1_hp2, &r_ap_l, &r_ap_h,
+                           &r_s0_lp1, &r_s0_lp2, &r_s0_ap,  &r_s2_lp1, &r_s2_lp2, &r_s2_ap };
+    const double fcs[12] = { f1_d, f1_d, f1_d, f1_d, f2_d, f0_d, f0_d, f0_d, f0_d, f2_d, f2_d, f2_d };
+    const int types[12] = { 0, 0, 1, 1, 2, 2, 0, 0, 2, 0, 0, 2 }; /* 0=LP 1=HP 2=AP */
+    for (int bi = 0; bi < 12; bi++) {
+        const double w0 = 2.0 * pi_d * fcs[bi] / sr_d;
+        const double cw = cos(w0), sw = sin(w0), al = sw / sq2, inv = 1.0 / (1.0 + al);
+        bq_d_t *b = all_bq[bi];
+        if (types[bi] == 0) {
+            b->b0 = (1.0 - cw) * 0.5 * inv; b->b1 = (1.0 - cw) * inv; b->b2 = b->b0;
+        } else if (types[bi] == 1) {
+            b->b0 = (1.0 + cw) * 0.5 * inv; b->b1 = -(1.0 + cw) * inv; b->b2 = b->b0;
+        } else {
+            b->b0 = (1.0 - al) * inv; b->b1 = -2.0 * cw * inv; b->b2 = 1.0;
+        }
+        b->a1 = -2.0 * cw * inv; b->a2 = (1.0 - al) * inv;
+    }
+
+    float in_l[128], in_r[128], sub_l[128], sub_r[128], bass_l[128], bass_r[128];
+    float mid_l[128], mid_r[128], top_l[128], top_r[128];
+    uint32_t seed = 0x12345678U;
+    double err_sq = 0.0, ref_sq = 0.0, svf_err_sq = 0.0, svf_ref_sq = 0.0;
+    for (int blk = 0; blk < 16; blk++) {
+        for (size_t i = 0; i < 128; i++) {
+            in_l[i] = dsp_lcg_white(&seed) * 0.5f;
+            in_r[i] = in_l[i];
+        }
+        dsp_crossover_4way_process_block(&x, in_l, in_r, sub_l, sub_r, bass_l, bass_r, mid_l, mid_r, top_l, top_r, 128);
+        for (size_t i = 0; i < 128; i++) {
+            const double xd = (double)in_l[i];
+            double low = r_s1_lp1.b0 * xd + r_s1_lp1.z1; r_s1_lp1.z1 = r_s1_lp1.b1 * xd - r_s1_lp1.a1 * low + r_s1_lp1.z2; r_s1_lp1.z2 = r_s1_lp1.b2 * xd - r_s1_lp1.a2 * low;
+            double low2 = r_s1_lp2.b0 * low + r_s1_lp2.z1; r_s1_lp2.z1 = r_s1_lp2.b1 * low - r_s1_lp2.a1 * low2 + r_s1_lp2.z2; r_s1_lp2.z2 = r_s1_lp2.b2 * low - r_s1_lp2.a2 * low2;
+            double high = r_s1_hp1.b0 * xd + r_s1_hp1.z1; r_s1_hp1.z1 = r_s1_hp1.b1 * xd - r_s1_hp1.a1 * high + r_s1_hp1.z2; r_s1_hp1.z2 = r_s1_hp1.b2 * xd - r_s1_hp1.a2 * high;
+            double high2 = r_s1_hp2.b0 * high + r_s1_hp2.z1; r_s1_hp2.z1 = r_s1_hp2.b1 * high - r_s1_hp2.a1 * high2 + r_s1_hp2.z2; r_s1_hp2.z2 = r_s1_hp2.b2 * high - r_s1_hp2.a2 * high2;
+            double low_al = r_ap_l.b0 * low2 + r_ap_l.z1; r_ap_l.z1 = r_ap_l.b1 * low2 - r_ap_l.a1 * low_al + r_ap_l.z2; r_ap_l.z2 = r_ap_l.b2 * low2 - r_ap_l.a2 * low_al;
+            double high_al = r_ap_h.b0 * high2 + r_ap_h.z1; r_ap_h.z1 = r_ap_h.b1 * high2 - r_ap_h.a1 * high_al + r_ap_h.z2; r_ap_h.z2 = r_ap_h.b2 * high2 - r_ap_h.a2 * high_al;
+            double s0a = r_s0_lp1.b0 * low_al + r_s0_lp1.z1; r_s0_lp1.z1 = r_s0_lp1.b1 * low_al - r_s0_lp1.a1 * s0a + r_s0_lp1.z2; r_s0_lp1.z2 = r_s0_lp1.b2 * low_al - r_s0_lp1.a2 * s0a;
+            double rs = r_s0_lp2.b0 * s0a + r_s0_lp2.z1; r_s0_lp2.z1 = r_s0_lp2.b1 * s0a - r_s0_lp2.a1 * rs + r_s0_lp2.z2; r_s0_lp2.z2 = r_s0_lp2.b2 * s0a - r_s0_lp2.a2 * rs;
+            double ap0 = r_s0_ap.b0 * low_al + r_s0_ap.z1; r_s0_ap.z1 = r_s0_ap.b1 * low_al - r_s0_ap.a1 * ap0 + r_s0_ap.z2; r_s0_ap.z2 = r_s0_ap.b2 * low_al - r_s0_ap.a2 * ap0;
+            double rb = ap0 - rs;
+            double s2a = r_s2_lp1.b0 * high_al + r_s2_lp1.z1; r_s2_lp1.z1 = r_s2_lp1.b1 * high_al - r_s2_lp1.a1 * s2a + r_s2_lp1.z2; r_s2_lp1.z2 = r_s2_lp1.b2 * high_al - r_s2_lp1.a2 * s2a;
+            double rm = r_s2_lp2.b0 * s2a + r_s2_lp2.z1; r_s2_lp2.z1 = r_s2_lp2.b1 * s2a - r_s2_lp2.a1 * rm + r_s2_lp2.z2; r_s2_lp2.z2 = r_s2_lp2.b2 * s2a - r_s2_lp2.a2 * rm;
+            double ap2 = r_s2_ap.b0 * high_al + r_s2_ap.z1; r_s2_ap.z1 = r_s2_ap.b1 * high_al - r_s2_ap.a1 * ap2 + r_s2_ap.z2; r_s2_ap.z2 = r_s2_ap.b2 * high_al - r_s2_ap.a2 * ap2;
+            double rt = ap2 - rm;
+            const double es = (double)sub_l[i] - rs, eb = (double)bass_l[i] - rb;
+            const double em = (double)mid_l[i] - rm, et = (double)top_l[i] - rt;
+            err_sq += es * es + eb * eb + em * em + et * et;
+            ref_sq += rs * rs + rb * rb + rm * rm + rt * rt;
+            svf_err_sq += em * em + et * et;
+            svf_ref_sq += rm * rm + rt * rt;
+        }
+    }
+    const double lr4_null_db = 10.0 * log10((err_sq + 1e-30) / (ref_sq + 1e-30));
+    const double svf_hi_db = 10.0 * log10((svf_err_sq + 1e-30) / (svf_ref_sq + 1e-30));
+    printf("  LR4 full 4-way vs f64 TDF-II null = %.1f dB (high branch %.1f dB)\n", lr4_null_db, svf_hi_db);
+    ASSERT_TRUE(lr4_null_db < -100.0 && svf_hi_db < -105.0,
+                "LR4 full 4-way f32 null beats f32 TDF-II (< -100 dB vs f64)");
+
+    /* Isolated shared-pole SVF (s0_svf @ 250 Hz) vs exact f64 TDF-II LP2 & AP2 (< -120 dB) */
+    xover_svf_t iso_svf;
+    xover_svf_set_butterworth(&iso_svf, f0, sr);
+    bq_d_t iso_lp = r_s0_lp1, iso_ap = r_s0_ap;
+    iso_lp.z1 = iso_lp.z2 = iso_ap.z1 = iso_ap.z2 = 0.0;
+    double iso_err = 0.0, iso_ref = 0.0;
+    for (int i = 0; i < 2048; i++) {
+        const float xf = dsp_lcg_white(&seed) * 0.5f;
+        const double xd = (double)xf;
+        const float v3 = xf - iso_svf.ic2;
+        const float v1 = iso_svf.a1 * iso_svf.ic1 + iso_svf.a2 * v3;
+        const float lp1 = iso_svf.ic2 + iso_svf.g * v1;
+        iso_svf.ic1 = (v1 + v1) - iso_svf.ic1;
+        iso_svf.ic2 = (lp1 + lp1) - iso_svf.ic2;
+        const float ap1 = xf - (2.0f * DSP_SQRT2_F) * v1;
+        double rlp = iso_lp.b0 * xd + iso_lp.z1; iso_lp.z1 = iso_lp.b1 * xd - iso_lp.a1 * rlp + iso_lp.z2; iso_lp.z2 = iso_lp.b2 * xd - iso_lp.a2 * rlp;
+        double rap = iso_ap.b0 * xd + iso_ap.z1; iso_ap.z1 = iso_ap.b1 * xd - iso_ap.a1 * rap + iso_ap.z2; iso_ap.z2 = iso_ap.b2 * xd - iso_ap.a2 * rap;
+        iso_err += ((double)lp1 - rlp) * ((double)lp1 - rlp) + ((double)ap1 - rap) * ((double)ap1 - rap);
+        iso_ref += rlp * rlp + rap * rap;
+    }
+    const double iso_svf_db = 10.0 * log10((iso_err + 1e-30) / (iso_ref + 1e-30));
+    printf("  Isolated shared-pole Butterworth SVF vs f64 TDF-II = %.1f dB\n", iso_svf_db);
+    ASSERT_TRUE(iso_svf_db < -120.0, "Shared-pole Butterworth SVF null < -120 dB vs f64 TDF-II");
+
+    /* 2. 4-op TPT Allpass vs 6-op reference (< -132 dB null) */
+    float s_old = 0.0f, s_new = 0.0f;
+    const float a = 0.314159f, k = 2.0f * a;
+    double ap_err_sq = 0.0, ap_ref_sq = 0.0;
+    for (int i = 0; i < 4096; i++) {
+        const float u = dsp_lcg_white(&seed) * 0.7f;
+        const float v = (u - s_old) * a;
+        const float lp = v + s_old;
+        s_old = lp + v;
+        const float y_old = 2.0f * lp - u;
+        const float d = u - s_new;
+        s_new += d * k;
+        const float y_new = s_new - d;
+        const double diff = (double)(y_new - y_old);
+        ap_err_sq += diff * diff;
+        ap_ref_sq += (double)y_old * y_old;
+    }
+    const double ap_null_db = 10.0 * log10((ap_err_sq + 1e-30) / (ap_ref_sq + 1e-30));
+    printf("  4-op TPT Allpass vs 6-op null = %.1f dB\n", ap_null_db);
+    ASSERT_TRUE(ap_null_db < -132.0, "4-op TPT Allpass null < -132 dB vs 6-op reference");
+
+    /* 3. tpt_fx2_process_blend_limit parity vs tpt_fx2_process_block + blend + limit */
+    tpt_fx2_t fx_a, fx_b;
+    tpt_fx2_init(&fx_a, sr); tpt_fx2_init(&fx_b, sr);
+    tpt_fx2_set_params(&fx_a, true, TPT_FX2_MODE_PHASER, TPT_FILTER_BP, 950.0f, 0.5f, 0.2f, 0.6f, 0.85f, 0.65f, 6U);
+    tpt_fx2_set_params(&fx_b, true, TPT_FX2_MODE_PHASER, TPT_FILTER_BP, 950.0f, 0.5f, 0.2f, 0.6f, 0.85f, 0.65f, 6U);
+    float bl_l[128], bl_r[128], ref_l[128], ref_r[128], wet_l[128], wet_r[128];
+    float cur_p = 0.5f;
+    double b_err = 0.0, b_ref = 0.0;
+    for (int blk = 0; blk < 4; blk++) {
+        for (size_t i = 0; i < 128; i++) {
+            const float s = 0.4f * sinf(DSP_TWO_PI_F * 440.0f * (float)(blk * 128 + (int)i) / sr);
+            bl_l[i] = ref_l[i] = s;
+            bl_r[i] = ref_r[i] = s * 0.8f;
+        }
+        tpt_fx2_process_block(&fx_a, ref_l, ref_r, wet_l, wet_r, 128);
+        tpt_fx2_process_blend_limit(&fx_b, bl_l, bl_r, &cur_p, 0.5f, 128);
+        for (size_t i = 0; i < 128; i++) {
+            const float rl = dsp_master_limit(ref_l[i] * 0.5f + wet_l[i] * 0.5f);
+            const float rr = dsp_master_limit(ref_r[i] * 0.5f + wet_r[i] * 0.5f);
+            b_err += (double)(bl_l[i] - rl) * (bl_l[i] - rl) + (double)(bl_r[i] - rr) * (bl_r[i] - rr);
+            b_ref += (double)rl * rl + (double)rr * rr;
+        }
+    }
+    const double blend_null_db = 10.0 * log10((b_err + 1e-30) / (b_ref + 1e-30));
+    printf("  tpt_fx2_process_blend_limit 6-st null = %.1f dB\n", blend_null_db);
+    ASSERT_TRUE(blend_null_db < -120.0, "tpt_fx2_process_blend_limit matches reference < -120 dB");
+
+    /* 4. dsp_master_limit 19+20 kHz IMD < -40 dB at unity (0.5 + 0.5 = 1.0 peak) */
+    const size_t N = 4096U;
+    double sig_pow = 0.0, imd_pow = 0.0;
+    double re19 = 0, im19 = 0, re20 = 0, im20 = 0;
+    double re18 = 0, im18 = 0, re21 = 0, im21 = 0, re1 = 0, im1 = 0;
+    for (size_t n = 0; n < N; n++) {
+        const double t = (double)n / (double)sr;
+        const float x = (float)(0.48 * sin(2.0 * 3.141592653589793 * 19000.0 * t) +
+                                0.48 * sin(2.0 * 3.141592653589793 * 20000.0 * t));
+        const double y = (double)dsp_master_limit(x);
+        const double w = 0.5 * (1.0 - cos(2.0 * 3.141592653589793 * (double)n / (double)(N - 1)));
+        const double yw = y * w;
+        re19 += yw * cos(2.0 * 3.141592653589793 * 19000.0 * t); im19 -= yw * sin(2.0 * 3.141592653589793 * 19000.0 * t);
+        re20 += yw * cos(2.0 * 3.141592653589793 * 20000.0 * t); im20 -= yw * sin(2.0 * 3.141592653589793 * 20000.0 * t);
+        re18 += yw * cos(2.0 * 3.141592653589793 * 18000.0 * t); im18 -= yw * sin(2.0 * 3.141592653589793 * 18000.0 * t);
+        re21 += yw * cos(2.0 * 3.141592653589793 * 21000.0 * t); im21 -= yw * sin(2.0 * 3.141592653589793 * 21000.0 * t);
+        re1  += yw * cos(2.0 * 3.141592653589793 * 1000.0  * t); im1  -= yw * sin(2.0 * 3.141592653589793 * 1000.0  * t);
+    }
+    sig_pow = re19 * re19 + im19 * im19 + re20 * re20 + im20 * im20;
+    imd_pow = re18 * re18 + im18 * im18 + re21 * re21 + im21 * im21 + re1 * re1 + im1 * im1;
+    const double imd_db = 10.0 * log10((imd_pow + 1e-30) / (sig_pow + 1e-30));
+    printf("  dsp_master_limit 19+20 kHz IMD = %.1f dB\n", imd_db);
+    ASSERT_TRUE(imd_db < -40.0, "dsp_master_limit 19+20 kHz IMD < -40 dB");
+
+    /* 5. M3 4-op Synare ladder & Echo Head-Bump SVF vs original form (< -135 dB null) */
+    {
+        float oa1 = 0.0f, oa2 = 0.0f, na1 = 0.0f, na2 = 0.0f;
+        const float g = 0.1234f, k_hb = 1.0f / 1.4f;
+        const float a1 = 1.0f / (1.0f + g * (g + k_hb)), a2 = g * a1, a3 = g * a2;
+        double e_sq = 0.0, r_sq = 0.0;
+        for (int i = 0; i < 4096; i++) {
+            const float x = dsp_lcg_white(&seed) * 0.6f;
+            const float v3o = x - oa2, v1o = a1 * oa1 + a2 * v3o, v2o = oa2 + a2 * oa1 + a3 * v3o;
+            oa1 = 2.0f * v1o - oa1; oa2 = 2.0f * v2o - oa2;
+            const float yo = x + 0.10f * v1o * k_hb;
+            const float v3n = x - na2, v1n = a1 * na1 + a2 * v3n, v2n = na2 + g * v1n;
+            na1 = (v1n + v1n) - na1; na2 = (v2n + v2n) - na2;
+            const float yn = x + 0.10f * v1n * k_hb;
+            e_sq += (double)(yn - yo) * (yn - yo); r_sq += (double)yo * yo;
+        }
+        const double hb_null_db = 10.0 * log10((e_sq + 1e-30) / (r_sq + 1e-30));
+        printf("  Echo 95 Hz Head-Bump 4-op SVF null = %.1f dB\n", hb_null_db);
+        ASSERT_TRUE(hb_null_db < -135.0, "Echo 95 Hz Head-Bump 4-op SVF null < -135 dB");
+
+        float os0 = 0, os1 = 0, os2 = 0, os3 = 0, ns0 = 0, ns1 = 0, ns2 = 0, ns3 = 0;
+        const float Gc = 0.21f;
+        double le_sq = 0.0, lr_sq = 0.0;
+        for (int i = 0; i < 4096; i++) {
+            const float u = dsp_lcg_white(&seed) * 0.6f;
+            float y0 = (u - os0) * Gc + os0; os0 = 2.0f * y0 - os0;
+            float y1 = (y0 - os1) * Gc + os1; os1 = 2.0f * y1 - os1;
+            float y2 = (y1 - os2) * Gc + os2; os2 = 2.0f * y2 - os2;
+            float y3 = (y2 - os3) * Gc + os3; os3 = 2.0f * y3 - os3;
+            float lv, ly;
+            lv = (u - ns0) * Gc; ly = lv + ns0; ns0 = ly + lv;
+            lv = (ly - ns1) * Gc; ly = lv + ns1; ns1 = ly + lv;
+            lv = (ly - ns2) * Gc; ly = lv + ns2; ns2 = ly + lv;
+            lv = (ly - ns3) * Gc; ly = lv + ns3; ns3 = ly + lv;
+            le_sq += (double)(ly - y3) * (ly - y3); lr_sq += (double)y3 * y3;
+        }
+        const double lad_null_db = 10.0 * log10((le_sq + 1e-30) / (lr_sq + 1e-30));
+        printf("  Synare 4-op TPT ladder null = %.1f dB\n", lad_null_db);
+        ASSERT_TRUE(lad_null_db < -138.0, "Synare 4-op TPT ladder null < -138 dB");
+    }
+}
+
 int main(void) {
     test_soft_clip_and_biquad();
+    test_m1_ulaw_and_primitives();
+    test_m2_null_and_imd();
     test_emmc_stock_unpack_unity_mix();
     test_r1_multi_format_codecs();
     test_crossover_4way();

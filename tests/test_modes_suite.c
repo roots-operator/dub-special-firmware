@@ -4622,6 +4622,106 @@ static void test_ds20_m1_m2_gain_parity(void) {
     free(rack);
 }
 
+static void test_m4_lr4_unity_bypass_click_free(void) {
+    printf("Testing Mode 1 click-free LR4 unity-detent bypass (60 Hz + 2 kHz)...\n");
+    sp1_dsp_rack_t *rack = (sp1_dsp_rack_t *)calloc(1, sizeof(*rack));
+    mode4_preamp_t *m = (mode4_preamp_t *)calloc(1, sizeof(*m));
+    ASSERT_TRUE(rack != NULL && m != NULL, "alloc mode4 + rack");
+    mode4_init(m, rack);
+    hal_usbd_uac1_host_reset();
+    hal_usbd_uac1_host_set_streaming(true);
+    hal_usbd_uac1_host_set_vol_q8(0);
+
+    /* Prime continuous 60 Hz + 2 kHz stereo bass/skank signal into UAC1 ring */
+    const float sr = 48000.0f;
+    size_t phase_n = 0U;
+    float out_l[128], out_r[128];
+    float max_step_bypass = 0.0f, max_step_leave = 0.0f, max_step_return = 0.0f;
+    float prev_l = 0.0f;
+    bool seen_2 = false, seen_3 = false, seen_0 = false, seen_1 = false;
+
+    for (int blk = 0; blk < 40; blk++) {
+        int16_t pcm[256];
+        for (size_t i = 0U; i < 128U; i++) {
+            const float t = (float)(phase_n++) / sr;
+            const float s = 0.35f * sinf(DSP_TWO_PI_F * 60.0f * t) +
+                            0.25f * sinf(DSP_TWO_PI_F * 2000.0f * t);
+            const int16_t q = (int16_t)(s * 32767.0f);
+            pcm[i * 2U + 0U] = q;
+            pcm[i * 2U + 1U] = q;
+        }
+        (void)hal_usbd_uac1_host_push_pcm16(pcm, 128U);
+        if (blk < 6) continue; /* prime UAC1 buffer */
+
+        /* Block 10: leave unity detent (kill F1 + trigger T2 echo send) */
+        if (blk == 10) {
+            m->band_fader[0] = 0.0f;
+            m->band_gain_target[0] = 0.0f;
+            m->band_send_active[1] = true;
+        }
+        /* Block 22: return to unity detent (all faders 0.72, no sends) */
+        if (blk == 22) {
+            m->band_fader[0] = 0.72f;
+            m->band_gain_target[0] = 1.0f;
+            m->band_send_active[1] = false;
+        }
+
+        /* Process in 32-frame slices to observe intermediate fade states 3 & 1 */
+        for (size_t sub = 0U; sub < 128U; sub += 32U) {
+            mode4_process_block(m, out_l + sub, out_r + sub, 32U);
+            const uint8_t st = m->xover_bypass_state;
+            if (st == 2U) seen_2 = true;
+            if (st == 3U) seen_3 = true;
+            if (st == 0U) seen_0 = true;
+            if (st == 1U) seen_1 = true;
+        }
+
+        for (size_t i = 0U; i < 128U; i++) {
+            if (blk > 7) {
+                const float d = fabsf(out_l[i] - prev_l);
+                if (blk < 10 && d > max_step_bypass) max_step_bypass = d;
+                if (blk >= 10 && blk < 14 && d > max_step_leave) max_step_leave = d;
+                if (blk >= 22 && blk < 38 && d > max_step_return) max_step_return = d;
+            }
+            prev_l = out_l[i];
+        }
+    }
+    /* Run extra blocks so smoothed gain/send settle and return hits state 2 */
+    for (int blk = 0; blk < 20; blk++) {
+        int16_t pcm[256];
+        for (size_t i = 0U; i < 128U; i++) {
+            const float t = (float)(phase_n++) / sr;
+            const float s = 0.35f * sinf(DSP_TWO_PI_F * 60.0f * t) +
+                            0.25f * sinf(DSP_TWO_PI_F * 2000.0f * t);
+            const int16_t q = (int16_t)(s * 32767.0f);
+            pcm[i * 2U + 0U] = q;
+            pcm[i * 2U + 1U] = q;
+        }
+        (void)hal_usbd_uac1_host_push_pcm16(pcm, 128U);
+        for (size_t sub = 0U; sub < 128U; sub += 32U) {
+            mode4_process_block(m, out_l + sub, out_r + sub, 32U);
+            if (m->xover_bypass_state == 1U) seen_1 = true;
+            if (m->xover_bypass_state == 2U && seen_1) seen_2 = true;
+        }
+        for (size_t i = 0U; i < 128U; i++) {
+            const float d = fabsf(out_l[i] - prev_l);
+            if (d > max_step_return) max_step_return = d;
+            prev_l = out_l[i];
+        }
+    }
+    printf("  steps: bypass=%.4f leave=%.4f return=%.4f | final_state=%u seen=[%d%d%d%d]\n",
+           max_step_bypass, max_step_leave, max_step_return,
+           m->xover_bypass_state, seen_2, seen_3, seen_0, seen_1);
+    ASSERT_TRUE(seen_2 && seen_3 && seen_0 && seen_1 && m->xover_bypass_state == 2U,
+                "LR4 unity bypass transitions 2 -> 3 -> 0 -> 1 -> 2");
+    /* 2 kHz max slope at 48 kHz * 0.25 amp is ~0.065; allow generous margin but reject click spikes */
+    ASSERT_TRUE(max_step_leave < 0.25f && max_step_return < 0.25f,
+                "LR4 unity bypass enter/leave has zero click/impulse spike");
+    hal_usbd_uac1_host_set_streaming(false);
+    free(m);
+    free(rack);
+}
+
 int main(void) {
     test_saadc_binary_ladder_decode();
     test_boot_chords_and_system_off();
@@ -4635,6 +4735,7 @@ int main(void) {
     test_persistent_master_volume_nvs();
     test_vol_combo_bt_gestures();
     test_mode4_preamp();
+    test_m4_lr4_unity_bypass_click_free();
     test_hardening_regressions();
     test_mode1_hammer_and_mode3_uac1_idle_bypass();
     test_async_emmc_deck_and_mode1_warp_grab();

@@ -122,6 +122,7 @@ void emmc_stream_deck_reset_ring(emmc_stream_deck_t *d) {
         d->r1_str[s].qoa_slice_len = 0U;
     }
     d->repriming = false;
+    d->starve_fade_in = false;
     if (d->active_codec == R1_CODEC_FLAC && d->codec_st.flac_dec[0].out_ch[0] != NULL) {
         for (uint8_t s = 0U; s < 4U; s++) {
             r1_flac_dec_reset(&d->codec_st.flac_dec[s]);
@@ -356,10 +357,6 @@ static void deck_r1_out_m1_ptrs(emmc_stream_deck_t *d,
         *out_l = d->arena.qoa.out.m1.l;
         *out_r = d->arena.qoa.out.m1.r;
         *out_cap = EMMC_PCM_OUT_QOA_M1_FRAMES;
-    } else if (d->active_codec == R1_CODEC_MP3) {
-        *out_l = d->arena.mp3.out_l;
-        *out_r = d->arena.mp3.out_r;
-        *out_cap = EMMC_PCM_OUT_MP3_M1_FRAMES;
     } else if (d->active_codec == R1_CODEC_FLAC) {
         if (d->active_stream_count == 4U) {
             *out_l = d->arena.flac.p4.out.m1.l;
@@ -817,18 +814,19 @@ static void deck_r1_refill_in_bufs(emmc_stream_deck_t *d) {
     }
 }
 
-void emmc_stream_deck_service_io(emmc_stream_deck_t *d) {
+bool emmc_stream_deck_service_io(emmc_stream_deck_t *d) {
     if (!d || !emmc_album_is_valid(&d->album) || !d->has_playable_song || !hal_emmc_is_ready()) {
-        return;
+        return false;
     }
     const emmc_unified_song_t *song = &d->album.songs[d->song_idx];
 
     if (song->codec == R1_CODEC_STOCK) {
         uint32_t len_sec = stock_song_sectors(song);
-        if (len_sec == 0U) return;
+        if (len_sec == 0U) return false;
+        const uint32_t head_before = d->ring_head;
         if (d->io_in_flight) {
             hal_emmc_async_status_t st = hal_emmc_read_sector8k_async_poll();
-            if (st == HAL_EMMC_ASYNC_BUSY) return;
+            if (st == HAL_EMMC_ASYNC_BUSY) return true;
             d->io_in_flight = false;
             if (st == HAL_EMMC_ASYNC_DONE) {
                 deck_commit_stock_slot(d, d->io_slot);
@@ -852,20 +850,39 @@ void emmc_stream_deck_service_io(emmc_stream_deck_t *d) {
                 deck_read_one_stock_sync(d);
             }
         }
-        return;
+        return d->io_in_flight || (d->ring_head != head_before);
     }
 
     if (song->codec == R1_CODEC_SP1F) {
+        const uint32_t head_before = d->ring_head;
         /* SP1F: stall/retry on error — NEVER skip a block (would permanently desync pred[8]). */
         if ((uint32_t)(d->ring_head - d->ring_tail) < EMMC_DECK_SP1F_RING_SLOTS) {
             deck_read_one_sp1f_sync(d);
         }
-        return;
+        return (d->ring_head != head_before);
     }
 
-    /* R1 / FAT32 codecs (WAV, IMA, QOA, FLAC): main() refills in_bufs & decodes into PCM ring */
+    /* R1 / FAT32 codecs (WAV, IMA, QOA, FLAC, MP3): main() refills in_bufs & decodes into PCM ring */
+    const uint32_t head_before = d->ring_head;
+    const uint16_t rlen0 = d->r1_str[0].read_len;
+    const uint16_t rlen1 = d->r1_str[1].read_len;
+    const uint16_t rlen2 = d->r1_str[2].read_len;
+    const uint16_t rlen3 = d->r1_str[3].read_len;
     deck_r1_refill_in_bufs(d);
-    deck_r1_produce_pcm(d, d->playing ? 160U : 1024U);
+    if (d->active_codec == R1_CODEC_MP3 && !d->stem_only_mode) {
+        deck_r1_produce_pcm(d, d->playing ? 256U : 2048U);
+    } else {
+        deck_r1_produce_pcm(d, d->playing ? 160U : 1024U);
+    }
+    if (d->io_in_flight || d->ring_head != head_before || d->r1_str[0].read_len != rlen0) {
+        return true;
+    }
+    if (d->active_stream_count == 4U &&
+        (d->r1_str[1].read_len != rlen1 || d->r1_str[2].read_len != rlen2 ||
+         d->r1_str[3].read_len != rlen3)) {
+        return true;
+    }
+    return false;
 }
 
 static bool deck_r1_prep_consume_s(emmc_stream_deck_t *d,
@@ -1287,46 +1304,70 @@ static __attribute__((noinline)) bool deck_r1_read_flac_s(emmc_stream_deck_t *d,
     return false;
 }
 
-static __attribute__((noinline)) bool deck_r1_read_mp3_s(emmc_stream_deck_t *d, uint8_t s,
-                                                         float *out_l, float *out_r, size_t n) {
-    emmc_r1_str_st_t *st = &d->r1_str[s];
-    size_t pos = 0U;
+static void deck_mp3_yield(void *ctx) {
+    emmc_stream_deck_t *d = (emmc_stream_deck_t *)ctx;
+    if (hal_audio_needs_fill()) {
+        (void)hal_audio_service();
+    }
+    if (d && d->io_in_flight) {
+        deck_r1_poll_emmc(d);
+    }
+    bsp_wdt_feed();
+}
+
+static __attribute__((noinline)) void deck_r1_produce_mp3_m1(emmc_stream_deck_t *d, uint32_t max_frames) {
+    int16_t (*out_pcm)[2] = d->arena.mp3.out_pcm;
+    const uint32_t cap = EMMC_PCM_OUT_MP3_M1_FRAMES;
+    emmc_r1_str_st_t *st = &d->r1_str[0];
+    uint32_t produced = 0U;
     uint8_t skip_budget = 4U;
 
-    while (pos < n) {
-        if (st->pcm_pos < st->pcm_len) {
-            size_t got = r1_mp3_resamp_process(&d->arena.mp3.resamp,
-                                               d->arena.mp3.frame_pcm,
-                                               st->pcm_len,
-                                               &st->pcm_pos,
-                                               out_l + pos,
-                                               out_r + pos,
-                                               n - pos);
-            pos += got;
-            if (pos >= n) return false;
-            if (st->pcm_pos < st->pcm_len) continue;
-        }
-
+    while (produced < max_frames) {
         if (hal_audio_needs_fill()) {
             (void)hal_audio_service();
         }
-        bsp_wdt_feed();
+        uint32_t head = d->ring_head;
+        uint32_t free_f = cap - (uint32_t)(head - d->ring_tail);
+        if (free_f == 0U) break;
 
+        if (st->pcm_pos < st->pcm_len) {
+            uint32_t take = max_frames - produced;
+            if (free_f < take) take = free_f;
+            uint32_t widx = head & (cap - 1U);
+            uint32_t contig = cap - widx;
+            if (contig < take) take = contig;
+            size_t got = r1_mp3_resamp_process_i16(&d->arena.mp3.resamp,
+                                                   d->arena.mp3.frame_pcm,
+                                                   st->pcm_len,
+                                                   &st->pcm_pos,
+                                                   &out_pcm[widx],
+                                                   take);
+            if (got > 0U) {
+                __DSB();
+                d->ring_head = head + (uint32_t)got;
+                produced += (uint32_t)got;
+                continue;
+            }
+            if (st->pcm_pos < st->pcm_len) continue;
+        }
+
+        bsp_wdt_feed();
         uint16_t avail_file = 0U;
-        if (!deck_r1_prep_consume_s(d, s, 2048U, &avail_file)) {
-            return true;
+        if (!deck_r1_prep_consume_s(d, 0U, 2048U, &avail_file)) {
+            break;
         }
         uint16_t take_in = (avail_file > R1_MP3_WRAP_BYTES) ? R1_MP3_WRAP_BYTES : avail_file;
         uint16_t ridx = (uint16_t)(st->read_off & (R1_MP3_IN_RING_BYTES - 1U));
-        uint16_t contig = (uint16_t)(R1_MP3_IN_RING_BYTES - ridx);
+        uint16_t contig_in = (uint16_t)(R1_MP3_IN_RING_BYTES - ridx);
         const uint8_t *src = d->arena.mp3.in_buf + ridx;
-        if (take_in > contig) {
-            memcpy(d->arena.mp3.wrap_buf, d->arena.mp3.in_buf + ridx, contig);
-            memcpy(d->arena.mp3.wrap_buf + contig, d->arena.mp3.in_buf, take_in - contig);
+        if (take_in > contig_in) {
+            memcpy(d->arena.mp3.wrap_buf, d->arena.mp3.in_buf + ridx, contig_in);
+            memcpy(d->arena.mp3.wrap_buf + contig_in, d->arena.mp3.in_buf, take_in - contig_in);
             src = d->arena.mp3.wrap_buf;
         }
 
         r1_mp3_frame_out_t fo;
+        r1_mp3_dec_set_yield(&d->arena.mp3.dec, deck_mp3_yield, d);
         bool decoded = r1_mp3_decode_frame(&d->arena.mp3.dec, src, take_in,
                                            d->arena.mp3.frame_pcm, &fo);
         if (decoded && fo.bytes_consumed > 0U && fo.bytes_consumed <= take_in) {
@@ -1343,14 +1384,12 @@ static __attribute__((noinline)) bool deck_r1_read_mp3_s(emmc_stream_deck_t *d, 
             continue;
         }
 
-        /* Non-audio / corrupt / trailing ID3v1 frame handling (bounded so WDT never stalls) */
         uint32_t file_rem = st->total_bytes - st->cons_pos;
         if (fo.bytes_consumed > 0U && fo.bytes_consumed <= take_in) {
             __DSB();
             st->read_off = (uint16_t)(st->read_off + fo.bytes_consumed);
             st->cons_pos += fo.bytes_consumed;
         } else if ((uint32_t)avail_file == file_rem && st->cons_pos > st->audio_start) {
-            /* Trailing ID3v1 tag or partial frame at EOF: advance to EOF and loop cleanly */
             __DSB();
             st->read_off = (uint16_t)(st->read_off + avail_file);
             st->cons_pos += avail_file;
@@ -1361,20 +1400,24 @@ static __attribute__((noinline)) bool deck_r1_read_mp3_s(emmc_stream_deck_t *d, 
             st->read_off = (uint16_t)(st->read_off + skip);
             st->cons_pos += skip;
         } else {
-            return true;
+            break;
         }
 
         if (skip_budget == 0U) {
-            /* Graceful silence instead of blocking audio or starving WDT */
-            for (; pos < n; pos++) {
-                out_l[pos] = 0.0f;
-                out_r[pos] = 0.0f;
+            uint32_t take = max_frames - produced;
+            if (free_f < take) take = free_f;
+            uint32_t widx = head & (cap - 1U);
+            uint32_t contig = cap - widx;
+            if (contig < take) take = contig;
+            if (take > 0U) {
+                memset(&out_pcm[widx], 0, take * 4U);
+                __DSB();
+                d->ring_head = head + take;
             }
-            return false;
+            break;
         }
         skip_budget--;
     }
-    return false;
 }
 
 static __attribute__((noinline)) bool deck_r1_read_stream(emmc_stream_deck_t *d, uint8_t s,
@@ -1384,7 +1427,6 @@ static __attribute__((noinline)) bool deck_r1_read_stream(emmc_stream_deck_t *d,
         case R1_CODEC_IMA:  return deck_r1_read_ima_s(d, s, out_l, out_r, n);
         case R1_CODEC_QOA:  return deck_r1_read_qoa_s(d, s, out_l, out_r, n);
         case R1_CODEC_FLAC: return deck_r1_read_flac_s(d, s, out_l, out_r, n);
-        case R1_CODEC_MP3:  return deck_r1_read_mp3_s(d, s, out_l, out_r, n);
         default:            return true;
     }
 }
@@ -1884,6 +1926,8 @@ static __attribute__((noinline)) void deck_r1_produce_pcm(emmc_stream_deck_t *d,
     } else {
         if (d->active_codec == R1_CODEC_QOA && d->active_stream_count == 4U) {
             deck_r1_produce_qoa4_m1(d, max_frames);
+        } else if (d->active_codec == R1_CODEC_MP3) {
+            deck_r1_produce_mp3_m1(d, max_frames);
         } else {
             deck_r1_produce_generic_m1(d, max_frames);
         }
@@ -1891,9 +1935,13 @@ static __attribute__((noinline)) void deck_r1_produce_pcm(emmc_stream_deck_t *d,
 }
 
 static __attribute__((noinline)) bool deck_read_r1_unity_chunk(emmc_stream_deck_t *d, float *out_l, float *out_r, size_t n) {
+    const bool is_mp3 = (d->active_codec == R1_CODEC_MP3);
     float *m1_l = NULL, *m1_r = NULL;
-    uint32_t cap = 0U;
-    deck_r1_out_m1_ptrs(d, &m1_l, &m1_r, &cap);
+    uint32_t cap = EMMC_PCM_OUT_MP3_M1_FRAMES;
+    if (!is_mp3) {
+        deck_r1_out_m1_ptrs(d, &m1_l, &m1_r, &cap);
+    }
+    const float inv_i16 = 1.0f / 32768.0f;
     size_t pos = 0U;
     while (pos < n) {
 #ifdef DUBSPECIAL_HOST_TEST
@@ -1908,10 +1956,12 @@ static __attribute__((noinline)) bool deck_read_r1_unity_chunk(emmc_stream_deck_
         if (avail == 0U) {
             d->ring_starve_count++;
             d->repriming = true;
+            d->starve_fade_in = true;
             break;
         }
 #ifndef DUBSPECIAL_HOST_TEST
-        if (d->repriming && avail < 256U) {
+        const uint32_t reprime_thr = is_mp3 ? 128U : 256U;
+        if (d->repriming && avail < reprime_thr) {
             break;
         }
 #endif
@@ -1921,8 +1971,16 @@ static __attribute__((noinline)) bool deck_read_r1_unity_chunk(emmc_stream_deck_
         uint32_t ridx = tail & (cap - 1U);
         uint32_t contig = cap - ridx;
         if (contig < take) take = contig;
-        memcpy(&out_l[pos], &m1_l[ridx], take * sizeof(float));
-        memcpy(&out_r[pos], &m1_r[ridx], take * sizeof(float));
+        if (is_mp3) {
+            const int16_t (*mp)[2] = &d->arena.mp3.out_pcm[ridx];
+            for (uint32_t i = 0U; i < take; i++) {
+                out_l[pos + i] = (float)mp[i][0] * inv_i16;
+                out_r[pos + i] = (float)mp[i][1] * inv_i16;
+            }
+        } else {
+            memcpy(&out_l[pos], &m1_l[ridx], take * sizeof(float));
+            memcpy(&out_r[pos], &m1_r[ridx], take * sizeof(float));
+        }
         __DSB();
         d->ring_tail = tail + take;
         pos += take;
@@ -1934,10 +1992,29 @@ static __attribute__((noinline)) bool deck_read_r1_unity_chunk(emmc_stream_deck_
         }
     }
     if (pos < n) {
+        if (pos > 0U) {
+            size_t fade = (pos < 16U) ? pos : 16U;
+            float inv_f = 1.0f / (float)fade;
+            for (size_t i = 0U; i < fade; i++) {
+                float g = (float)(fade - 1U - i) * inv_f;
+                out_l[pos - fade + i] *= g;
+                out_r[pos - fade + i] *= g;
+            }
+        }
         size_t rem_b = (n - pos) * sizeof(float);
         dsp_zero_words(&out_l[pos], rem_b);
         dsp_zero_words(&out_r[pos], rem_b);
         return true;
+    }
+    if (d->starve_fade_in && pos > 0U) {
+        size_t fade = (pos < 16U) ? pos : 16U;
+        float inv_f = 1.0f / (float)fade;
+        for (size_t i = 0U; i < fade; i++) {
+            float g = (float)(i + 1U) * inv_f;
+            out_l[i] *= g;
+            out_r[i] *= g;
+        }
+        d->starve_fade_in = false;
     }
     return false;
 }
@@ -2131,12 +2208,7 @@ __attribute__((noinline)) bool emmc_stream_deck_read_unity(emmc_stream_deck_t *d
     }
 
     if (d->active_codec != R1_CODEC_STOCK) {
-        bool starved = deck_read_r1_unity_chunk(d, out_l, out_r, n);
-        if (starved) {
-            dsp_zero_words(out_l, n * sizeof(float));
-            dsp_zero_words(out_r, n * sizeof(float));
-        }
-        return starved;
+        return deck_read_r1_unity_chunk(d, out_l, out_r, n);
     }
 
     bool starved = false;

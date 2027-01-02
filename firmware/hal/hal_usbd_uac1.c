@@ -346,7 +346,7 @@ static volatile int16_t s_vol_q8 = 1024; /* +4 dB default in UAC1 1/256 dB units
 static volatile uint32_t s_feedback_10_14 = HAL_USBD_UAC1_FB_NOMINAL;
 
 /* Lock-free SPSC capture ring (1024 * 2 int16 = 4,096 bytes SRAM) */
-static int16_t s_cap_ring[HAL_USBD_UAC1_CAP_RING_FRAMES * 2U];
+static int16_t s_cap_ring[HAL_USBD_UAC1_CAP_RING_FRAMES * 2U] __attribute__((aligned(4)));
 static volatile uint32_t s_cap_wr = 0U;
 static volatile uint32_t s_cap_rd = 0U;
 static bool s_cap_primed = false;
@@ -740,23 +740,17 @@ static __attribute__((noinline)) void uac1_resample_fast_hermite(float *out_l,
         const uint32_t i1  = (rd + 1U) & UAC1_RING_MASK;
         const uint32_t i2  = (rd + 2U) & UAC1_RING_MASK;
 
-        const float lm1 = (float)s_ring_l[im1];
-        const float l0  = (float)s_ring_l[i0];
-        const float l1  = (float)s_ring_l[i1];
-        const float l2  = (float)s_ring_l[i2];
-        const float lc1 = 0.5f * (l1 - lm1);
-        const float lc2 = lm1 - 2.5f * l0 + 2.0f * l1 - 0.5f * l2;
-        const float lc3 = 0.5f * (l2 - lm1) + 1.5f * (l0 - l1);
-        float l = (((lc3 * t + lc2) * t + lc1) * t + l0) * scale;
+        const float t2 = t * t;
+        const float t3 = t2 * t;
+        const float w_m1 = (-0.5f * t + t2 - 0.5f * t3) * scale;
+        const float w_0  = (1.0f - 2.5f * t2 + 1.5f * t3) * scale;
+        const float w_1  = (0.5f * t + 2.0f * t2 - 1.5f * t3) * scale;
+        const float w_2  = (-0.5f * t2 + 0.5f * t3) * scale;
 
-        const float rm1 = (float)s_ring_r[im1];
-        const float r0  = (float)s_ring_r[i0];
-        const float r1  = (float)s_ring_r[i1];
-        const float r2  = (float)s_ring_r[i2];
-        const float rc1 = 0.5f * (r1 - rm1);
-        const float rc2 = rm1 - 2.5f * r0 + 2.0f * r1 - 0.5f * r2;
-        const float rc3 = 0.5f * (r2 - rm1) + 1.5f * (r0 - r1);
-        float r = (((rc3 * t + rc2) * t + rc1) * t + r0) * scale;
+        float l = w_m1 * (float)s_ring_l[im1] + w_0 * (float)s_ring_l[i0] +
+                  w_1  * (float)s_ring_l[i1]  + w_2 * (float)s_ring_l[i2];
+        float r = w_m1 * (float)s_ring_r[im1] + w_0 * (float)s_ring_r[i0] +
+                  w_1  * (float)s_ring_r[i1]  + w_2 * (float)s_ring_r[i2];
 #ifdef DUBSPECIAL_HOST_TEST
         if (!isfinite(l)) l = 0.0f;
         if (!isfinite(r)) r = 0.0f;
@@ -833,24 +827,17 @@ static __attribute__((noinline)) void uac1_resample_ramp_hermite(float *out_l,
         const uint32_t i1  = (rd + 1U) & UAC1_RING_MASK;
         const uint32_t i2  = (rd + 2U) & UAC1_RING_MASK;
         const float scale = inv_i16 * fade * vol_sm;
+        const float t2 = t * t;
+        const float t3 = t2 * t;
+        const float w_m1 = (-0.5f * t + t2 - 0.5f * t3) * scale;
+        const float w_0  = (1.0f - 2.5f * t2 + 1.5f * t3) * scale;
+        const float w_1  = (0.5f * t + 2.0f * t2 - 1.5f * t3) * scale;
+        const float w_2  = (-0.5f * t2 + 0.5f * t3) * scale;
 
-        const float lm1 = (float)s_ring_l[im1];
-        const float l0  = (float)s_ring_l[i0];
-        const float l1  = (float)s_ring_l[i1];
-        const float l2  = (float)s_ring_l[i2];
-        const float lc1 = 0.5f * (l1 - lm1);
-        const float lc2 = lm1 - 2.5f * l0 + 2.0f * l1 - 0.5f * l2;
-        const float lc3 = 0.5f * (l2 - lm1) + 1.5f * (l0 - l1);
-        float l = (((lc3 * t + lc2) * t + lc1) * t + l0) * scale;
-
-        const float rm1 = (float)s_ring_r[im1];
-        const float r0  = (float)s_ring_r[i0];
-        const float r1  = (float)s_ring_r[i1];
-        const float r2  = (float)s_ring_r[i2];
-        const float rc1 = 0.5f * (r1 - rm1);
-        const float rc2 = rm1 - 2.5f * r0 + 2.0f * r1 - 0.5f * r2;
-        const float rc3 = 0.5f * (r2 - rm1) + 1.5f * (r0 - r1);
-        float r = (((rc3 * t + rc2) * t + rc1) * t + r0) * scale;
+        float l = w_m1 * (float)s_ring_l[im1] + w_0 * (float)s_ring_l[i0] +
+                  w_1  * (float)s_ring_l[i1]  + w_2 * (float)s_ring_l[i2];
+        float r = w_m1 * (float)s_ring_r[im1] + w_0 * (float)s_ring_r[i0] +
+                  w_1  * (float)s_ring_r[i1]  + w_2 * (float)s_ring_r[i2];
 #ifdef DUBSPECIAL_HOST_TEST
         if (!isfinite(l)) l = 0.0f;
         if (!isfinite(r)) r = 0.0f;
@@ -1058,20 +1045,28 @@ void hal_usbd_uac1_write_capture(const float *in_l, const float *in_r, size_t fr
     }
     uint32_t wr = s_cap_wr;
     const uint32_t rd = s_cap_rd;
-    for (size_t i = 0U; i < frames; i++) {
-        uint32_t next = (wr + 1U) & UAC1_CAP_RING_MASK;
-        if (next == rd) {
-            break;
+    const uint32_t free_slots = (uint32_t)((rd - wr - 1U) & UAC1_CAP_RING_MASK);
+    const size_t cnt = (frames < (size_t)free_slots) ? frames : (size_t)free_slots;
+    if (cnt == 0U) {
+        return;
+    }
+    if (!in_l || !in_r) {
+        const uint32_t zero_pair = 0U;
+        for (size_t i = 0U; i < cnt; i++) {
+            const uint32_t l = in_l ? (uint32_t)(uint16_t)dsp_f32_to_i16(in_l[i], 32767.0f) : 0U;
+            const uint32_t r = in_r ? (uint32_t)(uint16_t)dsp_f32_to_i16(in_r[i], 32767.0f) : 0U;
+            const uint32_t packed = (!in_l && !in_r) ? zero_pair : (l | (r << 16));
+            memcpy(&s_cap_ring[wr * 2U], &packed, sizeof(packed));
+            wr = (wr + 1U) & UAC1_CAP_RING_MASK;
         }
-        float l = in_l ? in_l[i] : 0.0f;
-        float r = in_r ? in_r[i] : 0.0f;
-        if (l > 0.99996948f) l = 0.99996948f;
-        else if (l < -1.0f) l = -1.0f;
-        if (r > 0.99996948f) r = 0.99996948f;
-        else if (r < -1.0f) r = -1.0f;
-        s_cap_ring[wr * 2U + 0U] = (int16_t)(l * 32767.0f);
-        s_cap_ring[wr * 2U + 1U] = (int16_t)(r * 32767.0f);
-        wr = next;
+    } else {
+        for (size_t i = 0U; i < cnt; i++) {
+            const int32_t li = dsp_f32_to_i16(in_l[i], 32767.0f);
+            const int32_t ri = dsp_f32_to_i16(in_r[i], 32767.0f);
+            const uint32_t packed = dsp_pkhbt_i16(li, ri);
+            memcpy(&s_cap_ring[wr * 2U], &packed, sizeof(packed));
+            wr = (wr + 1U) & UAC1_CAP_RING_MASK;
+        }
     }
 #ifndef DUBSPECIAL_HOST_TEST
     __DSB();

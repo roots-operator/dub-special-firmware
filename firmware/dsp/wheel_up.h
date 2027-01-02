@@ -18,13 +18,32 @@
 #ifndef SP1_DSP_WHEEL_UP_H
 #define SP1_DSP_WHEEL_UP_H
 
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Bit-exact IEEE-754 float-bit ITU-T G.711 u-law encoder (0 LSB error across all 65,536 int16 inputs) */
+static inline uint8_t wheel_up_encode_ulaw(float x) {
+#ifdef DUBSPECIAL_HOST_TEST
+    uint32_t xbits = 0U;
+    memcpy(&xbits, &x, sizeof(xbits));
+    if ((xbits & 0x7F800000U) == 0x7F800000U) x = 0.0f;
+#endif
+    const uint32_t sign = (x < 0.0f) ? 0x80U : 0x00U;
+    float ax = fabsf(x);
+    if (ax > (32635.0f / 32768.0f)) ax = (32635.0f / 32768.0f);
+    const float biased = ax + (132.0f / 32768.0f);
+    uint32_t bits = 0U;
+    memcpy(&bits, &biased, sizeof(bits));
+    const uint32_t mag = (bits - (119U << 23)) >> 19;
+    return (uint8_t)~(sign | mag);
+}
 
 #define WHEEL_UP_RING_SIZE        16384U
 #define WHEEL_UP_RING_MASK        (WHEEL_UP_RING_SIZE - 1U)

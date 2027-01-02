@@ -106,11 +106,13 @@ typedef struct {
     uint32_t param_overlay_until_ms;
     uint32_t last_update_ms;
     uint8_t  meter_decim;
+    uint8_t  xover_bypass_state; /* 0=ACTIVE, 1=FADING_TO_BYPASS, 2=BYPASSED, 3=FADING_TO_ACTIVE */
+    uint8_t  xover_bypass_pos;   /* 0..64 raised-cosine crossfade index */
 } mode4_preamp_t;
 
 void mode4_init(mode4_preamp_t *m, sp1_dsp_rack_t *dsp);
 bool mode4_reload_album(mode4_preamp_t *m);
-void mode4_service_io(mode4_preamp_t *m);
+bool mode4_service_io(mode4_preamp_t *m);
 void mode4_select_song(mode4_preamp_t *m, uint32_t song_idx, bool auto_play);
 void mode4_set_playing(mode4_preamp_t *m, bool play);
 bool mode4_is_disk_active(const mode4_preamp_t *m);

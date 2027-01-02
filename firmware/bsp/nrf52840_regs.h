@@ -46,6 +46,12 @@ static inline void __set_PRIMASK(uint32_t priMask) {
     __asm volatile ("msr primask, %0" :: "r" (priMask) : "memory");
 }
 
+static inline uint32_t __get_IPSR(void) {
+    uint32_t r;
+    __asm volatile ("mrs %0, ipsr" : "=r" (r));
+    return r;
+}
+
 #else
 
 static inline void __DSB(void) {}
@@ -58,6 +64,7 @@ static inline void __disable_irq(void) {}
 static inline void __enable_irq(void)  {}
 static inline uint32_t __get_PRIMASK(void) { return 0; }
 static inline void __set_PRIMASK(uint32_t p) { (void)p; }
+static inline uint32_t __get_IPSR(void) { return 0; }
 
 #endif /* DUBSPECIAL_HOST_TEST */
 
@@ -1033,9 +1040,44 @@ typedef struct {
 #define NRF_WDT         ((NRF_WDT_Type *)NRF_WDT_BASE)
 #define WDT_RR_RELOAD   (0x6E524635UL)
 
+/* =========================================================================
+ * RTC (RTC0: 0x4000B000, RTC1: 0x40011000, RTC2: 0x40024000)
+ * ========================================================================= */
+typedef struct {
+    __O  uint32_t TASKS_START;         /* 0x000 */
+    __O  uint32_t TASKS_STOP;          /* 0x004 */
+    __O  uint32_t TASKS_CLEAR;         /* 0x008 */
+    __O  uint32_t TASKS_TRIGOVRFLW;    /* 0x00C */
+    __I  uint32_t RESERVED0[60];       /* 0x010..0x0FC */
+    __IO uint32_t EVENTS_TICK;         /* 0x100 */
+    __IO uint32_t EVENTS_OVRFLW;       /* 0x104 */
+    __I  uint32_t RESERVED1[14];       /* 0x108..0x13C */
+    __IO uint32_t EVENTS_COMPARE[4];   /* 0x140..0x14C */
+    __I  uint32_t RESERVED2[109];      /* 0x150..0x300 */
+    __IO uint32_t INTENSET;            /* 0x304 */
+    __IO uint32_t INTENCLR;            /* 0x308 */
+    __I  uint32_t RESERVED3[13];       /* 0x30C..0x33C */
+    __IO uint32_t EVTEN;               /* 0x340 */
+    __IO uint32_t EVTENSET;            /* 0x344 */
+    __IO uint32_t EVTENCLR;            /* 0x348 */
+    __I  uint32_t RESERVED4[110];      /* 0x34C..0x500 */
+    __I  uint32_t COUNTER;             /* 0x504 */
+    __IO uint32_t PRESCALER;           /* 0x508 */
+    __I  uint32_t RESERVED5[13];       /* 0x50C..0x53C */
+    __IO uint32_t CC[4];               /* 0x540..0x54C */
+} NRF_RTC_Type;
+
+#define NRF_RTC1_BASE   (0x40011000UL)
+#define NRF_RTC1        ((NRF_RTC_Type *)NRF_RTC1_BASE)
+
 /* Compile-time layout assertions */
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 #include <stddef.h>
+_Static_assert(offsetof(NRF_RTC_Type, EVENTS_TICK) == 0x100, "RTC EVENTS_TICK offset");
+_Static_assert(offsetof(NRF_RTC_Type, INTENSET) == 0x304, "RTC INTENSET offset");
+_Static_assert(offsetof(NRF_RTC_Type, COUNTER) == 0x504, "RTC COUNTER offset");
+_Static_assert(offsetof(NRF_RTC_Type, PRESCALER) == 0x508, "RTC PRESCALER offset");
+_Static_assert(offsetof(NRF_RTC_Type, CC) == 0x540, "RTC CC offset");
 _Static_assert(offsetof(NRF_I2S_Type, PSEL.MCK) == 0x560, "I2S PSEL.MCK offset");
 _Static_assert(offsetof(NRF_I2S_Type, TXD_PTR) == 0x540, "I2S TXD.PTR offset");
 _Static_assert(offsetof(NRF_I2S_Type, RXTXD_MAXCNT) == 0x550, "I2S RXTXD.MAXCNT offset");

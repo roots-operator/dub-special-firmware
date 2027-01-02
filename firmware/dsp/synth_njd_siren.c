@@ -5,6 +5,7 @@
  */
 
 #include "synth_njd_siren.h"
+#include "dsp_scratch.h"
 #include <math.h>
 #include <string.h>
 
@@ -188,12 +189,12 @@ static void siren_prepare_block_cfg(const synth_njd_siren_t *s, siren_block_cfg_
     c->auto_fade_step     = 1.0f / dsp_maxf(1.0f, 0.003f * sr);
 }
 
-#define SIREN_SUBBLOCK_24K 64u
+#define SIREN_SUBBLOCK_24K SP1_DSP_SCRATCH_CHUNK_24K
 
-static float s_siren_chunk[SIREN_SUBBLOCK_24K];
-static float s_siren_y24[SIREN_SUBBLOCK_24K];
+#define s_siren_chunk (g_sp1_dsp_scratch.siren.chunk)
+#define s_siren_y24   (g_sp1_dsp_scratch.siren.y24)
 
-static __attribute__((noinline)) void siren_render_osc_chunk(synth_njd_siren_t *s,
+static __attribute__((noinline)) SP1_DSP_HOT void siren_render_osc_chunk(synth_njd_siren_t *s,
                                                              const siren_block_cfg_t *c,
                                                              float phase_inc0,
                                                              float phase_inc_step,
@@ -276,7 +277,87 @@ static __attribute__((noinline)) void siren_render_osc_chunk(synth_njd_siren_t *
     }
 }
 
-static __attribute__((noinline)) void siren_post_vca_chunk(synth_njd_siren_t *s,
+static __attribute__((noinline)) SP1_DSP_HOT void siren_post_vca_upsample_dry(synth_njd_siren_t *s,
+                                                                   const siren_block_cfg_t *c,
+                                                                   const float *osc_in,
+                                                                   float *dry_out,
+                                                                   size_t n24) {
+    const float headroom = c->headroom;
+    const float inv_headroom = c->inv_headroom;
+    const float tone_lp_alpha = c->tone_lp_alpha;
+    const float rc_hpf_alpha = c->rc_hpf_alpha;
+    const float vca_target = c->vca_target;
+    const float vca_alpha = c->vca_alpha;
+    const float cfg_fade_step = c->auto_fade_step;
+    const bool gate = s->gate;
+
+    float tone_lp = s->tone_lp_state;
+    float rc_in = s->rc_prev_in;
+    float rc_out = s->rc_prev_out;
+    float vca = s->vca_env;
+    float fade_gain = s->auto_fade_gain;
+    float fade_step = s->auto_fade_step;
+    float prev = s->up_prev;
+    size_t off = 0u;
+
+    if (gate || (fade_step == 0.0f && vca > 1.0e-3f)) {
+        for (size_t i = 0u; i < n24; i++) {
+            const float sat = headroom * fast_tanh(osc_in[i] * inv_headroom);
+            tone_lp += (sat - tone_lp) * tone_lp_alpha;
+            rc_out = rc_hpf_alpha * (rc_out + tone_lp - rc_in);
+            rc_in = tone_lp;
+            vca += (vca_target - vca) * vca_alpha;
+            float y = rc_out * vca;
+#ifdef DUBSPECIAL_HOST_TEST
+            y = dsp_flush_denormalf(y, 1e-15f);
+#endif
+            dry_out[off]      = 0.5f * (prev + y);
+            dry_out[off + 1u] = y;
+            prev = y;
+            off += 2u;
+        }
+    } else {
+        for (size_t i = 0u; i < n24; i++) {
+            float y = 0.0f;
+            if (fade_step > 0.0f) {
+                fade_gain -= fade_step;
+                if (fade_gain <= 0.0f) {
+                    fade_gain = 0.0f;
+                    dry_out[off] = 0.5f * prev;
+                    dry_out[off + 1u] = 0.0f;
+                    off += 2u;
+                    prev = 0.0f;
+                    if (off < n24 * 2u) dsp_zero_words(dry_out + off, (n24 * 2u - off) * sizeof(float));
+                    break;
+                }
+            }
+            const float sat = headroom * fast_tanh(osc_in[i] * inv_headroom);
+            tone_lp += (sat - tone_lp) * tone_lp_alpha;
+            rc_out = rc_hpf_alpha * (rc_out + tone_lp - rc_in);
+            rc_in = tone_lp;
+            vca += (vca_target - vca) * vca_alpha;
+            y = rc_out * vca * fade_gain;
+#ifdef DUBSPECIAL_HOST_TEST
+            y = dsp_flush_denormalf(y, 1e-15f);
+#endif
+            dry_out[off]      = 0.5f * (prev + y);
+            dry_out[off + 1u] = y;
+            prev = y;
+            off += 2u;
+            if (fade_step == 0.0f && vca < 3.0e-4f) fade_step = cfg_fade_step;
+        }
+    }
+
+    s->tone_lp_state = tone_lp;
+    s->rc_prev_in = rc_in;
+    s->rc_prev_out = rc_out;
+    s->vca_env = vca;
+    s->auto_fade_gain = fade_gain;
+    s->auto_fade_step = fade_step;
+    s->up_prev = prev;
+}
+
+static __attribute__((noinline)) SP1_DSP_HOT void siren_post_vca_chunk(synth_njd_siren_t *s,
                                                            const siren_block_cfg_t *c,
                                                            const float *osc_in,
                                                            float *y24_dst,
@@ -354,7 +435,7 @@ static __attribute__((noinline)) void siren_post_vca_chunk(synth_njd_siren_t *s,
     s->auto_fade_step = fade_step;
 }
 
-static __attribute__((noinline)) void siren_upsample_chunk(synth_njd_siren_t *s,
+static __attribute__((noinline)) SP1_DSP_HOT void siren_upsample_chunk(synth_njd_siren_t *s,
                                                            const float *y24,
                                                            float *dry_out,
                                                            float *rev_out,
@@ -469,11 +550,18 @@ static __attribute__((noinline)) void siren_process_block_core(synth_njd_siren_t
         const float inv_inc1 = 1.0f / inc1;
         const float inv_fc = 1.0f / fc;
 
+        sp1_dsp_scratch_acquire(SP1_DSP_SCRATCH_TAG_SIREN);
         siren_render_osc_chunk(s, c, inc0, (inc1 - inc0) * inv_fc,
                                inv_inc0, (inv_inc1 - inv_inc0) * inv_fc,
                                s_siren_chunk, n24);
-        siren_post_vca_chunk(s, c, s_siren_chunk, s_siren_y24, n24);
-        siren_upsample_chunk(s, s_siren_y24, dry_out, rev_out, &offset, frames, n24);
+        if (dry_out && !rev_out && (frames - offset) >= n24 * 2u) {
+            siren_post_vca_upsample_dry(s, c, s_siren_chunk, dry_out + offset, n24);
+            offset += n24 * 2u;
+        } else {
+            siren_post_vca_chunk(s, c, s_siren_chunk, s_siren_y24, n24);
+            siren_upsample_chunk(s, s_siren_y24, dry_out, rev_out, &offset, frames, n24);
+        }
+        sp1_dsp_scratch_release(SP1_DSP_SCRATCH_TAG_SIREN);
 
 #ifdef DUBSPECIAL_HOST_TEST
         s->tone_lp_state = dsp_flush_denormalf(s->tone_lp_state, 1e-15f);

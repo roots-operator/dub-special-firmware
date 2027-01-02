@@ -25,9 +25,11 @@ extern "C" {
 /* Execute hot DSP/HAL loops from Flash I-Code bus + 2 KB I-Cache (ICACHECNF=1).
  * Executing from 0x2000_0000 S-Bus SRAM is ~35-41% slower on nRF52840. */
 #define SP1_RAMFUNC
+#define SP1_DSP_HOT __attribute__((section(".text.sp1_dsp_hot")))
 #define SP1_INLINE  static inline
 #else
 #define SP1_RAMFUNC
+#define SP1_DSP_HOT
 #define SP1_INLINE  static inline
 #endif
 
@@ -100,15 +102,74 @@ static inline float fast_tanh(float x) {
 
 /*
  * Branchless C1 cubic soft-clipper: unity slope at 0, saturates smoothly at +-1.0 for |x| >= 1.5.
- * Compiles to vcse/vcmpe/vmovgt/vmovlt + 3 FPU ops with zero jumps on Cortex-M4F.
+ * Single-compare x^2 >= 2.25f fast path on Cortex-M4F.
  */
 static inline float fast_softclip_cubic(float x) {
 #ifdef DUBSPECIAL_HOST_TEST
     if (!dsp_isfinitef(x)) return 0.0f;
 #endif
-    if (x > 1.5f) x = 1.5f;
-    if (x < -1.5f) x = -1.5f;
-    return x * (1.0f - 0.148148148f * x * x);
+    const float x2 = x * x;
+    if (x2 >= 2.25f) return (x > 0.0f) ? 1.0f : -1.0f;
+    return x * (1.0f - 0.148148148f * x2);
+}
+
+/* ARMv7E-M single-cycle saturation & packing primitives with portable host fallbacks */
+static inline int32_t dsp_ssat24(int32_t v) {
+#if !defined(DUBSPECIAL_HOST_TEST) && defined(__arm__)
+    int32_t out;
+    __asm__ ("ssat %0, #24, %1" : "=r"(out) : "r"(v));
+    return out;
+#else
+    if (v > 8388607) return 8388607;
+    if (v < -8388608) return -8388608;
+    return v;
+#endif
+}
+
+static inline int32_t dsp_ssat16(int32_t v) {
+#if !defined(DUBSPECIAL_HOST_TEST) && defined(__arm__)
+    int32_t out;
+    __asm__ ("ssat %0, #16, %1" : "=r"(out) : "r"(v));
+    return out;
+#else
+    if (v > 32767) return 32767;
+    if (v < -32768) return -32768;
+    return v;
+#endif
+}
+
+static inline uint32_t dsp_pkhbt_i16(int32_t lo, int32_t hi) {
+#if !defined(DUBSPECIAL_HOST_TEST) && defined(__arm__)
+    uint32_t out;
+    __asm__ ("pkhbt %0, %1, %2, lsl #16" : "=r"(out) : "r"(lo), "r"(hi));
+    return out;
+#else
+    return ((uint32_t)(uint16_t)lo) | (((uint32_t)(uint16_t)hi) << 16);
+#endif
+}
+
+static inline int32_t dsp_f32_to_i24(float x, float scale) {
+#ifdef DUBSPECIAL_HOST_TEST
+    if (!dsp_isfinitef(x)) return 0;
+    const float s = x * scale;
+    if (s >= 8388607.0f) return 8388607;
+    if (s <= -8388608.0f) return -8388608;
+    return (int32_t)s;
+#else
+    return dsp_ssat24((int32_t)(x * scale));
+#endif
+}
+
+static inline int32_t dsp_f32_to_i16(float x, float scale) {
+#ifdef DUBSPECIAL_HOST_TEST
+    if (!dsp_isfinitef(x)) return 0;
+    const float s = x * scale;
+    if (s >= 32767.0f) return 32767;
+    if (s <= -32768.0f) return -32768;
+    return (int32_t)s;
+#else
+    return dsp_ssat16((int32_t)(x * scale));
+#endif
 }
 
 /*

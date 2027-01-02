@@ -119,13 +119,12 @@ typedef union {
         } p1;
     } flac;
     struct {
-        r1_mp3_dec_t    dec;                                            /* 22,976 B (mp3dec_t + scratch) */
+        r1_mp3_dec_t    dec;                                            /* 29,440 B (mp3dec_t + scratch + 6,340 B SRAM tables) */
         uint8_t         in_buf[R1_MP3_IN_RING_BYTES] __attribute__((aligned(4))); /* 4,096 B */
-        uint8_t         wrap_buf[R1_MP3_WRAP_BYTES]  __attribute__((aligned(4))); /* 2,880 B */
+        uint8_t         wrap_buf[R1_MP3_WRAP_BYTES]  __attribute__((aligned(4))); /* 2,048 B */
         int16_t         frame_pcm[R1_MP3_MAX_FRAME_PCM];                /* 4,608 B */
-        float           out_l[EMMC_PCM_OUT_MP3_M1_FRAMES];              /* 8,192 B */
-        float           out_r[EMMC_PCM_OUT_MP3_M1_FRAMES];              /* 8,192 B */
-        r1_mp3_resamp_t resamp;                                         /* ~64 B */
+        int16_t         out_pcm[EMMC_PCM_OUT_MP3_M1_FRAMES][2];         /* 8,192 B (42.7 ms @ 48 kHz) */
+        r1_mp3_resamp_t resamp;                                         /* ~36 B */
     } mp3;
     struct {
         uint8_t                codec_reserved[EMMC_FAT32_EXT_ARENA_OFFSET];
@@ -193,6 +192,7 @@ typedef struct {
     bool                 io_in_flight;
     bool                 playing;
     bool                 repriming;
+    bool                 starve_fade_in;
     bool                 stem_only_mode;
     bool                 has_playable_song;
     volatile uint32_t    ring_starve_count;
@@ -209,7 +209,7 @@ void emmc_stream_deck_select_song(emmc_stream_deck_t *d, uint32_t song_idx, bool
 bool emmc_stream_deck_step_song(emmc_stream_deck_t *d, int dir, bool auto_play);
 /* Returns true if playing state actually changed. */
 bool emmc_stream_deck_set_playing(emmc_stream_deck_t *d, bool play);
-void emmc_stream_deck_service_io(emmc_stream_deck_t *d);
+bool emmc_stream_deck_service_io(emmc_stream_deck_t *d);
 
 static inline uint32_t emmc_stream_deck_elapsed_frames(const emmc_stream_deck_t *d) {
     return d ? d->played_frames : 0U;

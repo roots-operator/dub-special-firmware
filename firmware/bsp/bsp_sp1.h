@@ -106,6 +106,7 @@ void bsp_wdt_feed(void);
 void     bsp_delay_us(uint32_t us);
 void     bsp_delay_ms(uint32_t ms);
 uint32_t bsp_millis(void);
+bool     bsp_rtc_is_active(void);
 
 /* Host test helpers */
 #ifdef DUBSPECIAL_HOST_TEST

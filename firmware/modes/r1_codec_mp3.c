@@ -388,6 +388,16 @@ void r1_mp3_dec_init(r1_mp3_dec_t *dec) {
     if (!dec) return;
     r1_mp3_impl_t *impl = (r1_mp3_impl_t *)dec;
     mp3dec_init(&impl->dec);
+    mp3dec_init_sram_tables(&impl->scratch);
+    impl->scratch.yield_fn = NULL;
+    impl->scratch.yield_ctx = NULL;
+}
+
+void r1_mp3_dec_set_yield(r1_mp3_dec_t *dec, r1_mp3_yield_fn_t fn, void *ctx) {
+    if (!dec) return;
+    r1_mp3_impl_t *impl = (r1_mp3_impl_t *)dec;
+    impl->scratch.yield_fn = fn;
+    impl->scratch.yield_ctx = ctx;
 }
 
 bool r1_mp3_decode_frame(r1_mp3_dec_t *dec,
@@ -410,7 +420,7 @@ bool r1_mp3_decode_frame(r1_mp3_dec_t *dec,
     return info_out->samples_per_ch > 0U;
 }
 
-/* =========================== 48 kHz FPU Resampler =========================== */
+/* =========================== 48 kHz Fast Q15 Resampler =========================== */
 
 void r1_mp3_resamp_init(r1_mp3_resamp_t *rs, uint32_t src_rate, uint8_t channels) {
     if (!rs) return;
@@ -427,12 +437,153 @@ void r1_mp3_resamp_init(r1_mp3_resamp_t *rs, uint32_t src_rate, uint8_t channels
     rs->hist_primed = 0U;
 }
 
-static inline float hermite4_f32(float y0, float y1, float y2, float y3, float t) {
-    float c0 = y1;
-    float c1 = 0.5f * (y2 - y0);
-    float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
-    float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
-    return ((c3 * t + c2) * t + c1) * t + c0;
+__attribute__((noinline)) size_t r1_mp3_resamp_process_i16(r1_mp3_resamp_t *rs,
+                                                           const int16_t *in_pcm,
+                                                           uint16_t in_frames,
+                                                           uint16_t *in_pos,
+                                                           int16_t (*out_lr)[2],
+                                                           size_t out_cap) {
+    if (!rs || !in_pcm || !in_pos || !out_lr || out_cap == 0U) return 0U;
+    uint16_t ip = *in_pos;
+    size_t produced = 0U;
+
+    /* Zero-cost 1:1 bypass when source MP3 is already 48 kHz */
+    if (rs->bypass_48k) {
+        size_t avail = (ip < in_frames) ? (size_t)(in_frames - ip) : 0U;
+        size_t take = (avail < out_cap) ? avail : out_cap;
+        if (rs->channels == 1U) {
+            for (size_t i = 0U; i < take; i++) {
+                int16_t v = in_pcm[ip + i];
+                out_lr[i][0] = v;
+                out_lr[i][1] = v;
+            }
+        } else if (take > 0U) {
+            memcpy(out_lr, &in_pcm[(size_t)ip * 2U], take * 4U);
+        }
+        *in_pos = (uint16_t)(ip + take);
+        return take;
+    }
+
+    /* Register-cached 2-tap Q15 linear resampler (zero float, zero libm) */
+    const uint32_t s_int = rs->step_int;
+    const uint32_t s_frac = rs->step_frac;
+    const bool is_mono = (rs->channels == 1U);
+
+    /* Prime the 2-tap window once at stream start */
+    while (rs->hist_primed < 2U) {
+        if (ip >= in_frames) {
+            *in_pos = ip;
+            return 0U;
+        }
+        int16_t sl, sr;
+        if (is_mono) {
+            sl = in_pcm[ip];
+            sr = sl;
+        } else {
+            const int16_t *sp = &in_pcm[(size_t)ip * 2U];
+            sl = sp[0];
+            sr = sp[1];
+        }
+        ip++;
+        if (rs->hist_primed == 0U) {
+            rs->prev_l = sl; rs->prev_r = sr;
+            rs->cur_l  = sl; rs->cur_r  = sr;
+        } else {
+            rs->cur_l = sl; rs->cur_r = sr;
+        }
+        rs->hist_primed++;
+    }
+
+    int16_t prev_l = rs->prev_l, prev_r = rs->prev_r;
+    int16_t cur_l  = rs->cur_l,  cur_r  = rs->cur_r;
+    uint32_t p_int = rs->phase_int;
+    uint32_t p_frac = rs->phase_frac;
+
+    /* Dedicated stereo upsampling fast path (44.1 / 32 / 24 / 22.05 kHz -> 48 kHz) */
+    if (!is_mono && s_int == 0U) {
+        if (p_int > 0U) {
+            if (ip >= in_frames) goto done_resamp;
+            uint32_t pair = 0U;
+            memcpy(&pair, &in_pcm[(size_t)ip * 2U], 4U);
+            ip++;
+            prev_l = cur_l; prev_r = cur_r;
+            cur_l  = (int16_t)(pair & 0xFFFFU);
+            cur_r  = (int16_t)(pair >> 16);
+            p_int  = 0U;
+        }
+        int32_t pl = prev_l, pr = prev_r;
+        int32_t dl = (int32_t)cur_l - pl;
+        int32_t dr = (int32_t)cur_r - pr;
+        while (produced < out_cap) {
+            int32_t t15 = (int32_t)(p_frac >> 17);
+            int32_t yl = pl + ((dl * t15) >> 15);
+            int32_t yr = pr + ((dr * t15) >> 15);
+            uint32_t out_pk = (uint32_t)(uint16_t)yl | ((uint32_t)(uint16_t)yr << 16);
+            memcpy(&out_lr[produced], &out_pk, 4U);
+            produced++;
+
+            uint32_t next_frac = p_frac + s_frac;
+            if (next_frac < p_frac) {
+                p_frac = next_frac;
+                if (ip >= in_frames) {
+                    p_int = 1U;
+                    prev_l = (int16_t)pl; prev_r = (int16_t)pr;
+                    goto done_resamp;
+                }
+                uint32_t pair = 0U;
+                memcpy(&pair, &in_pcm[(size_t)ip * 2U], 4U);
+                ip++;
+                pl = cur_l; pr = cur_r;
+                cur_l = (int16_t)(pair & 0xFFFFU);
+                cur_r = (int16_t)(pair >> 16);
+                dl = (int32_t)cur_l - pl;
+                dr = (int32_t)cur_r - pr;
+            } else {
+                p_frac = next_frac;
+            }
+        }
+        prev_l = (int16_t)pl; prev_r = (int16_t)pr;
+        goto done_resamp;
+    }
+
+    while (produced < out_cap) {
+        while (p_int > 0U) {
+            if (ip >= in_frames) {
+                goto done_resamp;
+            }
+            int16_t sl, sr;
+            if (is_mono) {
+                sl = in_pcm[ip];
+                sr = sl;
+            } else {
+                const int16_t *sp = &in_pcm[(size_t)ip * 2U];
+                sl = sp[0];
+                sr = sp[1];
+            }
+            ip++;
+            prev_l = cur_l; prev_r = cur_r;
+            cur_l  = sl;    cur_r  = sr;
+            p_int--;
+        }
+
+        int32_t t15 = (int32_t)(p_frac >> 17);
+        out_lr[produced][0] = (int16_t)((int32_t)prev_l + ((((int32_t)cur_l - (int32_t)prev_l) * t15) >> 15));
+        out_lr[produced][1] = (int16_t)((int32_t)prev_r + ((((int32_t)cur_r - (int32_t)prev_r) * t15) >> 15));
+        produced++;
+
+        uint32_t next_frac = p_frac + s_frac;
+        uint32_t carry = (next_frac < p_frac) ? 1U : 0U;
+        p_frac = next_frac;
+        p_int = s_int + carry;
+    }
+
+done_resamp:
+    rs->prev_l = prev_l; rs->prev_r = prev_r;
+    rs->cur_l  = cur_l;  rs->cur_r  = cur_r;
+    rs->phase_int = p_int;
+    rs->phase_frac = p_frac;
+    *in_pos = ip;
+    return produced;
 }
 
 __attribute__((noinline)) size_t r1_mp3_resamp_process(r1_mp3_resamp_t *rs,
@@ -444,104 +595,18 @@ __attribute__((noinline)) size_t r1_mp3_resamp_process(r1_mp3_resamp_t *rs,
                                                        size_t out_cap) {
     if (!rs || !in_pcm || !in_pos || !out_l || !out_r || out_cap == 0U) return 0U;
     const float inv = 1.0f / 32768.0f;
-    uint16_t ip = *in_pos;
-    size_t produced = 0U;
-
-    /* Zero-cost 1:1 bypass when source MP3 is already 48 kHz */
-    if (rs->bypass_48k) {
-        size_t avail = (ip < in_frames) ? (size_t)(in_frames - ip) : 0U;
-        size_t take = (avail < out_cap) ? avail : out_cap;
-        if (rs->channels == 1U) {
-            for (size_t i = 0U; i < take; i++) {
-                float v = (float)in_pcm[ip + i] * inv;
-                out_l[i] = v;
-                out_r[i] = v;
-            }
-        } else {
-            const int16_t *src = &in_pcm[(size_t)ip * 2U];
-            for (size_t i = 0U; i < take; i++) {
-                out_l[i] = (float)src[i * 2U + 0U] * inv;
-                out_r[i] = (float)src[i * 2U + 1U] * inv;
-            }
+    int16_t tmp[64][2];
+    size_t total = 0U;
+    while (total < out_cap) {
+        size_t chunk = out_cap - total;
+        if (chunk > 64U) chunk = 64U;
+        size_t got = r1_mp3_resamp_process_i16(rs, in_pcm, in_frames, in_pos, tmp, chunk);
+        for (size_t i = 0U; i < got; i++) {
+            out_l[total + i] = (float)tmp[i][0] * inv;
+            out_r[total + i] = (float)tmp[i][1] * inv;
         }
-        *in_pos = (uint16_t)(ip + take);
-        return take;
+        total += got;
+        if (got < chunk) break;
     }
-
-    /* 4-tap Catmull-Rom / Hermite cubic resampler (split 32.32 phase, zero double).
-     * Cache 4-tap window and phase in FPU/CPU registers for the hot loop. */
-    const float inv_q32 = 1.0f / 4294967296.0f;
-    const uint32_t s_int = rs->step_int;
-    const uint32_t s_frac = rs->step_frac;
-    const bool is_mono = (rs->channels == 1U);
-
-    /* Prime the 4-tap history window once at stream start */
-    while (rs->hist_primed < 4U) {
-        if (ip >= in_frames) {
-            *in_pos = ip;
-            return 0U;
-        }
-        float sl, sr;
-        if (is_mono) {
-            sl = (float)in_pcm[ip] * inv;
-            sr = sl;
-        } else {
-            sl = (float)in_pcm[(size_t)ip * 2U + 0U] * inv;
-            sr = (float)in_pcm[(size_t)ip * 2U + 1U] * inv;
-        }
-        ip++;
-        if (rs->hist_primed == 0U) {
-            rs->hist_l[0] = sl; rs->hist_l[1] = sl; rs->hist_l[2] = sl; rs->hist_l[3] = sl;
-            rs->hist_r[0] = sr; rs->hist_r[1] = sr; rs->hist_r[2] = sr; rs->hist_r[3] = sr;
-            rs->hist_primed = 2U;
-        } else {
-            rs->hist_l[rs->hist_primed] = sl;
-            rs->hist_r[rs->hist_primed] = sr;
-            rs->hist_primed++;
-        }
-    }
-
-    float h0l = rs->hist_l[0], h1l = rs->hist_l[1], h2l = rs->hist_l[2], h3l = rs->hist_l[3];
-    float h0r = rs->hist_r[0], h1r = rs->hist_r[1], h2r = rs->hist_r[2], h3r = rs->hist_r[3];
-    uint32_t p_int = rs->phase_int;
-    uint32_t p_frac = rs->phase_frac;
-
-    while (produced < out_cap) {
-        while (p_int > 0U) {
-            if (ip >= in_frames) {
-                goto done_resamp;
-            }
-            float sl, sr;
-            if (is_mono) {
-                sl = (float)in_pcm[ip] * inv;
-                sr = sl;
-            } else {
-                const int16_t *sp = &in_pcm[(size_t)ip * 2U];
-                sl = (float)sp[0] * inv;
-                sr = (float)sp[1] * inv;
-            }
-            ip++;
-            h0l = h1l; h1l = h2l; h2l = h3l; h3l = sl;
-            h0r = h1r; h1r = h2r; h2r = h3r; h3r = sr;
-            p_int--;
-        }
-
-        float t = (float)p_frac * inv_q32;
-        out_l[produced] = hermite4_f32(h0l, h1l, h2l, h3l, t);
-        out_r[produced] = hermite4_f32(h0r, h1r, h2r, h3r, t);
-        produced++;
-
-        uint32_t next_frac = p_frac + s_frac;
-        uint32_t carry = (next_frac < p_frac) ? 1U : 0U;
-        p_frac = next_frac;
-        p_int = s_int + carry;
-    }
-
-done_resamp:
-    rs->hist_l[0] = h0l; rs->hist_l[1] = h1l; rs->hist_l[2] = h2l; rs->hist_l[3] = h3l;
-    rs->hist_r[0] = h0r; rs->hist_r[1] = h1r; rs->hist_r[2] = h2r; rs->hist_r[3] = h3r;
-    rs->phase_int = p_int;
-    rs->phase_frac = p_frac;
-    *in_pos = ip;
-    return produced;
+    return total;
 }

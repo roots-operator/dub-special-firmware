@@ -179,6 +179,11 @@ static void test_resampler_accuracy(void) {
     }
 }
 
+static void mp3_yield_counter(void *ctx) {
+    uint32_t *cnt = (uint32_t *)ctx;
+    (*cnt)++;
+}
+
 static void test_corrupt_mp3_resilience(void) {
     printf("Testing corrupt/malformed MP3 decode resilience...\n");
     r1_mp3_dec_t *dec = calloc(1U, sizeof(*dec));
@@ -199,12 +204,16 @@ static void test_corrupt_mp3_resilience(void) {
                                    id3, (uint32_t)sizeof(k_demo_mp3_44k1), &mi), "Fixture probed");
     size_t off = mi.audio_offset;
     size_t decoded_frames = 0U;
+    size_t mp3_frame_count = 0U;
+    uint32_t yield_count = 0U;
     double sum_sq = 0.0;
+    r1_mp3_dec_set_yield(dec, mp3_yield_counter, &yield_count);
     while (off < sizeof(k_demo_mp3_44k1)) {
         bool d = r1_mp3_decode_frame(dec, k_demo_mp3_44k1 + off, sizeof(k_demo_mp3_44k1) - off, pcm, &fo);
         if (fo.bytes_consumed == 0U) break;
         off += fo.bytes_consumed;
         if (d) {
+            mp3_frame_count++;
             decoded_frames += fo.samples_per_ch;
             for (size_t i = 0U; i < (size_t)fo.samples_per_ch * 2U; i++) {
                 double v = (double)pcm[i] / 32768.0;
@@ -212,9 +221,14 @@ static void test_corrupt_mp3_resilience(void) {
             }
         }
     }
+    r1_mp3_dec_set_yield(dec, NULL, NULL);
     double rms = decoded_frames ? sqrt(sum_sq / (double)(decoded_frames * 2U)) : 0.0;
-    printf("  [fixture decode] decoded_frames=%zu rms=%.4f\n", decoded_frames, rms);
+    double yields_per_frame = mp3_frame_count ? ((double)yield_count / (double)mp3_frame_count) : 0.0;
+    printf("  [fixture decode] decoded_frames=%zu rms=%.4f mp3_frames=%zu yields=%u (%.1f/frame)\n",
+           decoded_frames, rms, mp3_frame_count, yield_count, yields_per_frame);
     ASSERT_TRUE(decoded_frames >= 10000U && rms > 0.05, "Real MP3 fixture decodes full audio");
+    ASSERT_TRUE(mp3_frame_count > 0U && yields_per_frame >= 20.0,
+                "Cooperative yield fires >= 20 times per stereo MPEG-1 Layer III frame");
     free(dec);
 }
 

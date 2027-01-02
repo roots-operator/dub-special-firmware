@@ -79,6 +79,15 @@ void tpt_fx2_process_block(tpt_fx2_t *fx,
                            float *out_r,
                            size_t frames);
 
+/* In-place dry/wet blend + master limiter fused into the 24->48 kHz upsample
+ * for 4/6-stage Phasers (eliminates redundant mode*_mix_phaser_limit passes). */
+void tpt_fx2_process_blend_limit(tpt_fx2_t *fx,
+                                 float *io_l,
+                                 float *io_r,
+                                 float *cur_pwet_io,
+                                 float target_pwet,
+                                 size_t frames);
+
 #ifdef __cplusplus
 }
 #endif

@@ -27,19 +27,45 @@ extern "C" {
 #define DSP_XOVER_F1_BASS_MID_HZ 500.0f
 #define DSP_XOVER_F2_MID_TOP_HZ  3000.0f
 
+/* 2nd-order Butterworth TPT SVF: yields both LP2 and matched AP2 from one shared pole */
 typedef struct {
-    /* First split at f1 (220 Hz): low/high LR4 */
+    float g;
+    float a1;
+    float a2;
+    float ic1;
+    float ic2;
+} xover_svf_t;
+
+static inline void xover_svf_reset(xover_svf_t *s) {
+    s->ic1 = 0.0f;
+    s->ic2 = 0.0f;
+}
+
+static inline void xover_svf_set_butterworth(xover_svf_t *s, float fc, float sr) {
+    const float safe_sr = (sr > 100.0f) ? sr : SP1_SAMPLE_RATE;
+    const float clamped_fc = dsp_clampf(fc, 10.0f, safe_sr * 0.45f);
+    const float g = tanf(DSP_PI_F * clamped_fc / safe_sr);
+    const float a1 = 1.0f / (1.0f + g * (g + DSP_SQRT2_F));
+    s->g = g;
+    s->a1 = a1;
+    s->a2 = g * a1;
+    s->ic1 = 0.0f;
+    s->ic2 = 0.0f;
+}
+
+typedef struct {
+    /* First split at f1 (500 Hz): low/high LR4 */
     biquad_t s1_lp1, s1_lp2;
     biquad_t s1_hp1, s1_hp2;
     /* Matched AP2 phase alignment */
     biquad_t ap_low_f2;  /* AP2(f2) on low branch (matches f2 split on high branch) */
     biquad_t ap_high_f0; /* AP2(f0) on high branch (matches f0 split on low branch) */
-    /* Low split at f0 (250 Hz): SUB / BASS via exact AP2 - LP4 */
-    biquad_t s0_lp1, s0_lp2;
-    biquad_t s0_ap;
-    /* High split at f2 (3000 Hz): MIDS / TOPS via exact AP2 - LP4 */
-    biquad_t s2_lp1, s2_lp2;
-    biquad_t s2_ap;
+    /* Low split at f0 (250 Hz): SUB / BASS via shared-pole Butterworth SVF + LP2 */
+    xover_svf_t s0_svf;
+    biquad_t s0_lp2;
+    /* High split at f2 (3000 Hz): MIDS / TOPS via shared-pole Butterworth SVF + LP2 */
+    xover_svf_t s2_svf;
+    biquad_t s2_lp2;
 } dsp_xover_4way_ch_t;
 
 typedef struct {
@@ -51,7 +77,8 @@ typedef struct {
     dsp_xover_4way_ch_t ch_r;
     /* 24 kHz mono-low (< f1) branch state for process_block_monolow */
     biquad_t ml_s1_lp1, ml_s1_lp2, ml_ap_low_f2;
-    biquad_t ml_s0_lp1, ml_s0_lp2, ml_s0_ap;
+    xover_svf_t ml_s0_svf;
+    biquad_t ml_s0_lp2;
     float ml_prev_sub, ml_prev_bass;
 } dsp_crossover_4way_t;
 

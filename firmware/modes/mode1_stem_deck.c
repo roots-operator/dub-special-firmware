@@ -5,6 +5,7 @@
  */
 
 #include "mode1_stem_deck.h"
+#include "mode_scratch.h"
 #include "../bsp/bsp_sp1.h"
 #include "../hal/hal_audio.h"
 #include "../hal/hal_diag.h"
@@ -12,7 +13,7 @@
 #include <math.h>
 #include <string.h>
 
-#define MODE1_BLOCK_SCRATCH 128U
+#define MODE1_BLOCK_SCRATCH SP1_MODE_BLOCK_SCRATCH
 
 typedef struct {
     uint8_t mode_id;
@@ -286,10 +287,10 @@ static void mode1_service_wheel_up(mode1_stem_deck_t *m) {
     }
 }
 
-void mode1_service_io(mode1_stem_deck_t *m) {
-    if (!m) return;
+bool mode1_service_io(mode1_stem_deck_t *m) {
+    if (!m) return false;
     mode1_service_wheel_up(m);
-    emmc_stream_deck_service_io(&m->deck);
+    return emmc_stream_deck_service_io(&m->deck);
 }
 
 bool mode1_is_stems_active(const mode1_stem_deck_t *m) {
@@ -625,17 +626,17 @@ void mode1_handle_controls(mode1_stem_deck_t *m,
     }
 }
 
-/* File-scope scratch buffers (keeps stack tiny) */
-static float s_m1_dry_l[MODE1_BLOCK_SCRATCH];
-static float s_m1_dry_r[MODE1_BLOCK_SCRATCH];
-static float s_m1_sir_dry[MODE1_BLOCK_SCRATCH];
-static float s_m1_syn_dry[MODE1_BLOCK_SCRATCH];
-static float s_m1_echo_in_l[MODE1_BLOCK_SCRATCH];
-static float s_m1_echo_in_r[MODE1_BLOCK_SCRATCH];
-static float s_m1_echo_out_l[MODE1_BLOCK_SCRATCH];
-static float s_m1_echo_out_r[MODE1_BLOCK_SCRATCH];
-static float s_m1_phs_out_l[MODE1_BLOCK_SCRATCH];
-static float s_m1_phs_out_r[MODE1_BLOCK_SCRATCH];
+/* Shared mode scratch union (saves SRAM across mutually exclusive modes) */
+#define s_m1_dry_l      (g_sp1_mode_scratch.m1.dry_l)
+#define s_m1_dry_r      (g_sp1_mode_scratch.m1.dry_r)
+#define s_m1_sir_dry    (g_sp1_mode_scratch.m1.sir_dry)
+#define s_m1_syn_dry    (g_sp1_mode_scratch.m1.syn_dry)
+#define s_m1_echo_in_l  (g_sp1_mode_scratch.m1.echo_in_l)
+#define s_m1_echo_in_r  (g_sp1_mode_scratch.m1.echo_in_r)
+#define s_m1_echo_out_l (g_sp1_mode_scratch.m1.echo_out_l)
+#define s_m1_echo_out_r (g_sp1_mode_scratch.m1.echo_out_r)
+#define s_m1_phs_out_l  (g_sp1_mode_scratch.m1.phs_out_l)
+#define s_m1_phs_out_r  (g_sp1_mode_scratch.m1.phs_out_r)
 
 static __attribute__((noinline)) void mode1_zero_fbuf(float *buf, size_t n) {
     dsp_zero_words(buf, n * sizeof(float));
@@ -695,31 +696,6 @@ static __attribute__((noinline)) void mode1_mix_synths(const float *sir_dry,
             echo_in_r[i] += se;
         }
     }
-}
-
-static __attribute__((noinline)) void mode1_mix_phaser_limit(mode1_stem_deck_t *m,
-                                                             float pwet,
-                                                             float *out_l,
-                                                             float *out_r,
-                                                             size_t n) {
-    float cur_p = m->cur_rwet;
-    tpt_fx2_process_block(&m->dsp->fx2, out_l, out_r, s_m1_phs_out_l, s_m1_phs_out_r, n);
-    if (fabsf(cur_p - pwet) < 1e-5f) {
-        cur_p = pwet;
-        const float dry_w = 1.0f - cur_p;
-        for (size_t i = 0U; i < n; i++) {
-            out_l[i] = dsp_master_limit(out_l[i] * dry_w + s_m1_phs_out_l[i] * cur_p);
-            out_r[i] = dsp_master_limit(out_r[i] * dry_w + s_m1_phs_out_r[i] * cur_p);
-        }
-    } else {
-        for (size_t i = 0U; i < n; i++) {
-            cur_p += (pwet - cur_p) * 0.008f;
-            const float dry_w = 1.0f - cur_p;
-            out_l[i] = dsp_master_limit(out_l[i] * dry_w + s_m1_phs_out_l[i] * cur_p);
-            out_r[i] = dsp_master_limit(out_r[i] * dry_w + s_m1_phs_out_r[i] * cur_p);
-        }
-    }
-    m->cur_rwet = cur_p;
 }
 
 static __attribute__((noinline)) void mode1_apply_limit_pair(float *out_l, float *out_r, size_t n) {
@@ -792,7 +768,7 @@ static __attribute__((noinline)) void mode1_sum_master(mode1_stem_deck_t *m,
     m->cur_ewet = cur_e;
 
     if (phs_active && m->dsp) {
-        mode1_mix_phaser_limit(m, pwet, out_l, out_r, n);
+        tpt_fx2_process_blend_limit(&m->dsp->fx2, out_l, out_r, &m->cur_rwet, pwet, n);
     } else {
         m->cur_rwet = pwet;
         mode1_apply_limit_pair(out_l, out_r, n);
@@ -993,6 +969,7 @@ void mode1_process_block(mode1_stem_deck_t *m,
     const float sir_send = m->siren_echo_wet * SP1_SYNTH_SIREN_ECHO_M2;
     const uint8_t active_sends = (uint8_t)(m->send_hold_mask | m->send_latch_mask);
 
+    sp1_mode_scratch_acquire(SP1_MODE_SCRATCH_TAG_M1);
     size_t offset = 0U;
     while (offset < frames) {
         size_t n = frames - offset;
@@ -1005,6 +982,7 @@ void mode1_process_block(mode1_stem_deck_t *m,
         }
         offset += n;
     }
+    sp1_mode_scratch_release(SP1_MODE_SCRATCH_TAG_M1);
 }
 
 void mode1_fill_led_view(const mode1_stem_deck_t *m,

@@ -6,6 +6,7 @@
 
 #define PAD_ROM_DATA_IMPLEMENTATION
 #include "pad_lickshot_bank.h"
+#include "dsp_scratch.h"
 #include <math.h>
 #include <string.h>
 
@@ -28,15 +29,7 @@ static const int16_t k_pad_ima_step_tab[89] = {
 };
 
 static inline int32_t pad_clamp_i16(int32_t v) {
-#if !defined(DUBSPECIAL_HOST_TEST) && defined(__arm__)
-    int32_t out;
-    __asm__ ("ssat %0, #16, %1" : "=r"(out) : "r"(v));
-    return out;
-#else
-    if (v > 32767) return 32767;
-    if (v < -32768) return -32768;
-    return v;
-#endif
+    return dsp_ssat16(v);
 }
 
 static inline int16_t pad_ima_decode_at(uint32_t byte_off,
@@ -249,26 +242,107 @@ bool pad_lickshot_bank_is_asleep(const pad_lickshot_bank_t *b) {
     return b->asleep;
 }
 
-#define PAD_SUBBLOCK_24K 64u
+#define PAD_SUBBLOCK_24K SP1_DSP_SCRATCH_CHUNK_24K
 
-static float s_pad_sum_dry[PAD_SUBBLOCK_24K];
-static float s_pad_sum_echo[PAD_SUBBLOCK_24K];
-static float s_pad_sum_rev[PAD_SUBBLOCK_24K];
-static float s_pad_y24_dry[PAD_SUBBLOCK_24K];
-static float s_pad_y24_echo[PAD_SUBBLOCK_24K];
-static float s_pad_y24_rev[PAD_SUBBLOCK_24K];
+#define s_pad_sum_dry  (g_sp1_dsp_scratch.pad.sum_dry)
+#define s_pad_sum_echo (g_sp1_dsp_scratch.pad.sum_echo)
+#define s_pad_sum_rev  (g_sp1_dsp_scratch.pad.sum_rev)
+#define s_pad_y24_dry  (g_sp1_dsp_scratch.pad.y24_dry)
+#define s_pad_y24_echo (g_sp1_dsp_scratch.pad.y24_echo)
+#define s_pad_y24_rev  (g_sp1_dsp_scratch.pad.y24_rev)
 
-static __attribute__((noinline)) void pad_render_voice_chunk(pad_voice_t *v,
-                                                             float *sum_dry,
-                                                             float *sum_echo,
-                                                             float *sum_rev,
-                                                             bool do_echo,
-                                                             bool do_rev,
-                                                             size_t chunk) {
+/* Stage 1: pure-integer 2x nibble-pair IMA-ADPCM decode into stack pcm[] */
+static __attribute__((noinline)) SP1_DSP_HOT void pad_ima_decode_span(uint32_t byte_off,
+                                                          uint32_t start_idx,
+                                                          uint32_t count,
+                                                          int32_t *pred_io,
+                                                          uint8_t *step_idx_io,
+                                                          int16_t *pcm_out) {
+    int32_t pred = *pred_io;
+    uint8_t idx = *step_idx_io;
+    uint32_t si = start_idx;
+    uint32_t o = 0u;
+
+    if ((si & 1u) != 0u && o < count) {
+        const uint8_t n = (uint8_t)(pad_rom_adpcm[byte_off + (si >> 1)] >> 4);
+        const int32_t step = (int32_t)k_pad_ima_step_tab[idx];
+        int32_t diff = step >> 3;
+        if (n & 4u) diff += step;
+        if (n & 2u) diff += step >> 1;
+        if (n & 1u) diff += step >> 2;
+        pred = dsp_ssat16((n & 8u) ? (pred - diff) : (pred + diff));
+        int32_t nidx = (int32_t)idx + (int32_t)k_pad_ima_index_tab[n];
+        if (nidx < 0) nidx = 0; else if (nidx > 88) nidx = 88;
+        idx = (uint8_t)nidx;
+        pcm_out[o++] = (int16_t)pred;
+        si++;
+    }
+
+    const uint8_t *src = &pad_rom_adpcm[byte_off + (si >> 1)];
+    while (o + 1u < count) {
+        const uint8_t packed = *src++;
+        /* Low nibble */
+        {
+            const uint8_t n = (uint8_t)(packed & 0x0Fu);
+            const int32_t step = (int32_t)k_pad_ima_step_tab[idx];
+            int32_t diff = step >> 3;
+            if (n & 4u) diff += step;
+            if (n & 2u) diff += step >> 1;
+            if (n & 1u) diff += step >> 2;
+            pred = dsp_ssat16((n & 8u) ? (pred - diff) : (pred + diff));
+            int32_t nidx = (int32_t)idx + (int32_t)k_pad_ima_index_tab[n];
+            if (nidx < 0) nidx = 0; else if (nidx > 88) nidx = 88;
+            idx = (uint8_t)nidx;
+            pcm_out[o++] = (int16_t)pred;
+        }
+        /* High nibble */
+        {
+            const uint8_t n = (uint8_t)(packed >> 4);
+            const int32_t step = (int32_t)k_pad_ima_step_tab[idx];
+            int32_t diff = step >> 3;
+            if (n & 4u) diff += step;
+            if (n & 2u) diff += step >> 1;
+            if (n & 1u) diff += step >> 2;
+            pred = dsp_ssat16((n & 8u) ? (pred - diff) : (pred + diff));
+            int32_t nidx = (int32_t)idx + (int32_t)k_pad_ima_index_tab[n];
+            if (nidx < 0) nidx = 0; else if (nidx > 88) nidx = 88;
+            idx = (uint8_t)nidx;
+            pcm_out[o++] = (int16_t)pred;
+        }
+    }
+
+    if (o < count) {
+        const uint8_t n = (uint8_t)(*src & 0x0Fu);
+        const int32_t step = (int32_t)k_pad_ima_step_tab[idx];
+        int32_t diff = step >> 3;
+        if (n & 4u) diff += step;
+        if (n & 2u) diff += step >> 1;
+        if (n & 1u) diff += step >> 2;
+        pred = dsp_ssat16((n & 8u) ? (pred - diff) : (pred + diff));
+        int32_t nidx = (int32_t)idx + (int32_t)k_pad_ima_index_tab[n];
+        if (nidx < 0) nidx = 0; else if (nidx > 88) nidx = 88;
+        idx = (uint8_t)nidx;
+        pcm_out[o++] = (int16_t)pred;
+    }
+
+    *pred_io = pred;
+    *step_idx_io = idx;
+}
+
+/* Stage 2: zero-spill resample + envelope + send mix (exact pitch == 1.0f integer bypass) */
+static __attribute__((noinline)) SP1_DSP_HOT void pad_resample_voice_span(pad_voice_t *v,
+                                                              const int16_t *pcm,
+                                                              uint32_t base_idx,
+                                                              float *sum_dry,
+                                                              float *sum_echo,
+                                                              float *sum_rev,
+                                                              bool do_echo,
+                                                              bool do_rev,
+                                                              size_t n) {
     const uint32_t last = v->rom_length - 1u;
-    const uint32_t byte_off = v->rom_byte_offset;
     const float f_last = (float)last;
     const float step = v->step;
+    const float inv_i16 = 1.0f / 32767.0f;
     const float vel = v->velocity;
     const float atk_step = v->atk_step;
     const float dec_coeff = v->decay_coeff;
@@ -282,81 +356,63 @@ static __attribute__((noinline)) void pad_render_voice_chunk(pad_voice_t *v,
     const bool choking = v->choking;
     const bool v_echo = do_echo && (ew > 0.0f);
     const bool v_rev  = do_rev  && (rw > 0.0f);
+    const bool unity_bypass = (fabsf(step - 1.0f) < 1e-5f) &&
+                              (fabsf(v->pos - (float)(uint32_t)v->pos) < 1e-5f);
 
     float pos = v->pos;
     float atk_g = v->atk_gain;
     float dec_env = v->decay_env;
     float choke_g = v->choke_gain;
     uint32_t age = v->age_samples;
-    uint32_t dec_idx = v->dec_idx;
-    int32_t ima_pred = v->ima_pred;
-    uint8_t ima_step = v->ima_step_idx;
-    int16_t h0 = v->hist[0];
-    int16_t h1 = v->hist[1];
-    int16_t h2 = v->hist[2];
-    int16_t h3 = v->hist[3];
+    float g = vel * atk_g * dec_env * choke_g;
+    bool atk_done = (atk_g >= 1.0f);
 
-    for (size_t i = 0u; i < chunk; i++) {
+    for (size_t i = 0u; i < n; i++) {
         if (pos >= f_last) {
             v->active = false;
             break;
         }
-
-        const uint32_t idx0 = (uint32_t)pos;
-        const float f = pos - (float)idx0;
-        const uint32_t target_dec = (idx0 + 2u <= last) ? (idx0 + 2u) : last;
-        while (dec_idx < target_dec) {
-            dec_idx++;
-            int16_t ns = pad_ima_decode_at(byte_off, dec_idx, &ima_pred, &ima_step);
-            h0 = h1;
-            h1 = h2;
-            h2 = h3;
-            h3 = ns;
-        }
-
-        float xm1, x0, x1, x2;
-        if (idx0 + 2u <= last) {
-            /* Normal interior window: hist[0..3] = [idx0-1, idx0, idx0+1, idx0+2] */
-            xm1 = (float)h0;
-            x0  = (float)h1;
-            x1  = (float)h2;
-            x2  = (float)h3;
+        float sample;
+        if (unity_bypass) {
+            const uint32_t ui = (uint32_t)pos - base_idx;
+            sample = (float)pcm[ui + 1u] * inv_i16;
         } else {
-            /* Tail clamp (last - 1): dec_idx == last, hist[0..3] = [last-3..last] */
-            xm1 = (float)h1;
-            x0  = (float)h2;
-            x1  = (float)h3;
-            x2  = (float)h3;
+            const uint32_t idx0 = (uint32_t)pos;
+            const float f = pos - (float)idx0;
+            const uint32_t ui = idx0 - base_idx;
+            const float xm1 = (float)pcm[ui + 0u];
+            const float x0  = (float)pcm[ui + 1u];
+            const float x1  = (float)pcm[ui + 2u];
+            const float x2  = (float)pcm[ui + 3u];
+            const float c1 = 0.5f * (x1 - xm1);
+            const float c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
+            const float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
+            sample = (((c3 * f + c2) * f + c1) * f + x0) * inv_i16;
         }
-        const float c1 = 0.5f * (x1 - xm1);
-        const float c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
-        const float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
-        float sample = (((c3 * f + c2) * f + c1) * f + x0) * (1.0f / 32767.0f);
-
         if (do_drive) {
             sample = fast_tanh(sample * drv_gain) * drv_makeup;
         }
-        if (atk_g < 1.0f) {
+        bool env_changed = false;
+        if (!atk_done) {
             atk_g += atk_step;
-            if (atk_g > 1.0f) atk_g = 1.0f;
+            if (atk_g >= 1.0f) { atk_g = 1.0f; atk_done = true; }
+            env_changed = true;
         }
         if (age >= hold_samp && dec_coeff < 1.0f) {
             dec_env *= dec_coeff;
-            if (dec_env < 1e-4f) {
-                v->active = false;
-                break;
-            }
+            if (dec_env < 1e-4f) { v->active = false; break; }
+            env_changed = true;
         }
         age++;
         if (choking) {
             choke_g -= choke_step;
-            if (choke_g <= 0.0f) {
-                v->active = false;
-                break;
-            }
+            if (choke_g <= 0.0f) { v->active = false; break; }
+            env_changed = true;
         }
-
-        const float voice_out = sample * vel * atk_g * dec_env * choke_g;
+        if (env_changed) {
+            g = vel * atk_g * dec_env * choke_g;
+        }
+        const float voice_out = sample * g;
         sum_dry[i] += voice_out;
         if (v_echo) sum_echo[i] += voice_out * ew;
         if (v_rev)  sum_rev[i]  += voice_out * rw;
@@ -368,16 +424,95 @@ static __attribute__((noinline)) void pad_render_voice_chunk(pad_voice_t *v,
     v->decay_env = dec_env;
     v->choke_gain = choke_g;
     v->age_samples = age;
-    v->dec_idx = dec_idx;
-    v->ima_pred = ima_pred;
-    v->ima_step_idx = ima_step;
-    v->hist[0] = h0;
-    v->hist[1] = h1;
-    v->hist[2] = h2;
-    v->hist[3] = h3;
 }
 
-static __attribute__((noinline)) void pad_mix_out_chunk(const float *sum_dry,
+static __attribute__((noinline)) SP1_DSP_HOT void pad_render_voice_chunk(pad_voice_t *v,
+                                                             float *sum_dry,
+                                                             float *sum_echo,
+                                                             float *sum_rev,
+                                                             bool do_echo,
+                                                             bool do_rev,
+                                                             size_t chunk) {
+    int16_t pcm[168];
+    const uint32_t last = v->rom_length - 1u;
+    size_t done = 0u;
+    while (done < chunk && v->active) {
+        size_t sub = chunk - done;
+        const float max_step = (v->step > 0.01f) ? v->step : 0.01f;
+        const size_t max_sub = (size_t)(160.0f / max_step);
+        if (sub > max_sub) sub = (max_sub > 0u) ? max_sub : 1u;
+        if (v->pos >= (float)last) { v->active = false; break; }
+
+        const uint32_t base_idx = (uint32_t)v->pos;
+        const float end_pos = v->pos + (float)sub * v->step;
+        const uint32_t end_idx0 = (end_pos >= (float)last) ? last : (uint32_t)end_pos;
+        const uint32_t need_end = (end_idx0 + 2u <= last) ? (end_idx0 + 2u) : last;
+
+        /* Prepend [idx0-1, idx0, idx0+1, idx0+2] continuity from v->hist[0..3] */
+        uint32_t pre_off = 0u;
+        int32_t start_load = (int32_t)base_idx - 1;
+        if (start_load < 0) {
+            pcm[0] = v->hist[0];
+            pre_off = 1u;
+        }
+        /* Decode forward from v->dec_idx up to need_end into a clean contiguous window */
+        uint32_t need_idx = (uint32_t)(start_load < 0 ? 0 : start_load);
+        if (need_idx <= v->dec_idx && v->dec_idx <= base_idx + 2u) {
+            /* Copy already-decoded tail samples from v->hist[0..3] */
+            int32_t hist_base = (int32_t)v->dec_idx - 3;
+            if (hist_base < 0) hist_base = 0;
+            uint32_t pos_out = pre_off;
+            for (int32_t si = (int32_t)need_idx; si <= (int32_t)v->dec_idx; si++) {
+                int32_t hi = 3 - ((int32_t)v->dec_idx - si);
+                if (hi < 0) hi = 0;
+                if (pos_out < 168u) pcm[pos_out++] = v->hist[hi];
+            }
+            if (need_end > v->dec_idx) {
+                uint32_t dec_cnt = need_end - v->dec_idx;
+                if (pos_out + dec_cnt > 168u) dec_cnt = 168u - pos_out;
+                pad_ima_decode_span(v->rom_byte_offset, v->dec_idx + 1u, dec_cnt,
+                                    &v->ima_pred, &v->ima_step_idx, &pcm[pos_out]);
+                v->dec_idx += dec_cnt;
+                pos_out += dec_cnt;
+            }
+            /* Clamp tail padding up to need_idx + 3 + (end_idx0 - base_idx) */
+            const int16_t last_s = (pos_out > 0u) ? pcm[pos_out - 1u] : v->hist[3];
+            const uint32_t want_len = (end_idx0 - base_idx) + 4u;
+            while (pos_out < want_len && pos_out < 168u) {
+                pcm[pos_out++] = last_s;
+            }
+        } else {
+            /* Fallback: shouldn't happen since dec_idx tracks pos monotonically */
+            uint32_t dec_cnt = (need_end >= v->dec_idx) ? (need_end - v->dec_idx) : 0u;
+            if (dec_cnt > 0u) {
+                int16_t tmp[168];
+                if (dec_cnt > 168u) dec_cnt = 168u;
+                pad_ima_decode_span(v->rom_byte_offset, v->dec_idx + 1u, dec_cnt,
+                                    &v->ima_pred, &v->ima_step_idx, tmp);
+                v->dec_idx += dec_cnt;
+            }
+            for (uint32_t k = 0u; k < 168u; k++) pcm[k] = v->hist[3];
+        }
+
+        pad_resample_voice_span(v, pcm, base_idx,
+                                sum_dry + done,
+                                do_echo ? (sum_echo + done) : NULL,
+                                do_rev  ? (sum_rev  + done) : NULL,
+                                do_echo, do_rev, sub);
+
+        /* Refresh v->hist[0..3] to end at v->dec_idx for next chunk continuity */
+        const uint32_t total_valid = (pre_off + (v->dec_idx - need_idx) + 1u);
+        if (total_valid >= 4u && total_valid <= 168u) {
+            v->hist[0] = pcm[total_valid - 4u];
+            v->hist[1] = pcm[total_valid - 3u];
+            v->hist[2] = pcm[total_valid - 2u];
+            v->hist[3] = pcm[total_valid - 1u];
+        }
+        done += sub;
+    }
+}
+
+static __attribute__((noinline)) SP1_DSP_HOT void pad_mix_out_chunk(const float *sum_dry,
                                                         const float *sum_echo,
                                                         const float *sum_rev,
                                                         float *y24_dry,
@@ -435,7 +570,7 @@ static __attribute__((noinline)) void pad_mix_out_chunk(const float *sum_dry,
     }
 }
 
-static __attribute__((noinline)) void pad_upsample_chunk(pad_lickshot_bank_t *b,
+static __attribute__((noinline)) SP1_DSP_HOT void pad_upsample_chunk(pad_lickshot_bank_t *b,
                                                          const float *y_dry,
                                                          const float *y_echo,
                                                          const float *y_rev,
@@ -449,6 +584,25 @@ static __attribute__((noinline)) void pad_upsample_chunk(pad_lickshot_bank_t *b,
     float p_dry = b->up_prev_dry;
     float p_echo = b->up_prev_echo;
     float p_rev = b->up_prev_rev;
+
+    /* Fast even-block dry+echo path when rev_out == NULL (skips rev_send_lpf) */
+    if (!rev_out && dry_out && echo_out && (frames - offset) >= n24 * 2u) {
+        for (size_t k = 0u; k < n24; k++) {
+            const float yd = y_dry[k];
+            const float ye = y_echo[k];
+            dry_out[offset]      = 0.5f * (p_dry + yd);
+            dry_out[offset + 1u] = yd;
+            echo_out[offset]      = 0.5f * (p_echo + ye);
+            echo_out[offset + 1u] = ye;
+            p_dry = yd;
+            p_echo = ye;
+            offset += 2u;
+        }
+        b->up_prev_dry = p_dry;
+        b->up_prev_echo = p_echo;
+        *io_offset = offset;
+        return;
+    }
 
     for (size_t k = 0u; k < n24; k++) {
         const float yd = dry_out ? y_dry[k] : 0.0f;
@@ -524,6 +678,7 @@ static void pad_lickshot_process_core(pad_lickshot_bank_t *b,
         offset++;
     }
 
+    sp1_dsp_scratch_acquire(SP1_DSP_SCRATCH_TAG_PAD);
     while (offset < frames) {
         size_t n24 = ((frames - offset) + 1u) >> 1;
         if (n24 > PAD_SUBBLOCK_24K) n24 = PAD_SUBBLOCK_24K;
@@ -546,6 +701,7 @@ static void pad_lickshot_process_core(pad_lickshot_bank_t *b,
         pad_upsample_chunk(b, s_pad_y24_dry, s_pad_y24_echo, s_pad_y24_rev,
                            dry_out, echo_out, rev_out, &offset, frames, n24);
     }
+    sp1_dsp_scratch_release(SP1_DSP_SCRATCH_TAG_PAD);
 }
 
 void pad_lickshot_bank_process_block(pad_lickshot_bank_t *b,

@@ -5,6 +5,7 @@
  */
 
 #include "mode4_preamp.h"
+#include "mode_scratch.h"
 #include "../bsp/bsp_sp1.h"
 #include "../hal/hal_audio.h"
 #include "../hal/hal_diag.h"
@@ -12,7 +13,7 @@
 #include <math.h>
 #include <string.h>
 
-#define MODE4_BLOCK_SCRATCH 128U
+#define MODE4_BLOCK_SCRATCH SP1_MODE_BLOCK_SCRATCH
 
 /* Mode 1 calibrated isolator taper:
  *   v <= 0.01          -> exact 0.0f (-inf dB kill)
@@ -241,6 +242,8 @@ void mode4_init(mode4_preamp_t *m, sp1_dsp_rack_t *dsp) {
         m->band_env[i] = 0.0f;
     }
     m->xover_idle_blocks = 48U;
+    m->xover_bypass_state = 2U; /* Start bypassed at unity detent (0 dB, zero sends) */
+    m->xover_bypass_pos = 0U;
     m->src_xfade = 0.0f;
     m->underrun_fade = 1.0f;
 
@@ -297,11 +300,11 @@ static void mode4_service_wheel_up(mode4_preamp_t *m) {
     }
 }
 
-void mode4_service_io(mode4_preamp_t *m) {
-    if (!m) return;
+bool mode4_service_io(mode4_preamp_t *m) {
+    if (!m) return false;
     mode4_service_wheel_up(m);
-    if (!m->deck.playing) return;
-    emmc_stream_deck_service_io(&m->deck);
+    if (!m->deck.playing) return false;
+    return emmc_stream_deck_service_io(&m->deck);
 }
 
 void mode4_select_song(mode4_preamp_t *m, uint32_t song_idx, bool auto_play) {
@@ -448,7 +451,9 @@ void mode4_handle_controls(mode4_preamp_t *m,
     /* 3. Direct 4-way isolator faders (F1=Sub+Bass, F2=Low-Mid, F3=Mid, F4=Tops) */
     for (uint8_t i = 0U; i < 4U; i++) {
         float nf = dsp_clampf(faders_norm[i], 0.0f, 1.0f);
-        if (fabsf(nf - m->band_fader[i]) > 1e-4f) {
+        if (fabsf(nf - m->band_fader[i]) > 0.004f ||
+            (nf == 0.0f && m->band_fader[i] != 0.0f) ||
+            (nf == 1.0f && m->band_fader[i] != 1.0f)) {
             m->band_fader[i] = nf;
             m->band_gain_target[i] = mode4_fader_to_gain(nf);
         }
@@ -661,16 +666,23 @@ void mode4_handle_controls(mode4_preamp_t *m,
     }
 }
 
-/* File-scope scratch buffers (keeps stack tiny; s_m4_echo_in_l/r reused for Phaser output!) */
-static float s_m4_in_l[MODE4_BLOCK_SCRATCH], s_m4_in_r[MODE4_BLOCK_SCRATCH];
-static float s_m4_sir_dry[MODE4_BLOCK_SCRATCH], s_m4_syn_dry[MODE4_BLOCK_SCRATCH];
-static float s_m4_echo_in_l[MODE4_BLOCK_SCRATCH], s_m4_echo_in_r[MODE4_BLOCK_SCRATCH];
-static float s_m4_echo_out_l[MODE4_BLOCK_SCRATCH], s_m4_echo_out_r[MODE4_BLOCK_SCRATCH];
-static float s_m4_dry_buf_l[MODE4_BLOCK_SCRATCH], s_m4_dry_buf_r[MODE4_BLOCK_SCRATCH];
-static float s_m4_sub[MODE4_BLOCK_SCRATCH];
-static float s_m4_bass[MODE4_BLOCK_SCRATCH];
-static float s_m4_mid_l[MODE4_BLOCK_SCRATCH], s_m4_mid_r[MODE4_BLOCK_SCRATCH];
-static float s_m4_top_l[MODE4_BLOCK_SCRATCH], s_m4_top_r[MODE4_BLOCK_SCRATCH];
+/* Shared mode scratch union (saves SRAM across mutually exclusive modes) */
+#define s_m4_in_l       (g_sp1_mode_scratch.m4.in_l)
+#define s_m4_in_r       (g_sp1_mode_scratch.m4.in_r)
+#define s_m4_sir_dry    (g_sp1_mode_scratch.m4.sir_dry)
+#define s_m4_syn_dry    (g_sp1_mode_scratch.m4.syn_dry)
+#define s_m4_echo_in_l  (g_sp1_mode_scratch.m4.echo_in_l)
+#define s_m4_echo_in_r  (g_sp1_mode_scratch.m4.echo_in_r)
+#define s_m4_echo_out_l (g_sp1_mode_scratch.m4.echo_out_l)
+#define s_m4_echo_out_r (g_sp1_mode_scratch.m4.echo_out_r)
+#define s_m4_dry_buf_l  (g_sp1_mode_scratch.m4.dry_buf_l)
+#define s_m4_dry_buf_r  (g_sp1_mode_scratch.m4.dry_buf_r)
+#define s_m4_sub        (g_sp1_mode_scratch.m4.sub)
+#define s_m4_bass       (g_sp1_mode_scratch.m4.bass)
+#define s_m4_mid_l      (g_sp1_mode_scratch.m4.mid_l)
+#define s_m4_mid_r      (g_sp1_mode_scratch.m4.mid_r)
+#define s_m4_top_l      (g_sp1_mode_scratch.m4.top_l)
+#define s_m4_top_r      (g_sp1_mode_scratch.m4.top_r)
 
 bool mode4_is_silent(const mode4_preamp_t *m) {
     if (!m || !m->dsp) return true;
@@ -693,7 +705,7 @@ static __attribute__((noinline)) void mode4_zero_fbuf(float *buf, size_t n) {
     dsp_zero_words(buf, n * sizeof(float));
 }
 
-static __attribute__((noinline)) void mode4_read_input_chunk(mode4_preamp_t *m,
+static __attribute__((noinline)) SP1_DSP_HOT void mode4_read_input_chunk(mode4_preamp_t *m,
                                                              float *in_l,
                                                              float *in_r,
                                                              size_t n,
@@ -784,7 +796,7 @@ static __attribute__((noinline)) void mode4_read_input_chunk(mode4_preamp_t *m,
     *out_xover_run = xover_run;
 }
 
-static __attribute__((noinline)) void mode4_mix_dry_bands(mode4_preamp_t *m,
+static __attribute__((noinline)) SP1_DSP_HOT void mode4_mix_dry_bands(mode4_preamp_t *m,
                                                           const float target_gain[4],
                                                           float *dry_buf_l,
                                                           float *dry_buf_r,
@@ -835,10 +847,10 @@ static __attribute__((noinline)) void mode4_mix_dry_bands(mode4_preamp_t *m,
     m->band_gain_cur[2] = g2;
     m->band_gain_cur[3] = g3;
 
-    /* Subsampled LED meter peak scan (1 in 4 samples, decimated 1 in 4 blocks -> ~94 Hz) */
+    /* Subsampled LED meter peak scan (1 in 8 samples, decimated 1 in 4 blocks -> 6 kHz meter) */
     if ((m->meter_decim++ & 3U) == 0U) {
         float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
-        for (size_t i = 0U; i < n; i += 4U) {
+        for (size_t i = 0U; i < n; i += 8U) {
             const float a0 = fabsf(s_m4_sub[i]);
             const float a1 = fabsf(s_m4_bass[i]);
             const float a2l = fabsf(s_m4_mid_l[i]), a2r = fabsf(s_m4_mid_r[i]);
@@ -857,7 +869,228 @@ static __attribute__((noinline)) void mode4_mix_dry_bands(mode4_preamp_t *m,
     }
 }
 
-static __attribute__((noinline)) void mode4_mix_echo_send(mode4_preamp_t *m,
+static __attribute__((noinline)) void mode4_update_band_env_8to1(mode4_preamp_t *m,
+                                                                 float g0, float g1, float g2, float g3,
+                                                                 size_t n) {
+    if ((m->meter_decim++ & 3U) == 0U) {
+        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+        for (size_t i = 0U; i < n; i += 8U) {
+            const float a0 = fabsf(s_m4_sub[i]);
+            const float a1 = fabsf(s_m4_bass[i]);
+            const float a2l = fabsf(s_m4_mid_l[i]), a2r = fabsf(s_m4_mid_r[i]);
+            const float a2 = (a2l > a2r) ? a2l : a2r;
+            const float a3l = fabsf(s_m4_top_l[i]), a3r = fabsf(s_m4_top_r[i]);
+            const float a3 = (a3l > a3r) ? a3l : a3r;
+            if (a0 > p0) p0 = a0;
+            if (a1 > p1) p1 = a1;
+            if (a2 > p2) p2 = a2;
+            if (a3 > p3) p3 = a3;
+        }
+        m->band_env[0] = m->band_env[0] * 0.60f + (p0 * g0) * 0.40f;
+        m->band_env[1] = m->band_env[1] * 0.60f + (p1 * g1) * 0.40f;
+        m->band_env[2] = m->band_env[2] * 0.60f + (p2 * g2) * 0.40f;
+        m->band_env[3] = m->band_env[3] * 0.60f + (p3 * g3) * 0.40f;
+    }
+}
+
+/* Single-pass fused dry-band + pre-fader echo-send mixer (reads all 6 band buffers ONCE) */
+static float mode4_block_alpha(float alpha, size_t n) {
+    float p = 1.0f;
+    float b = 1.0f - alpha;
+    size_t k = n;
+    while (k != 0U) {
+        if ((k & 1U) != 0U) p *= b;
+        b *= b;
+        k >>= 1;
+    }
+    return 1.0f - p;
+}
+
+static __attribute__((noinline)) SP1_DSP_HOT void mode4_mix_bands_and_echo_ramp(mode4_preamp_t *m,
+                                                                    const float target_gain[4],
+                                                                    const float target_send[4],
+                                                                    const float *sir_dry,
+                                                                    const float *syn_dry,
+                                                                    float *dry_buf_l,
+                                                                    float *dry_buf_r,
+                                                                    float *echo_in_l,
+                                                                    float *echo_in_r,
+                                                                    size_t n) {
+    if (n == 0U) return;
+    float g0 = m->band_gain_cur[0], g1 = m->band_gain_cur[1];
+    float g2 = m->band_gain_cur[2], g3 = m->band_gain_cur[3];
+    float s0 = m->band_send_cur[0], s1 = m->band_send_cur[1];
+    float s2 = m->band_send_cur[2], s3 = m->band_send_cur[3];
+    const float tg0 = target_gain[0], tg1 = target_gain[1];
+    const float tg2 = target_gain[2], tg3 = target_gain[3];
+    const float ts0 = target_send[0], ts1 = target_send[1];
+    const float ts2 = target_send[2], ts3 = target_send[3];
+    const float ba_g = mode4_block_alpha(0.010f, n);
+    const float ba_s = mode4_block_alpha(0.0042f, n);
+    const float inv_n = 1.0f / (float)n;
+
+    float g0_end = g0 + ba_g * (tg0 - g0);
+    float g1_end = g1 + ba_g * (tg1 - g1);
+    float g2_end = g2 + ba_g * (tg2 - g2);
+    float g3_end = g3 + ba_g * (tg3 - g3);
+    float s0_end = s0 + ba_s * (ts0 - s0);
+    float s1_end = s1 + ba_s * (ts1 - s1);
+    float s2_end = s2 + ba_s * (ts2 - s2);
+    float s3_end = s3 + ba_s * (ts3 - s3);
+
+    const float dg0 = (g0_end - g0) * inv_n, dg1 = (g1_end - g1) * inv_n;
+    const float dg2 = (g2_end - g2) * inv_n, dg3 = (g3_end - g3) * inv_n;
+    float e0 = s0 * 1.45f, e1 = s1 * 1.45f, e2 = s2 * 1.45f, e3 = s3 * 1.45f;
+    const float de0 = (s0_end - s0) * (1.45f * inv_n);
+    const float de1 = (s1_end - s1) * (1.45f * inv_n);
+    const float de2 = (s2_end - s2) * (1.45f * inv_n);
+    const float de3 = (s3_end - s3) * (1.45f * inv_n);
+
+    if (sir_dry && syn_dry) {
+        for (size_t i = 0U; i < n; i++) {
+            const float sub = s_m4_sub[i], bass = s_m4_bass[i];
+            const float ml = s_m4_mid_l[i], mr = s_m4_mid_r[i];
+            const float tl = s_m4_top_l[i], tr = s_m4_top_r[i];
+            const float low_d = sub * g0 + bass * g1;
+            dry_buf_l[i] = low_d + ml * g2 + tl * g3;
+            dry_buf_r[i] = low_d + mr * g2 + tr * g3;
+            const float se = (sir_dry[i] + syn_dry[i]) * SP1_SYNTH_ECHO_M1;
+            const float low_s = se + sub * e0 + bass * e1;
+            echo_in_l[i] = low_s + ml * e2 + tl * e3;
+            echo_in_r[i] = low_s + mr * e2 + tr * e3;
+            g0 += dg0; g1 += dg1; g2 += dg2; g3 += dg3;
+            e0 += de0; e1 += de1; e2 += de2; e3 += de3;
+        }
+    } else if (sir_dry || syn_dry) {
+        const float *se_src = sir_dry ? sir_dry : syn_dry;
+        for (size_t i = 0U; i < n; i++) {
+            const float sub = s_m4_sub[i], bass = s_m4_bass[i];
+            const float ml = s_m4_mid_l[i], mr = s_m4_mid_r[i];
+            const float tl = s_m4_top_l[i], tr = s_m4_top_r[i];
+            const float low_d = sub * g0 + bass * g1;
+            dry_buf_l[i] = low_d + ml * g2 + tl * g3;
+            dry_buf_r[i] = low_d + mr * g2 + tr * g3;
+            const float se = se_src[i] * SP1_SYNTH_ECHO_M1;
+            const float low_s = se + sub * e0 + bass * e1;
+            echo_in_l[i] = low_s + ml * e2 + tl * e3;
+            echo_in_r[i] = low_s + mr * e2 + tr * e3;
+            g0 += dg0; g1 += dg1; g2 += dg2; g3 += dg3;
+            e0 += de0; e1 += de1; e2 += de2; e3 += de3;
+        }
+    } else {
+        for (size_t i = 0U; i < n; i++) {
+            const float sub = s_m4_sub[i], bass = s_m4_bass[i];
+            const float ml = s_m4_mid_l[i], mr = s_m4_mid_r[i];
+            const float tl = s_m4_top_l[i], tr = s_m4_top_r[i];
+            const float low_d = sub * g0 + bass * g1;
+            dry_buf_l[i] = low_d + ml * g2 + tl * g3;
+            dry_buf_r[i] = low_d + mr * g2 + tr * g3;
+            const float low_s = sub * e0 + bass * e1;
+            echo_in_l[i] = low_s + ml * e2 + tl * e3;
+            echo_in_r[i] = low_s + mr * e2 + tr * e3;
+            g0 += dg0; g1 += dg1; g2 += dg2; g3 += dg3;
+            e0 += de0; e1 += de1; e2 += de2; e3 += de3;
+        }
+    }
+
+    if (fabsf(g0_end - tg0) < 1e-4f) g0_end = tg0;
+    if (fabsf(g1_end - tg1) < 1e-4f) g1_end = tg1;
+    if (fabsf(g2_end - tg2) < 1e-4f) g2_end = tg2;
+    if (fabsf(g3_end - tg3) < 1e-4f) g3_end = tg3;
+    if (fabsf(s0_end - ts0) < 1e-4f) s0_end = ts0;
+    if (fabsf(s1_end - ts1) < 1e-4f) s1_end = ts1;
+    if (fabsf(s2_end - ts2) < 1e-4f) s2_end = ts2;
+    if (fabsf(s3_end - ts3) < 1e-4f) s3_end = ts3;
+    m->band_gain_cur[0] = g0_end; m->band_gain_cur[1] = g1_end;
+    m->band_gain_cur[2] = g2_end; m->band_gain_cur[3] = g3_end;
+    m->band_send_cur[0] = s0_end; m->band_send_cur[1] = s1_end;
+    m->band_send_cur[2] = s2_end; m->band_send_cur[3] = s3_end;
+    mode4_update_band_env_8to1(m, g0_end, g1_end, g2_end, g3_end, n);
+}
+
+static __attribute__((noinline)) SP1_DSP_HOT void mode4_mix_bands_and_echo(mode4_preamp_t *m,
+                                                               const float target_gain[4],
+                                                               const float target_send[4],
+                                                               const float *sir_dry,
+                                                               const float *syn_dry,
+                                                               float *dry_buf_l,
+                                                               float *dry_buf_r,
+                                                               float *echo_in_l,
+                                                               float *echo_in_r,
+                                                               size_t n) {
+    const float tg0 = target_gain[0], tg1 = target_gain[1];
+    const float tg2 = target_gain[2], tg3 = target_gain[3];
+    const float ts0 = target_send[0], ts1 = target_send[1];
+    const float ts2 = target_send[2], ts3 = target_send[3];
+    const bool steady_g =
+        (fabsf(m->band_gain_cur[0] - tg0) < 1e-4f) &&
+        (fabsf(m->band_gain_cur[1] - tg1) < 1e-4f) &&
+        (fabsf(m->band_gain_cur[2] - tg2) < 1e-4f) &&
+        (fabsf(m->band_gain_cur[3] - tg3) < 1e-4f);
+    const bool steady_s =
+        (fabsf(m->band_send_cur[0] - ts0) < 1e-4f) &&
+        (fabsf(m->band_send_cur[1] - ts1) < 1e-4f) &&
+        (fabsf(m->band_send_cur[2] - ts2) < 1e-4f) &&
+        (fabsf(m->band_send_cur[3] - ts3) < 1e-4f);
+
+    if (!steady_g || !steady_s) {
+        mode4_mix_bands_and_echo_ramp(m, target_gain, target_send, sir_dry, syn_dry,
+                                      dry_buf_l, dry_buf_r, echo_in_l, echo_in_r, n);
+        return;
+    }
+
+    m->band_gain_cur[0] = tg0; m->band_gain_cur[1] = tg1;
+    m->band_gain_cur[2] = tg2; m->band_gain_cur[3] = tg3;
+    m->band_send_cur[0] = ts0; m->band_send_cur[1] = ts1;
+    m->band_send_cur[2] = ts2; m->band_send_cur[3] = ts3;
+    const float e0 = 1.45f * ts0, e1 = 1.45f * ts1;
+    const float e2 = 1.45f * ts2, e3 = 1.45f * ts3;
+    const bool has_se = (sir_dry != NULL) || (syn_dry != NULL);
+
+    if (!has_se) {
+        for (size_t i = 0U; i < n; i++) {
+            const float sub = s_m4_sub[i], bass = s_m4_bass[i];
+            const float ml = s_m4_mid_l[i], mr = s_m4_mid_r[i];
+            const float tl = s_m4_top_l[i], tr = s_m4_top_r[i];
+            const float low_d = sub * tg0 + bass * tg1;
+            dry_buf_l[i] = low_d + ml * tg2 + tl * tg3;
+            dry_buf_r[i] = low_d + mr * tg2 + tr * tg3;
+            const float low_s = sub * e0 + bass * e1;
+            echo_in_l[i] = low_s + ml * e2 + tl * e3;
+            echo_in_r[i] = low_s + mr * e2 + tr * e3;
+        }
+    } else if (sir_dry && syn_dry) {
+        for (size_t i = 0U; i < n; i++) {
+            const float sub = s_m4_sub[i], bass = s_m4_bass[i];
+            const float ml = s_m4_mid_l[i], mr = s_m4_mid_r[i];
+            const float tl = s_m4_top_l[i], tr = s_m4_top_r[i];
+            const float low_d = sub * tg0 + bass * tg1;
+            dry_buf_l[i] = low_d + ml * tg2 + tl * tg3;
+            dry_buf_r[i] = low_d + mr * tg2 + tr * tg3;
+            const float se = (sir_dry[i] + syn_dry[i]) * SP1_SYNTH_ECHO_M1;
+            const float low_s = se + sub * e0 + bass * e1;
+            echo_in_l[i] = low_s + ml * e2 + tl * e3;
+            echo_in_r[i] = low_s + mr * e2 + tr * e3;
+        }
+    } else {
+        const float *se_src = sir_dry ? sir_dry : syn_dry;
+        for (size_t i = 0U; i < n; i++) {
+            const float sub = s_m4_sub[i], bass = s_m4_bass[i];
+            const float ml = s_m4_mid_l[i], mr = s_m4_mid_r[i];
+            const float tl = s_m4_top_l[i], tr = s_m4_top_r[i];
+            const float low_d = sub * tg0 + bass * tg1;
+            dry_buf_l[i] = low_d + ml * tg2 + tl * tg3;
+            dry_buf_r[i] = low_d + mr * tg2 + tr * tg3;
+            const float se = se_src[i] * SP1_SYNTH_ECHO_M1;
+            const float low_s = se + sub * e0 + bass * e1;
+            echo_in_l[i] = low_s + ml * e2 + tl * e3;
+            echo_in_r[i] = low_s + mr * e2 + tr * e3;
+        }
+    }
+    mode4_update_band_env_8to1(m, tg0, tg1, tg2, tg3, n);
+}
+
+static __attribute__((noinline)) SP1_DSP_HOT void mode4_mix_echo_send(mode4_preamp_t *m,
                                                           const float target_send[4],
                                                           bool any_band_send,
                                                           const float *sir_dry,
@@ -865,31 +1098,32 @@ static __attribute__((noinline)) void mode4_mix_echo_send(mode4_preamp_t *m,
                                                           float *echo_in_l,
                                                           float *echo_in_r,
                                                           size_t n) {
-    /* Branch-free synth seed into echo_in_l/r (DS-20 unified synth echo send) */
-    if (sir_dry && syn_dry) {
-        for (size_t i = 0U; i < n; i++) {
-            const float se = (sir_dry[i] + syn_dry[i]) * SP1_SYNTH_ECHO_M1;
-            echo_in_l[i] = se;
-            echo_in_r[i] = se;
+    if (!any_band_send) {
+        /* Synth-only seed into echo_in_l/r (DS-20 unified synth echo send) */
+        if (sir_dry && syn_dry) {
+            for (size_t i = 0U; i < n; i++) {
+                const float se = (sir_dry[i] + syn_dry[i]) * SP1_SYNTH_ECHO_M1;
+                echo_in_l[i] = se;
+                echo_in_r[i] = se;
+            }
+        } else if (sir_dry) {
+            for (size_t i = 0U; i < n; i++) {
+                const float se = sir_dry[i] * SP1_SYNTH_ECHO_M1;
+                echo_in_l[i] = se;
+                echo_in_r[i] = se;
+            }
+        } else if (syn_dry) {
+            for (size_t i = 0U; i < n; i++) {
+                const float se = syn_dry[i] * SP1_SYNTH_ECHO_M1;
+                echo_in_l[i] = se;
+                echo_in_r[i] = se;
+            }
+        } else {
+            mode4_zero_fbuf(echo_in_l, n);
+            mode4_zero_fbuf(echo_in_r, n);
         }
-    } else if (sir_dry) {
-        for (size_t i = 0U; i < n; i++) {
-            const float se = sir_dry[i] * SP1_SYNTH_ECHO_M1;
-            echo_in_l[i] = se;
-            echo_in_r[i] = se;
-        }
-    } else if (syn_dry) {
-        for (size_t i = 0U; i < n; i++) {
-            const float se = syn_dry[i] * SP1_SYNTH_ECHO_M1;
-            echo_in_l[i] = se;
-            echo_in_r[i] = se;
-        }
-    } else {
-        mode4_zero_fbuf(echo_in_l, n);
-        mode4_zero_fbuf(echo_in_r, n);
+        return;
     }
-
-    if (!any_band_send) return;
 
     float s0 = m->band_send_cur[0];
     float s1 = m->band_send_cur[1];
@@ -906,48 +1140,79 @@ static __attribute__((noinline)) void mode4_mix_echo_send(mode4_preamp_t *m,
         m->band_send_cur[1] = ts1;
         m->band_send_cur[2] = ts2;
         m->band_send_cur[3] = ts3;
-        if (ts0 > 0.0f) {
-            const float g0 = 1.45f * ts0;
-            for (size_t i = 0U; i < n; i++) {
-                const float v = s_m4_sub[i] * g0;
-                echo_in_l[i] += v;
-                echo_in_r[i] += v;
+        const uint8_t bmask = (uint8_t)((ts0 > 0.0f ? 1U : 0U) |
+                                        (ts1 > 0.0f ? 2U : 0U) |
+                                        (ts2 > 0.0f ? 4U : 0U) |
+                                        (ts3 > 0.0f ? 8U : 0U));
+        /* Fast single-band / synth-only paths when fewer than all 4 bands are sent */
+        if (bmask != 0x0FU && !(sir_dry || syn_dry)) {
+            if (bmask == 1U) {
+                const float g0 = 1.45f * ts0;
+                for (size_t i = 0U; i < n; i++) { const float v = s_m4_sub[i] * g0; echo_in_l[i] = v; echo_in_r[i] = v; }
+                return;
+            }
+            if (bmask == 2U) {
+                const float g1 = 1.45f * ts1;
+                for (size_t i = 0U; i < n; i++) { const float v = s_m4_bass[i] * g1; echo_in_l[i] = v; echo_in_r[i] = v; }
+                return;
+            }
+            if (bmask == 4U) {
+                const float g2 = 1.45f * ts2;
+                for (size_t i = 0U; i < n; i++) { echo_in_l[i] = s_m4_mid_l[i] * g2; echo_in_r[i] = s_m4_mid_r[i] * g2; }
+                return;
+            }
+            if (bmask == 8U) {
+                const float g3 = 1.45f * ts3;
+                for (size_t i = 0U; i < n; i++) { echo_in_l[i] = s_m4_top_l[i] * g3; echo_in_r[i] = s_m4_top_r[i] * g3; }
+                return;
             }
         }
-        if (ts1 > 0.0f) {
-            const float g1 = 1.45f * ts1;
+        const float g0 = 1.45f * ts0;
+        const float g1 = 1.45f * ts1;
+        const float g2 = 1.45f * ts2;
+        const float g3 = 1.45f * ts3;
+        if (sir_dry && syn_dry) {
             for (size_t i = 0U; i < n; i++) {
-                const float v = s_m4_bass[i] * g1;
-                echo_in_l[i] += v;
-                echo_in_r[i] += v;
+                const float se = (sir_dry[i] + syn_dry[i]) * SP1_SYNTH_ECHO_M1;
+                const float low_s = se + s_m4_sub[i] * g0 + s_m4_bass[i] * g1;
+                echo_in_l[i] = low_s + s_m4_mid_l[i] * g2 + s_m4_top_l[i] * g3;
+                echo_in_r[i] = low_s + s_m4_mid_r[i] * g2 + s_m4_top_r[i] * g3;
             }
-        }
-        if (ts2 > 0.0f) {
-            const float g2 = 1.45f * ts2;
+        } else if (sir_dry) {
             for (size_t i = 0U; i < n; i++) {
-                echo_in_l[i] += s_m4_mid_l[i] * g2;
-                echo_in_r[i] += s_m4_mid_r[i] * g2;
+                const float se = sir_dry[i] * SP1_SYNTH_ECHO_M1;
+                const float low_s = se + s_m4_sub[i] * g0 + s_m4_bass[i] * g1;
+                echo_in_l[i] = low_s + s_m4_mid_l[i] * g2 + s_m4_top_l[i] * g3;
+                echo_in_r[i] = low_s + s_m4_mid_r[i] * g2 + s_m4_top_r[i] * g3;
             }
-        }
-        if (ts3 > 0.0f) {
-            const float g3 = 1.45f * ts3;
+        } else if (syn_dry) {
             for (size_t i = 0U; i < n; i++) {
-                echo_in_l[i] += s_m4_top_l[i] * g3;
-                echo_in_r[i] += s_m4_top_r[i] * g3;
+                const float se = syn_dry[i] * SP1_SYNTH_ECHO_M1;
+                const float low_s = se + s_m4_sub[i] * g0 + s_m4_bass[i] * g1;
+                echo_in_l[i] = low_s + s_m4_mid_l[i] * g2 + s_m4_top_l[i] * g3;
+                echo_in_r[i] = low_s + s_m4_mid_r[i] * g2 + s_m4_top_r[i] * g3;
+            }
+        } else {
+            for (size_t i = 0U; i < n; i++) {
+                const float low_s = s_m4_sub[i] * g0 + s_m4_bass[i] * g1;
+                echo_in_l[i] = low_s + s_m4_mid_l[i] * g2 + s_m4_top_l[i] * g3;
+                echo_in_r[i] = low_s + s_m4_mid_r[i] * g2 + s_m4_top_r[i] * g3;
             }
         }
         return;
     }
 
+    /* Ramping path: rare 2 ms transition — compact code to stay inside 2 KB I-Cache */
     const float send_alpha = 0.0042f;
     for (size_t i = 0U; i < n; i++) {
         s0 += send_alpha * (ts0 - s0);
         s1 += send_alpha * (ts1 - s1);
         s2 += send_alpha * (ts2 - s2);
         s3 += send_alpha * (ts3 - s3);
+        const float se = ((sir_dry ? sir_dry[i] : 0.0f) + (syn_dry ? syn_dry[i] : 0.0f)) * SP1_SYNTH_ECHO_M1;
         const float low_s = s_m4_sub[i] * s0 + s_m4_bass[i] * s1;
-        echo_in_l[i] += 1.45f * (low_s + s_m4_mid_l[i] * s2 + s_m4_top_l[i] * s3);
-        echo_in_r[i] += 1.45f * (low_s + s_m4_mid_r[i] * s2 + s_m4_top_r[i] * s3);
+        echo_in_l[i] = se + 1.45f * (low_s + s_m4_mid_l[i] * s2 + s_m4_top_l[i] * s3);
+        echo_in_r[i] = se + 1.45f * (low_s + s_m4_mid_r[i] * s2 + s_m4_top_r[i] * s3);
     }
 
     if (s0 < 1e-6f && ts0 == 0.0f) s0 = 0.0f;
@@ -976,33 +1241,7 @@ static __attribute__((noinline)) void mode4_tap_synth_pcm(const float *sir_dry,
     hal_diag_pcm_tap_stereo(HAL_DIAG_PCM_TAP_SYNTH, tmp, NULL, n);
 }
 
-static __attribute__((noinline)) void mode4_mix_phaser_limit(mode4_preamp_t *m,
-                                                             float pwet,
-                                                             float *out_l,
-                                                             float *out_r,
-                                                             size_t n) {
-    /* Reuse dead s_m4_echo_in_l/r scratch buffers (0 B extra SRAM!) */
-    float cur_p = m->cur_pwet;
-    tpt_fx2_process_block(&m->dsp->fx2, out_l, out_r, s_m4_echo_in_l, s_m4_echo_in_r, n);
-    if (fabsf(cur_p - pwet) < 1e-5f) {
-        cur_p = pwet;
-        const float dry_w = 1.0f - cur_p;
-        for (size_t i = 0U; i < n; i++) {
-            out_l[i] = dsp_master_limit(out_l[i] * dry_w + s_m4_echo_in_l[i] * cur_p);
-            out_r[i] = dsp_master_limit(out_r[i] * dry_w + s_m4_echo_in_r[i] * cur_p);
-        }
-    } else {
-        for (size_t i = 0U; i < n; i++) {
-            cur_p += (pwet - cur_p) * 0.008f;
-            const float dry_w = 1.0f - cur_p;
-            out_l[i] = dsp_master_limit(out_l[i] * dry_w + s_m4_echo_in_l[i] * cur_p);
-            out_r[i] = dsp_master_limit(out_r[i] * dry_w + s_m4_echo_in_r[i] * cur_p);
-        }
-    }
-    m->cur_pwet = cur_p;
-}
-
-static __attribute__((noinline)) void mode4_sum_master_fallback(mode4_preamp_t *m,
+static __attribute__((noinline)) SP1_DSP_HOT void mode4_sum_master_fallback(mode4_preamp_t *m,
                                                                 const float *dry_l,
                                                                 const float *dry_r,
                                                                 const float *sir_dry,
@@ -1015,9 +1254,37 @@ static __attribute__((noinline)) void mode4_sum_master_fallback(mode4_preamp_t *
                                                                 float *out_l,
                                                                 float *out_r,
                                                                 size_t n) {
-    /* Single-pass pre-phaser fast path (eliminates memcpy + 2 extra memory passes) */
+    /* Single-pass pre-phaser fast path using in-place fused phaser+blend+limit */
     if (phs_active && m->dsp && dry_l && dry_r && echo_l && echo_r) {
-        if (sir_dry && syn_dry) {
+        if (echo_l == echo_r) {
+            if (sir_dry && syn_dry) {
+                for (size_t i = 0U; i < n; i++) {
+                    const float se = sir_dry[i] * SP1_SYNTH_SIREN_DRY_PLAY +
+                                     syn_dry[i] * SP1_SYNTH_SYNARE_DRY_PLAY +
+                                     echo_l[i] * ewet;
+                    out_l[i] = dry_l[i] + se;
+                    out_r[i] = dry_r[i] + se;
+                }
+            } else if (sir_dry) {
+                for (size_t i = 0U; i < n; i++) {
+                    const float se = sir_dry[i] * SP1_SYNTH_SIREN_DRY_PLAY + echo_l[i] * ewet;
+                    out_l[i] = dry_l[i] + se;
+                    out_r[i] = dry_r[i] + se;
+                }
+            } else if (syn_dry) {
+                for (size_t i = 0U; i < n; i++) {
+                    const float se = syn_dry[i] * SP1_SYNTH_SYNARE_DRY_PLAY + echo_l[i] * ewet;
+                    out_l[i] = dry_l[i] + se;
+                    out_r[i] = dry_r[i] + se;
+                }
+            } else {
+                for (size_t i = 0U; i < n; i++) {
+                    const float e = echo_l[i] * ewet;
+                    out_l[i] = dry_l[i] + e;
+                    out_r[i] = dry_r[i] + e;
+                }
+            }
+        } else if (sir_dry && syn_dry) {
             for (size_t i = 0U; i < n; i++) {
                 const float s = sir_dry[i] * SP1_SYNTH_SIREN_DRY_PLAY + syn_dry[i] * SP1_SYNTH_SYNARE_DRY_PLAY;
                 out_l[i] = dry_l[i] + s + echo_l[i] * ewet;
@@ -1041,7 +1308,7 @@ static __attribute__((noinline)) void mode4_sum_master_fallback(mode4_preamp_t *
                 out_r[i] = dry_r[i] + echo_r[i] * ewet;
             }
         }
-        mode4_mix_phaser_limit(m, pwet, out_l, out_r, n);
+        tpt_fx2_process_blend_limit(&m->dsp->fx2, out_l, out_r, &m->cur_pwet, pwet, n);
         return;
     }
 
@@ -1081,7 +1348,7 @@ static __attribute__((noinline)) void mode4_sum_master_fallback(mode4_preamp_t *
     }
 
     if (phs_active && m->dsp) {
-        mode4_mix_phaser_limit(m, pwet, out_l, out_r, n);
+        tpt_fx2_process_blend_limit(&m->dsp->fx2, out_l, out_r, &m->cur_pwet, pwet, n);
     } else {
         m->cur_pwet = pwet;
         for (size_t i = 0U; i < n; i++) {
@@ -1091,7 +1358,7 @@ static __attribute__((noinline)) void mode4_sum_master_fallback(mode4_preamp_t *
     }
 }
 
-static __attribute__((noinline)) void mode4_sum_master(mode4_preamp_t *m,
+static __attribute__((noinline)) SP1_DSP_HOT void mode4_sum_master(mode4_preamp_t *m,
                                                        const float *dry_l,
                                                        const float *dry_r,
                                                        const float *sir_dry,
@@ -1198,6 +1465,144 @@ static __attribute__((noinline)) void mode4_run_echo_and_tap(mode4_preamp_t *m,
     *echo_r_out = echo_out_r;
 }
 
+/* 64-entry raised-cosine crossfade table in Flash .rodata for click-free LR4 unity bypass */
+static const float k_m4_xfade64[64] = {
+    0.0001506f, 0.0013548f, 0.0037602f, 0.0073612f, 0.0121489f, 0.0181120f, 0.0252359f, 0.0335036f,
+    0.0428951f, 0.0533878f, 0.0649565f, 0.0775732f, 0.0912076f, 0.1058268f, 0.1213956f, 0.1378765f,
+    0.1552297f, 0.1734136f, 0.1923842f, 0.2120959f, 0.2325012f, 0.2535509f, 0.2751943f, 0.2973793f,
+    0.3200525f, 0.3431591f, 0.3666436f, 0.3904494f, 0.4145191f, 0.4387947f, 0.4632177f, 0.4877294f,
+    0.5122706f, 0.5367823f, 0.5612053f, 0.5854809f, 0.6095506f, 0.6333564f, 0.6568409f, 0.6799475f,
+    0.7026207f, 0.7248057f, 0.7464491f, 0.7674988f, 0.7879041f, 0.8076158f, 0.8265864f, 0.8447703f,
+    0.8621235f, 0.8786044f, 0.8941732f, 0.9087924f, 0.9224268f, 0.9350435f, 0.9466122f, 0.9571049f,
+    0.9664964f, 0.9747641f, 0.9818880f, 0.9878511f, 0.9926388f, 0.9962398f, 0.9986452f, 0.9998494f,
+};
+
+static __attribute__((noinline)) void mode4_update_bypass_env_8to1(mode4_preamp_t *m,
+                                                                   const float *in_l,
+                                                                   const float *in_r,
+                                                                   size_t n) {
+    if ((m->meter_decim++ & 3U) == 0U) {
+        float pk = 0.0f;
+        for (size_t i = 0U; i < n; i += 8U) {
+            const float al = fabsf(in_l[i]);
+            const float ar = fabsf(in_r[i]);
+            const float a = (al > ar) ? al : ar;
+            if (a > pk) pk = a;
+        }
+        const float env_in = pk * 0.40f;
+        m->band_env[0] = m->band_env[0] * 0.60f + env_in;
+        m->band_env[1] = m->band_env[1] * 0.60f + env_in;
+        m->band_env[2] = m->band_env[2] * 0.60f + env_in;
+        m->band_env[3] = m->band_env[3] * 0.60f + env_in;
+    }
+}
+
+static __attribute__((noinline)) void mode4_apply_xover_xfade(mode4_preamp_t *m,
+                                                              const float *in_l,
+                                                              const float *in_r,
+                                                              float *dry_l,
+                                                              float *dry_r,
+                                                              size_t n) {
+    uint8_t st = m->xover_bypass_state;
+    uint8_t pos = m->xover_bypass_pos;
+    if (st == 1U) {
+        /* FADING_TO_BYPASS: lr4_dry -> in */
+        for (size_t i = 0U; i < n; i++) {
+            if (pos < 64U) {
+                const float w = k_m4_xfade64[pos++];
+                const float iw = 1.0f - w;
+                dry_l[i] = dry_l[i] * iw + in_l[i] * w;
+                dry_r[i] = dry_r[i] * iw + in_r[i] * w;
+            } else {
+                dry_l[i] = in_l[i];
+                dry_r[i] = in_r[i];
+            }
+        }
+        if (pos >= 64U) { st = 2U; pos = 0U; }
+    } else if (st == 3U) {
+        /* FADING_TO_ACTIVE: in -> lr4_dry */
+        for (size_t i = 0U; i < n; i++) {
+            if (pos < 64U) {
+                const float w = k_m4_xfade64[pos++];
+                const float iw = 1.0f - w;
+                dry_l[i] = in_l[i] * iw + dry_l[i] * w;
+                dry_r[i] = in_r[i] * iw + dry_r[i] * w;
+            }
+        }
+        if (pos >= 64U) { st = 0U; pos = 0U; }
+    }
+    m->xover_bypass_state = st;
+    m->xover_bypass_pos = pos;
+}
+
+static __attribute__((noinline)) SP1_DSP_HOT void mode4_run_xover_and_mix(mode4_preamp_t *m,
+                                                              const float target_gain[4],
+                                                              const float target_send[4],
+                                                              bool any_band_send,
+                                                              bool want_bypass,
+                                                              bool echo_has_in,
+                                                              bool sir_run,
+                                                              bool syn_run,
+                                                              size_t n) {
+    uint8_t bst = m->xover_bypass_state;
+    if (bst == 2U && want_bypass) {
+        /* Click-free LR4 unity bypass: skip 4-way crossover & band mixer completely */
+        memcpy(s_m4_dry_buf_l, s_m4_in_l, n * sizeof(float));
+        memcpy(s_m4_dry_buf_r, s_m4_in_r, n * sizeof(float));
+        mode4_update_bypass_env_8to1(m, s_m4_dry_buf_l, s_m4_dry_buf_r, n);
+        wheel_up_apply_unmute_fade(&m->dsp->wheel_up, s_m4_dry_buf_l, s_m4_dry_buf_r, n);
+        wheel_up_capture_block(&m->dsp->wheel_up, s_m4_dry_buf_l, s_m4_dry_buf_r, n);
+        if (echo_has_in) {
+            mode4_mix_echo_send(m, target_send, false,
+                                (sir_run && m->synth_to_echo) ? s_m4_sir_dry : NULL,
+                                (syn_run && m->synth_to_echo) ? s_m4_syn_dry : NULL,
+                                s_m4_echo_in_l, s_m4_echo_in_r, n);
+        }
+        return;
+    }
+
+    if (bst == 2U) {
+        dsp_crossover_4way_reset(&m->xover);
+        m->xover_bypass_state = 3U;
+        m->xover_bypass_pos = 0U;
+    } else if (bst == 0U && want_bypass) {
+        m->xover_bypass_state = 1U;
+        m->xover_bypass_pos = 0U;
+    } else if (bst == 1U && !want_bypass) {
+        m->xover_bypass_state = 3U;
+        m->xover_bypass_pos = (uint8_t)((m->xover_bypass_pos < 64U) ? (64U - m->xover_bypass_pos) : 0U);
+    } else if (bst == 3U && want_bypass) {
+        m->xover_bypass_state = 1U;
+        m->xover_bypass_pos = (uint8_t)((m->xover_bypass_pos < 64U) ? (64U - m->xover_bypass_pos) : 0U);
+    }
+
+    dsp_crossover_4way_process_block_monolow(&m->xover, s_m4_in_l, s_m4_in_r,
+                                             s_m4_sub, s_m4_bass,
+                                             s_m4_mid_l, s_m4_mid_r,
+                                             s_m4_top_l, s_m4_top_r,
+                                             n);
+    if (echo_has_in && any_band_send) {
+        mode4_mix_bands_and_echo(m, target_gain, target_send,
+                                 (sir_run && m->synth_to_echo) ? s_m4_sir_dry : NULL,
+                                 (syn_run && m->synth_to_echo) ? s_m4_syn_dry : NULL,
+                                 s_m4_dry_buf_l, s_m4_dry_buf_r,
+                                 s_m4_echo_in_l, s_m4_echo_in_r, n);
+    } else {
+        mode4_mix_dry_bands(m, target_gain, s_m4_dry_buf_l, s_m4_dry_buf_r, n);
+    }
+    if (m->xover_bypass_state != 0U) {
+        mode4_apply_xover_xfade(m, s_m4_in_l, s_m4_in_r, s_m4_dry_buf_l, s_m4_dry_buf_r, n);
+    }
+    wheel_up_apply_unmute_fade(&m->dsp->wheel_up, s_m4_dry_buf_l, s_m4_dry_buf_r, n);
+    wheel_up_capture_block(&m->dsp->wheel_up, s_m4_dry_buf_l, s_m4_dry_buf_r, n);
+    if (echo_has_in && !any_band_send) {
+        mode4_mix_echo_send(m, target_send, false,
+                            (sir_run && m->synth_to_echo) ? s_m4_sir_dry : NULL,
+                            (syn_run && m->synth_to_echo) ? s_m4_syn_dry : NULL,
+                            s_m4_echo_in_l, s_m4_echo_in_r, n);
+    }
+}
+
 static __attribute__((noinline)) void mode4_process_chunk(mode4_preamp_t *m,
                                                            const float target_gain[4],
                                                            const float target_send[4],
@@ -1233,23 +1638,20 @@ static __attribute__((noinline)) void mode4_process_chunk(mode4_preamp_t *m,
         mode4_tap_synth_pcm(sir_run ? s_m4_sir_dry : NULL, syn_run ? s_m4_syn_dry : NULL, n);
     }
 
+    const bool want_bypass =
+        !any_band_send &&
+        (fabsf(target_gain[0] - 1.0f) < 1e-5f) && (fabsf(m->band_gain_cur[0] - 1.0f) < 1e-5f) &&
+        (fabsf(target_gain[1] - 1.0f) < 1e-5f) && (fabsf(m->band_gain_cur[1] - 1.0f) < 1e-5f) &&
+        (fabsf(target_gain[2] - 1.0f) < 1e-5f) && (fabsf(m->band_gain_cur[2] - 1.0f) < 1e-5f) &&
+        (fabsf(target_gain[3] - 1.0f) < 1e-5f) && (fabsf(m->band_gain_cur[3] - 1.0f) < 1e-5f);
+
     const bool echo_has_in = fx_on && ((xover_run && any_band_send) || synth_echo || wu_ran);
     if (xover_run) {
-        dsp_crossover_4way_process_block_monolow(&m->xover, s_m4_in_l, s_m4_in_r,
-                                                 s_m4_sub, s_m4_bass,
-                                                 s_m4_mid_l, s_m4_mid_r,
-                                                 s_m4_top_l, s_m4_top_r,
-                                                 n);
-        mode4_mix_dry_bands(m, target_gain, s_m4_dry_buf_l, s_m4_dry_buf_r, n);
-        wheel_up_apply_unmute_fade(&m->dsp->wheel_up, s_m4_dry_buf_l, s_m4_dry_buf_r, n);
-        wheel_up_capture_block(&m->dsp->wheel_up, s_m4_dry_buf_l, s_m4_dry_buf_r, n);
-        if (echo_has_in) {
-            mode4_mix_echo_send(m, target_send, any_band_send,
-                                (sir_run && m->synth_to_echo) ? s_m4_sir_dry : NULL,
-                                (syn_run && m->synth_to_echo) ? s_m4_syn_dry : NULL,
-                                s_m4_echo_in_l, s_m4_echo_in_r, n);
-        }
+        mode4_run_xover_and_mix(m, target_gain, target_send, any_band_send, want_bypass,
+                                echo_has_in, sir_run, syn_run, n);
     } else {
+        m->xover_bypass_state = want_bypass ? 2U : 0U;
+        m->xover_bypass_pos = 0U;
         for (uint8_t b = 0U; b < 4U; b++) {
             m->band_env[b] = (m->band_env[b] > 1e-4f) ? (m->band_env[b] * 0.85f) : 0.0f;
             m->band_gain_cur[b] = target_gain[b];
@@ -1326,6 +1728,7 @@ void mode4_process_block(mode4_preamp_t *m,
         any_band_send = true;
     }
 
+    sp1_mode_scratch_acquire(SP1_MODE_SCRATCH_TAG_M4);
     size_t offset = 0U;
     while (offset < frames) {
         size_t n = frames - offset;
@@ -1336,6 +1739,7 @@ void mode4_process_block(mode4_preamp_t *m,
                             out_l + offset, out_r + offset, n);
         offset += n;
     }
+    sp1_mode_scratch_release(SP1_MODE_SCRATCH_TAG_M4);
 }
 
 void mode4_fill_led_view(const mode4_preamp_t *m,

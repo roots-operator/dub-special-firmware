@@ -5,6 +5,7 @@
  */
 
 #include "reverb_modal_spring.h"
+#include "dsp_scratch.h"
 #include <math.h>
 #include <string.h>
 
@@ -128,8 +129,7 @@ SP1_INLINE float spring_schroeder_step(int16_t *buf, uint8_t len, uint8_t *idx, 
     const uint8_t i = *idx;
     const float z = (float)buf[i] * (1.0f / 16384.0f);
     const float y = -g * x + z;
-    const float w = dsp_clampf(x + g * y, -1.99f, 1.99f) * 16384.0f;
-    buf[i] = (int16_t)w;
+    buf[i] = (int16_t)dsp_f32_to_i16(x + g * y, 16384.0f);
     uint8_t ni = (uint8_t)(i + 1u);
     if (ni >= len) ni = 0u;
     *idx = ni;
@@ -199,8 +199,8 @@ static __attribute__((noinline)) void spring_step_24k(reverb_modal_spring_t *r,
     const float fb = r->tank_fb;
     const float wl = fast_tanh(d * 0.82f + (fl * 0.80f + fr * 0.20f) * fb);
     const float wr = fast_tanh(d * 0.82f + (fr * 0.80f - fl * 0.20f) * fb);
-    s_spring_tank_l[il] = (int16_t)(dsp_clampf(wl, -1.99f, 1.99f) * 16384.0f);
-    s_spring_tank_r[ir] = (int16_t)(dsp_clampf(wr, -1.99f, 1.99f) * 16384.0f);
+    s_spring_tank_l[il] = (int16_t)dsp_f32_to_i16(wl, 16384.0f);
+    s_spring_tank_r[ir] = (int16_t)dsp_f32_to_i16(wr, 16384.0f);
     il = (uint16_t)(il + 1u);
     if (il >= MODAL_SPRING_TANK_L_LEN) il = 0u;
     ir = (uint16_t)(ir + 1u);
@@ -255,7 +255,7 @@ static __attribute__((noinline)) void spring_step_24k(reverb_modal_spring_t *r,
 #endif
 }
 
-/* Single-copy 48 kHz -> 24 kHz -> 48 kHz core (Flash I-Code + 2 KB I-Cache resident) */
+/* Chunked 64-sample 24 kHz spring core using shared sp1_dsp_scratch.spr */
 static void spring_process_block_core(reverb_modal_spring_t *r,
                                       const float *in_l,
                                       const float *src_r,
@@ -273,63 +273,81 @@ static void spring_process_block_core(reverb_modal_spring_t *r,
         i++;
     }
 
+    sp1_dsp_scratch_acquire(SP1_DSP_SCRATCH_TAG_SPRING);
+    float *exc_buf = g_sp1_dsp_scratch.spr.exc;
+    float *y24_l   = g_sp1_dsp_scratch.spr.out_l;
+    float *y24_r   = g_sp1_dsp_scratch.spr.out_r;
+
     while (i < frames) {
-        const bool has_pair = (i + 1u < frames);
-        float exc = 0.0f;
-        if (in_l) {
-            if (has_pair) {
+        size_t n24 = ((frames - i) + 1u) >> 1;
+        if (n24 > SP1_DSP_SCRATCH_CHUNK_24K) n24 = SP1_DSP_SCRATCH_CHUNK_24K;
+
+        if (!in_l) {
+            dsp_zero_words(exc_buf, n24 * sizeof(float));
+        } else if ((frames - i) >= n24 * 2u) {
+            for (size_t k = 0u; k < n24; k++) {
+                const size_t j = i + k * 2u;
 #ifdef DUBSPECIAL_HOST_TEST
-                const float r0l = dsp_isfinitef(in_l[i]) ? in_l[i] : 0.0f;
-                const float r0r = dsp_isfinitef(src_r[i]) ? src_r[i] : 0.0f;
-                const float r1l = dsp_isfinitef(in_l[i + 1u]) ? in_l[i + 1u] : 0.0f;
-                const float r1r = dsp_isfinitef(src_r[i + 1u]) ? src_r[i + 1u] : 0.0f;
+                const float r0l = dsp_isfinitef(in_l[j]) ? in_l[j] : 0.0f;
+                const float r0r = dsp_isfinitef(src_r[j]) ? src_r[j] : 0.0f;
+                const float r1l = dsp_isfinitef(in_l[j + 1u]) ? in_l[j + 1u] : 0.0f;
+                const float r1r = dsp_isfinitef(src_r[j + 1u]) ? src_r[j + 1u] : 0.0f;
 #else
-                const float r0l = in_l[i];
-                const float r0r = src_r[i];
-                const float r1l = in_l[i + 1u];
-                const float r1r = src_r[i + 1u];
+                const float r0l = in_l[j], r0r = src_r[j];
+                const float r1l = in_l[j + 1u], r1r = src_r[j + 1u];
 #endif
-                exc = 0.25f * (r0l + r0r + r1l + r1r);
-            } else {
-#ifdef DUBSPECIAL_HOST_TEST
-                const float rl = dsp_isfinitef(in_l[i]) ? in_l[i] : 0.0f;
-                const float rr = dsp_isfinitef(src_r[i]) ? src_r[i] : 0.0f;
-#else
-                const float rl = in_l[i];
-                const float rr = src_r[i];
-#endif
-                exc = 0.5f * (rl + rr);
+                exc_buf[k] = 0.25f * (r0l + r0r + r1l + r1r);
+            }
+        } else {
+            for (size_t k = 0u; k < n24; k++) {
+                const size_t j = i + k * 2u;
+                if (j + 1u < frames) {
+                    exc_buf[k] = 0.25f * (in_l[j] + src_r[j] + in_l[j + 1u] + src_r[j + 1u]);
+                } else {
+                    exc_buf[k] = 0.5f * (in_l[j] + src_r[j]);
+                }
             }
         }
 
-        r->prev_y24_l = r->cur_y24_l;
-        r->prev_y24_r = r->cur_y24_r;
-        spring_step_24k(r, exc, gain_l, gain_r, scoop_in_scale,
-                        &r->cur_y24_l, &r->cur_y24_r);
-
-        float y0_l = 0.5f * (r->prev_y24_l + r->cur_y24_l);
-        float y0_r = 0.5f * (r->prev_y24_r + r->cur_y24_r);
-#ifdef DUBSPECIAL_HOST_TEST
-        y0_l = dsp_flush_denormalf(y0_l, 1e-15f);
-        y0_r = dsp_flush_denormalf(y0_r, 1e-15f);
-#endif
-        out_l[i] = y0_l;
-        if (dst_r != out_l) dst_r[i] = y0_r;
-
-        if (has_pair) {
-#ifdef DUBSPECIAL_HOST_TEST
-            out_l[i + 1u] = dsp_flush_denormalf(r->cur_y24_l, 1e-15f);
-            if (dst_r != out_l) dst_r[i + 1u] = dsp_flush_denormalf(r->cur_y24_r, 1e-15f);
-#else
-            out_l[i + 1u] = r->cur_y24_l;
-            if (dst_r != out_l) dst_r[i + 1u] = r->cur_y24_r;
-#endif
-            i += 2u;
-        } else {
-            r->phase_48k = 1u;
-            i++;
+        for (size_t k = 0u; k < n24; k++) {
+            spring_step_24k(r, exc_buf[k], gain_l, gain_r, scoop_in_scale, &y24_l[k], &y24_r[k]);
         }
+
+        float pl = r->cur_y24_l;
+        float pr = r->cur_y24_r;
+        for (size_t k = 0u; k < n24; k++) {
+            const float cl = y24_l[k];
+            const float cr = y24_r[k];
+            float y0_l = 0.5f * (pl + cl);
+            float y0_r = 0.5f * (pr + cr);
+#ifdef DUBSPECIAL_HOST_TEST
+            y0_l = dsp_flush_denormalf(y0_l, 1e-15f);
+            y0_r = dsp_flush_denormalf(y0_r, 1e-15f);
+#endif
+            out_l[i] = y0_l;
+            if (dst_r != out_l) dst_r[i] = y0_r;
+            if (i + 1u < frames) {
+#ifdef DUBSPECIAL_HOST_TEST
+                out_l[i + 1u] = dsp_flush_denormalf(cl, 1e-15f);
+                if (dst_r != out_l) dst_r[i + 1u] = dsp_flush_denormalf(cr, 1e-15f);
+#else
+                out_l[i + 1u] = cl;
+                if (dst_r != out_l) dst_r[i + 1u] = cr;
+#endif
+                i += 2u;
+            } else {
+                r->phase_48k = 1u;
+                i++;
+            }
+            pl = cl;
+            pr = cr;
+        }
+        r->prev_y24_l = (n24 >= 2u) ? y24_l[n24 - 2u] : r->cur_y24_l;
+        r->prev_y24_r = (n24 >= 2u) ? y24_r[n24 - 2u] : r->cur_y24_r;
+        r->cur_y24_l = pl;
+        r->cur_y24_r = pr;
     }
+    sp1_dsp_scratch_release(SP1_DSP_SCRATCH_TAG_SPRING);
 }
 
 void reverb_modal_spring_process_block(reverb_modal_spring_t *r,

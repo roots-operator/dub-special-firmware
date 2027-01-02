@@ -1652,6 +1652,17 @@ static void exec_thumb32(cm4_t *c, uint32_t pc, uint32_t hw1, uint32_t hw2) {
                     c->r[rd] = (uint32_t)(int32_t)r;
                     c->cycles += 1U; return;
                 }
+                if (mop1 == 3U && (mop2 & 0xEU) == 0U) {
+                    /* SMLAWB / SMLAWT / SMULWB / SMULWT */
+                    int32_t a = (int32_t)c->r[rn];
+                    int32_t b = (mop2 & 1U) ? (int16_t)(c->r[rm] >> 16) : (int16_t)(c->r[rm] & 0xFFFFU);
+                    int64_t p = (int64_t)a * (int64_t)b;
+                    int64_t prod = (int64_t)((uint64_t)p >> 16) | ((p < 0) ? (int64_t)0xFFFF000000000000LL : 0LL);
+                    int64_t r = prod + ((ra == 15U) ? 0LL : (int64_t)(int32_t)c->r[ra]);
+                    if (ra != 15U && r != (int64_t)(int32_t)r) c->apsr |= APSR_Q;
+                    c->r[rd] = (uint32_t)(int32_t)r;
+                    c->cycles += 1U; return;
+                }
                 if (mop1 == 4U && (mop2 & 0xEU) == 0U) {
                     /* SMLSD / SMLSDX / SMUSD / SMUSDX */
                     int32_t a1 = (int16_t)(c->r[rn] & 0xFFFFU);

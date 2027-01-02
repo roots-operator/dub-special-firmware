@@ -107,7 +107,7 @@ typedef struct {
 
 void mode1_init(mode1_stem_deck_t *m, sp1_dsp_rack_t *dsp);
 bool mode1_reload_album(mode1_stem_deck_t *m);
-void mode1_service_io(mode1_stem_deck_t *m);
+bool mode1_service_io(mode1_stem_deck_t *m);
 
 bool mode1_is_stems_active(const mode1_stem_deck_t *m);
 bool mode1_is_synth_active(const mode1_stem_deck_t *m);

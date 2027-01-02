@@ -8,6 +8,7 @@
  */
 
 #include "synth_synare3.h"
+#include "dsp_scratch.h"
 #include <math.h>
 #include <string.h>
 
@@ -44,11 +45,11 @@ static inline void synare_prepare_block_cfg(const synth_synare3_t *s, synare_blo
     c->auto_fade_step = s->auto_fade_step;
 }
 
-#define SYNARE_SUBBLOCK_24K 64u
+#define SYNARE_SUBBLOCK_24K SP1_DSP_SCRATCH_CHUNK_24K
 
-static float s_syn_osc[SYNARE_SUBBLOCK_24K];
-static float s_syn_raw[SYNARE_SUBBLOCK_24K];
-static float s_syn_y24[SYNARE_SUBBLOCK_24K];
+#define s_syn_osc (g_sp1_dsp_scratch.syn.osc)
+#define s_syn_raw (g_sp1_dsp_scratch.syn.raw)
+#define s_syn_y24 (g_sp1_dsp_scratch.syn.y24)
 
 typedef struct {
     float dt0;
@@ -157,7 +158,7 @@ static __attribute__((noinline)) void synare_update_voice_chunk_ctrl(synare_voic
     r->inv_den_step = (inv_den1 - inv_den0) * inv_n;
 }
 
-static __attribute__((noinline)) void synare_osc_chunk(synare_voice_t *v,
+static __attribute__((noinline)) SP1_DSP_HOT void synare_osc_chunk(synare_voice_t *v,
                                                        uint32_t *seed,
                                                        const synare_block_cfg_t *c,
                                                        const synare_ctrl_ramp_t *r,
@@ -294,11 +295,12 @@ static __attribute__((noinline)) void synare_osc_chunk(synare_voice_t *v,
     }
 }
 
-static __attribute__((noinline)) void synare_ladder_env_chunk(synare_voice_t *v,
+static __attribute__((noinline)) SP1_DSP_HOT void synare_ladder_env_chunk(synare_voice_t *v,
                                                               const synare_block_cfg_t *c,
                                                               const synare_ctrl_ramp_t *r,
                                                               const float *sig_in,
                                                               float *accum,
+                                                              bool overwrite,
                                                               size_t n) {
     float G = r->g0;
     const float g_step = r->g_step;
@@ -353,10 +355,12 @@ static __attribute__((noinline)) void synare_ladder_env_chunk(synare_voice_t *v,
             const float fb_sat = fast_softclip_cubic(S * k_fb_in) * k_fb_out;
             const float u = fast_softclip_cubic((x - res_k * (fb_sat - k_comp * x)) * id);
 
-            const float y0 = (u  - s0) * Gc + s0; s0 = 2.0f * y0 - s0;
-            const float y1 = (y0 - s1) * Gc + s1; s1 = 2.0f * y1 - s1;
-            const float y2 = (y1 - s2) * Gc + s2; s2 = 2.0f * y2 - s2;
-            const float y3 = (y2 - s3) * Gc + s3; s3 = 2.0f * y3 - s3;
+            /* Exact 4-op TPT ladder pole update: v = (u - s)*G; y = v + s; s = y + v */
+            float lv, ly;
+            lv = (u  - s0) * Gc; ly = lv + s0; s0 = ly + lv;
+            lv = (ly - s1) * Gc; ly = lv + s1; s1 = ly + lv;
+            lv = (ly - s2) * Gc; ly = lv + s2; s2 = ly + lv;
+            lv = (ly - s3) * Gc; ly = lv + s3; s3 = ly + lv;
 
             if (!atk_done) {
                 vca_env += atk_inc;
@@ -373,11 +377,12 @@ static __attribute__((noinline)) void synare_ladder_env_chunk(synare_voice_t *v,
             thump_lp += (thump_env - thump_lp) * thump_lp_a;
             thump_env *= thump_dec;
 
-            const float out = (y3 * k_gain * vca_env + thump_lp * k_thump) * fade_gain;
+            const float out = (ly * k_gain * vca_env + thump_lp * k_thump) * fade_gain;
 #ifdef DUBSPECIAL_HOST_TEST
-            accum[i] += dsp_isfinitef(out) ? out : 0.0f;
+            const float f_out = dsp_isfinitef(out) ? out : 0.0f;
+            accum[i] = overwrite ? f_out : (accum[i] + f_out);
 #else
-            accum[i] += out;
+            accum[i] = overwrite ? out : (accum[i] + out);
 #endif
 
             /* Trigger smooth 3 ms fade-out at -70 dB instead of pinning CPU until -120 dB */
@@ -389,6 +394,10 @@ static __attribute__((noinline)) void synare_ladder_env_chunk(synare_voice_t *v,
         inv_den += inv_den_step * (float)sub;
     }
 
+    if (overwrite && i < n) {
+        dsp_zero_words(accum + i, (n - i) * sizeof(float));
+    }
+
     v->atk_done = atk_done;
     v->s0 = s0; v->s1 = s1; v->s2 = s2; v->s3 = s3;
     v->vca_env = vca_env;
@@ -398,11 +407,12 @@ static __attribute__((noinline)) void synare_ladder_env_chunk(synare_voice_t *v,
     v->fade_out_step = fade_step;
 }
 
-static __attribute__((noinline)) void synare_ladder_vca_chunk(synare_voice_t *v,
+static __attribute__((noinline)) SP1_DSP_HOT void synare_ladder_vca_chunk(synare_voice_t *v,
                                                               const synare_block_cfg_t *c,
                                                               const synare_ctrl_ramp_t *r,
                                                               const float *sig_in,
                                                               float *accum,
+                                                              bool overwrite,
                                                               size_t n) {
     const bool hold_active = (v->hold && !v->releasing);
 
@@ -439,17 +449,19 @@ static __attribute__((noinline)) void synare_ladder_vca_chunk(synare_voice_t *v,
                 const float fb_sat = fast_softclip_cubic(S * k_fb_in) * k_fb_out;
                 const float u = fast_softclip_cubic((x - res_k * (fb_sat - k_comp * x)) * id);
 
-                const float y0 = (u  - s0) * Gc + s0; s0 = 2.0f * y0 - s0;
-                const float y1 = (y0 - s1) * Gc + s1; s1 = 2.0f * y1 - s1;
-                const float y2 = (y1 - s2) * Gc + s2; s2 = 2.0f * y2 - s2;
-                const float y3 = (y2 - s3) * Gc + s3; s3 = 2.0f * y3 - s3;
+                float lv, ly;
+                lv = (u  - s0) * Gc; ly = lv + s0; s0 = ly + lv;
+                lv = (ly - s1) * Gc; ly = lv + s1; s1 = ly + lv;
+                lv = (ly - s2) * Gc; ly = lv + s2; s2 = ly + lv;
+                lv = (ly - s3) * Gc; ly = lv + s3; s3 = ly + lv;
 
                 vca_env *= vca_dec;
-                const float out = y3 * k_gain * vca_env;
+                const float out = ly * k_gain * vca_env;
 #ifdef DUBSPECIAL_HOST_TEST
-                accum[i] += dsp_isfinitef(out) ? out : 0.0f;
+                const float f_out = dsp_isfinitef(out) ? out : 0.0f;
+                accum[i] = overwrite ? f_out : (accum[i] + f_out);
 #else
-                accum[i] += out;
+                accum[i] = overwrite ? out : (accum[i] + out);
 #endif
             }
             G += g_step * (float)sub;
@@ -465,10 +477,10 @@ static __attribute__((noinline)) void synare_ladder_vca_chunk(synare_voice_t *v,
         return;
     }
 
-    synare_ladder_env_chunk(v, c, r, sig_in, accum, n);
+    synare_ladder_env_chunk(v, c, r, sig_in, accum, overwrite, n);
 }
 
-static __attribute__((noinline)) void synare_post_chunk(synth_synare3_t *s,
+static __attribute__((noinline)) SP1_DSP_HOT void synare_post_chunk(synth_synare3_t *s,
                                                         const synare_block_cfg_t *c,
                                                         const float *raw_in,
                                                         float *y24_out,
@@ -498,7 +510,7 @@ static __attribute__((noinline)) void synare_post_chunk(synth_synare3_t *s,
     s->dc_prev_in = dc_in;
 }
 
-static __attribute__((noinline)) void synare_upsample_chunk(synth_synare3_t *s,
+static __attribute__((noinline)) SP1_DSP_HOT void synare_upsample_chunk(synth_synare3_t *s,
                                                             const float *y24,
                                                             float *dry_out,
                                                             float *rev_out,
@@ -620,22 +632,29 @@ static void synare_process_block_core(synth_synare3_t *s,
             wob_mult_cut = 1.0f + s->wobble_depth * 0.45f * w_sin;
         }
 
-        dsp_zero_words(s_syn_raw, n24 * sizeof(float));
+        sp1_dsp_scratch_acquire(SP1_DSP_SCRATCH_TAG_SYNARE);
+        bool wrote = false;
         if (v0->active) {
             synare_ctrl_ramp_t ramp;
             synare_update_voice_chunk_ctrl(v0, c, wob_mult_pitch, wob_mult_cut, n24, &ramp);
             synare_osc_chunk(v0, &s->seed, c, &ramp, s_syn_osc, n24);
-            synare_ladder_vca_chunk(v0, c, &ramp, s_syn_osc, s_syn_raw, n24);
+            synare_ladder_vca_chunk(v0, c, &ramp, s_syn_osc, s_syn_raw, true, n24);
+            wrote = true;
         }
         if (v1->active) {
             synare_ctrl_ramp_t ramp;
             synare_update_voice_chunk_ctrl(v1, c, wob_mult_pitch, wob_mult_cut, n24, &ramp);
             synare_osc_chunk(v1, &s->seed, c, &ramp, s_syn_osc, n24);
-            synare_ladder_vca_chunk(v1, c, &ramp, s_syn_osc, s_syn_raw, n24);
+            synare_ladder_vca_chunk(v1, c, &ramp, s_syn_osc, s_syn_raw, !wrote, n24);
+            wrote = true;
+        }
+        if (!wrote) {
+            dsp_zero_words(s_syn_raw, n24 * sizeof(float));
         }
 
         synare_post_chunk(s, c, s_syn_raw, s_syn_y24, n24);
         synare_upsample_chunk(s, s_syn_y24, dry_out, rev_out, &offset, frames, n24);
+        sp1_dsp_scratch_release(SP1_DSP_SCRATCH_TAG_SYNARE);
     }
 }
 

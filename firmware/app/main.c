@@ -72,7 +72,7 @@ static float s_audio_buf_l[HAL_AUDIO_BLOCK_FRAMES];
 static float s_audio_buf_r[HAL_AUDIO_BLOCK_FRAMES];
 static float s_bt_gain_smooth = 1.0f;
 
-static __attribute__((noinline)) void app_audio_pack_i2s(int32_t *dst,
+static __attribute__((noinline)) SP1_DSP_HOT void app_audio_pack_i2s(int32_t *dst,
                                const float *buf_l,
                                const float *buf_r,
                                size_t n,
@@ -87,11 +87,9 @@ static __attribute__((noinline)) void app_audio_pack_i2s(int32_t *dst,
         fabsf(fade - 1.0f) < 1e-5f) {
         const float scale = target_bt_gain * 8388607.0f;
         for (size_t i = 0U; i < n; i++) {
-            const float l = dsp_clampf(buf_l[i], -0.99f, 0.99f);
-            const float r = dsp_clampf(buf_r[i], -0.99f, 0.99f);
             /* 24-bit signed in bits[23:0] of 32-bit I2S word (nRF52840 PS 6.13.4.2) */
-            dst[i * 2U + 0U] = (int32_t)(l * scale);
-            dst[i * 2U + 1U] = (int32_t)(r * scale);
+            dst[i * 2U + 0U] = dsp_f32_to_i24(buf_l[i], scale);
+            dst[i * 2U + 1U] = dsp_f32_to_i24(buf_r[i], scale);
         }
         *bt_gain_io = target_bt_gain;
         return;
@@ -105,12 +103,10 @@ static __attribute__((noinline)) void app_audio_pack_i2s(int32_t *dst,
             if (fade < 0.0f) fade = 0.0f;
         }
         bt_g += (target_bt_gain - bt_g) * bt_alpha;
-        const float g = fade * bt_g;
-        const float l = dsp_clampf(buf_l[i] * g, -0.99f, 0.99f);
-        const float r = dsp_clampf(buf_r[i] * g, -0.99f, 0.99f);
+        const float scale = fade * bt_g * 8388607.0f;
         /* 24-bit signed in bits[23:0] of 32-bit I2S word (nRF52840 PS 6.13.4.2) */
-        dst[i * 2U + 0U] = (int32_t)(l * 8388607.0f);
-        dst[i * 2U + 1U] = (int32_t)(r * 8388607.0f);
+        dst[i * 2U + 0U] = dsp_f32_to_i24(buf_l[i], scale);
+        dst[i * 2U + 1U] = dsp_f32_to_i24(buf_r[i], scale);
     }
     *fade_io = fade;
     *bt_gain_io = bt_g;
@@ -684,6 +680,7 @@ int main(void) {
         }
     }
 
+    uint32_t last_poll_ms = now;
     uint32_t last_scan_ms = now;
     uint32_t last_led_ms = now;
     uint32_t last_chg_ms = now;
@@ -710,19 +707,30 @@ int main(void) {
     bool     live_force_tx = true;
 
     for (;;) {
-        bsp_wdt_feed();
-        (void)hal_audio_service();
+        const bool audio_did_work = hal_audio_service();
         now = bsp_millis();
+        const bool poll_tick = (now != last_poll_ms);
+        if (poll_tick) {
+            last_poll_ms = now;
+            bsp_wdt_feed();
+        }
+        bool io_did_work = false;
         if (s_boot_choice == SP1_BOOT_MODE1 ||
             s_boot_choice == SP1_BOOT_MODE2 ||
             s_boot_choice == SP1_BOOT_MODE4) {
-            hal_usbd_uac1_poll();
-            hal_cybt_a2dp_poll(now);
+            if (poll_tick) {
+                hal_usbd_uac1_poll();
+                hal_cybt_a2dp_poll(now);
+            }
             if (s_boot_choice == SP1_BOOT_MODE1) {
                 midi_router_poll();
-                mode1_service_io(&s_mode.m1);
+                if (poll_tick || s_mode.m1.deck.playing || wheel_up_needs_emmc_prime(&s_dsp.wheel_up)) {
+                    io_did_work = mode1_service_io(&s_mode.m1);
+                }
             } else if (s_boot_choice == SP1_BOOT_MODE4) {
-                mode4_service_io(&s_mode.m4);
+                if (poll_tick || s_mode.m4.deck.playing || wheel_up_needs_emmc_prime(&s_dsp.wheel_up)) {
+                    io_did_work = mode4_service_io(&s_mode.m4);
+                }
             }
         } else {
             midi_router_poll();
@@ -1016,8 +1024,19 @@ int main(void) {
                 }
             }
         }
-        /* Do NOT call __WFI() here while bsp_millis() is driven by SysTick:
-         * on nRF52840, __WFI() gates HCLK64M and pauses SysTick, slowing the
-         * 5 s power-off hold, debounce, repeat, and LED timers dramatically. */
+        /* bsp_millis() now runs on LFCLK-backed RTC1 (stays live across __WFI()).
+         * Sleep strictly when idle (no audio work, no active eMMC/wheel-up refill,
+         * and same millisecond tick). Wake latency is instant on I2S/USBD/SAADC/RTC1 IRQ. */
+#ifndef DUBSPECIAL_HOST_TEST
+        {
+            const bool wu_prime =
+                (s_boot_choice == SP1_BOOT_MODE1 || s_boot_choice == SP1_BOOT_MODE4) &&
+                wheel_up_needs_emmc_prime(&s_dsp.wheel_up);
+            if (bsp_rtc_is_active() && !audio_did_work && !io_did_work && !wu_prime &&
+                !hal_audio_needs_fill() && bsp_millis() == now) {
+                __WFI();
+            }
+        }
+#endif
     }
 }

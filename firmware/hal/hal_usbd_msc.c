@@ -2758,25 +2758,12 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
                     while (scsi.in_blocks_left > 0U && !rd_err && !rd_abort &&
                            s_msc_configured && !pwr_off_requested && !unplug_exit) {
                         bsp_wdt_feed();
-                        uint32_t n = (scsi.in_blocks_left < MSC_PP_SLOT_BLKS)
-                                         ? scsi.in_blocks_left
-                                         : MSC_PP_SLOT_BLKS;
-                        bool okn = true;
-                        if (scsi.virtual_ro) {
-                            for (uint32_t b = 0U; b < n; b++) {
-                                msc_synth_virtual_sector(scsi.in_next_lba + b, rd_slot[next_slot] + (b * 512U));
-                            }
-                        } else {
-                            okn = hal_emmc_read_blocks(scsi.in_next_lba, n, rd_slot[next_slot]);
-                        }
-                        if (!okn) {
-                            rd_err = true;
-                            break;
-                        }
-
-                        /* Wait until ISR consumes any previously queued next slot */
+                        /* Wait until rd_slot[next_slot] is no longer queued or actively streamed by USB ISR
+                         * BEFORE refilling it from eMMC (prevents clobbering slot 0 on >64 KB READ(10) bursts). */
                         uint32_t t_w = bsp_millis();
-                        while (s_pp_rd.next_ready && !pwr_off_requested && !unplug_exit) {
+                        while ((s_pp_rd.next_ready ||
+                                (s_pp_rd.active && s_pp_rd.cur_ptr == rd_slot[next_slot])) &&
+                               !pwr_off_requested && !unplug_exit) {
                             bsp_wdt_feed();
                             if (s_msc_reset_gen != gen_snap || !s_msc_configured || s_msc_ep3_in_halted) {
                                 rd_abort = true;
@@ -2794,6 +2781,22 @@ void hal_usbd_msc_run(uint8_t *staging_16k, size_t staging_cap) {
                             }
                         }
                         if (rd_abort) break;
+
+                        uint32_t n = (scsi.in_blocks_left < MSC_PP_SLOT_BLKS)
+                                         ? scsi.in_blocks_left
+                                         : MSC_PP_SLOT_BLKS;
+                        bool okn = true;
+                        if (scsi.virtual_ro) {
+                            for (uint32_t b = 0U; b < n; b++) {
+                                msc_synth_virtual_sector(scsi.in_next_lba + b, rd_slot[next_slot] + (b * 512U));
+                            }
+                        } else {
+                            okn = hal_emmc_read_blocks(scsi.in_next_lba, n, rd_slot[next_slot]);
+                        }
+                        if (!okn) {
+                            rd_err = true;
+                            break;
+                        }
 
                         bool kicked = false;
                         uint32_t pm_p = __get_PRIMASK();

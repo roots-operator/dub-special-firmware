@@ -48,6 +48,14 @@ typedef enum {
 } echo_mode_t;
 
 typedef struct {
+    float hp_i, hp_o;
+    float hb1, hb2;
+    float lp;
+    float ap0, ap1;
+    float dc_i, dc_o;
+} delay_tape_ch_t;
+
+typedef struct {
     float sr48;
     float sr24;
 
@@ -107,19 +115,11 @@ typedef struct {
     float cur_lp_alpha;
 
     /* Loop voicing, DC blocker, head-bump SVF, oxide LPF, 2-stage APF */
-    float hp_prev_in_l, hp_prev_out_l;
-    float hp_prev_in_r, hp_prev_out_r;
-    float lp_state_l, lp_state_r;
+    delay_tape_ch_t ch_l;
+    delay_tape_ch_t ch_r;
     float ox_lp_state_l, ox_lp_state_r;
-    float hb_ic1_l, hb_ic2_l;
-    float hb_ic1_r, hb_ic2_r;
-    float hb_k, hb_a1, hb_a2, hb_a3;
+    float hb_g, hb_k, hb_a1, hb_a2;
     float ap_coeffs[2];
-    float ap_state_l[2];
-    float ap_state_r[2];
-
-    float dc_prev_in_l, dc_prev_out_l;
-    float dc_prev_in_r, dc_prev_out_r;
 
     float lfo_phase;
 
@@ -176,11 +176,14 @@ void delay_varispeed_process_block(delay_varispeed_t *d,
 static inline int16_t delay_q214_encode(float x) {
 #ifdef DUBSPECIAL_HOST_TEST
     if (!dsp_isfinitef(x)) return 0;
-#endif
     const float scaled = x * DELAY_Q214_SCALE;
     if (scaled >= 32767.0f) return 32767;
     if (scaled <= -32767.0f) return -32767;
     return (int16_t)((scaled >= 0.0f) ? (scaled + 0.5f) : (scaled - 0.5f));
+#else
+    const float scaled = x * DELAY_Q214_SCALE;
+    return (int16_t)dsp_ssat16((int32_t)((scaled >= 0.0f) ? (scaled + 0.5f) : (scaled - 0.5f)));
+#endif
 }
 
 static inline float delay_q214_decode(int16_t s) {
